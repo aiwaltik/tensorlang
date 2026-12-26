@@ -1,0 +1,2069 @@
+# LamaOS v5.0 - 100% Coordinate-Free Declarative UI & Auto-Layout Engine (layout_api.tns)
+import cpu
+import irq
+import mem
+import vga
+import color
+import mouse
+import keyb
+from .gfx_api import gfx_desktop_icon, gfx_shadow_text
+from .keyb_api import key_poll_layout, key_toggle_layout, key_is_f12, key_translate_cp866
+from .wm_api import wm_init_window, wm_draw_window_frame, wm_hit_titlebar, wm_hit_minimize, wm_hit_maximize, wm_hit_close, wm_begin_drag, wm_update_drag, wm_toggle_minimize, wm_toggle_maximize, wm_get_x, wm_get_y, wm_get_w, wm_get_h, wm_get_off_x, wm_get_off_y, wm_is_minimized
+from .gfx_primitives import clear_screen_color, draw_Beveled_Box, draw_Header_Bar, draw_Button, fill_rect, rect
+
+_ui_mx = 160
+_ui_my = 100
+_ui_click = 0
+_ui_old_click = 0
+_ui_just_clicked = 0
+_ui_key = 0
+_ui_tooltip = ""
+
+def _ui_scale_safe(val, span, max_val) -> int:
+    if max_val <= 0 or val <= 0 or span <= 0:
+        return 0
+    if val >= max_val:
+        return span
+    val_v = val
+    max_v = max_val
+    while max_v > 64 or val_v > 64:
+        val_v = cpu.shr(val_v, 1)
+        max_v = cpu.shr(max_v, 1)
+    if max_v <= 0:
+        return span
+    span_s = span
+    sh = 0
+    while span_s > 480:
+        span_s = cpu.shr(span_s, 1)
+        sh = sh + 1
+    res = (val_v * span_s) // max_v
+    if sh > 0:
+        res = cpu.shl(res, sh)
+    if res > span:
+        res = span
+    return res
+
+def ui_hit_box(mx, my, x, y, w, h) -> int:
+    if x <= mx <= x + w and y <= my <= y + h:
+        return 1
+    return 0
+
+def ui_poll_events() -> int:
+    global _ui_mx, _ui_my, _ui_click, _ui_old_click, _ui_just_clicked, _ui_key, _ui_tooltip
+    _ui_tooltip = ""
+    _ui_old_click = _ui_click
+    if mem.read16(0x0800, 0x0000) == 0x4C4B and mem.read16(0x0800, 0x001E) == 1 and mem.read16(0x0000, 0x01D2) == 0x2000:
+        btns = irq.int86(0x81, 3, 0, 0, 0)
+        _ui_mx = mem.read16(0x0800, 0x0022)
+        _ui_my = mem.read16(0x0800, 0x0024)
+        _ui_click = btns & 1
+    else:
+        mouse.update()
+        _ui_mx = mouse.x()
+        _ui_my = mouse.y()
+        _ui_click = mouse.click()
+    if _ui_click == 1 and _ui_old_click == 0:
+        _ui_just_clicked = 1
+    else:
+        _ui_just_clicked = 0
+    key_poll_layout()
+    _ui_key = keyb.check_key()
+    if _ui_key != 0:
+        if key_is_f12(_ui_key) == 1:
+            key_toggle_layout()
+            _ui_key = 0
+        else:
+            ka = key_translate_cp866(_ui_key)
+            _ui_key = (_ui_key & 0xFF00) | (ka & 0xFF)
+    return _ui_key
+
+def ui_last_key() -> int:
+    return _ui_key
+
+def ui_last_ascii() -> int:
+    return _ui_key & 0xFF
+
+def ui_key_is_esc() -> int:
+    if _ui_key == keyb.ESC or (_ui_key & 0xFF) == 27:
+        return 1
+    return 0
+
+def ui_key_is_enter() -> int:
+    if _ui_key == keyb.ENTER or (_ui_key & 0xFF) == 13:
+        return 1
+    return 0
+
+def ui_key_is_tab() -> int:
+    if (_ui_key & 0xFF) == 9:
+        return 1
+    return 0
+
+def ui_key_is_backspace() -> int:
+    if _ui_key == keyb.BACKSPACE or (_ui_key & 0xFF) == 8:
+        return 1
+    return 0
+
+def ui_key_is_special(target_key) -> int:
+    if target_key == keyb.UP or target_key == keyb.DOWN or target_key == keyb.LEFT or target_key == keyb.RIGHT:
+        if _ui_key == target_key:
+            return 1
+        return 0
+    if target_key == keyb.F1 or target_key == keyb.F2 or target_key == keyb.F3 or target_key == keyb.F4 or target_key == keyb.F5 or target_key == keyb.F6 or target_key == keyb.F7 or target_key == keyb.F8 or target_key == keyb.F9 or target_key == keyb.F10:
+        if _ui_key == target_key:
+            return 1
+        return 0
+    if _ui_key == target_key:
+        return 1
+    return 0
+
+def ui_mouse_x() -> int:
+    return mouse.x()
+
+def ui_mouse_y() -> int:
+    return mouse.y()
+
+def ui_mouse_clicked() -> int:
+    return _ui_just_clicked
+
+def ui_set_tooltip(text_str: str):
+    global _ui_tooltip
+    _ui_tooltip = text_str
+    return 1
+
+def ui_draw_tooltip(win_x, win_y, win_w, win_h):
+    if len(_ui_tooltip) > 0:
+        tip = _ui_tooltip
+        max_c = (win_w - 20) // 8
+        if max_c > 36:
+            max_c = 36
+        if max_c < 1:
+            max_c = 1
+        if len(tip) > max_c:
+            tip = tip[:max_c]
+        tw = len(tip) * 8 + 8
+        tx = win_x + 6
+        if tx + tw > 318:
+            tx = 318 - tw
+        if tx < 2:
+            tx = 2
+        ty = win_y + win_h - 16
+        if ty > 186:
+            ty = 186
+        if ty < 2:
+            ty = 2
+        draw_Beveled_Box(tx, ty, tw, 12, color.YELLOW, 0)
+        vga.draw_text(tx + 4, ty + 2, tip, color.BLACK)
+
+def ui_widget_hovered(x, y, w, h) -> int:
+    return ui_hit_box(mouse.x(), mouse.y(), x, y, w, h)
+
+def ui_widget_pressed(x, y, w, h) -> int:
+    if mouse.click() == 1:
+        return ui_hit_box(mouse.x(), mouse.y(), x, y, w, h)
+    return 0
+
+def ui_widget_clicked(x, y, w, h, hotkey_ch) -> int:
+    if hotkey_ch != 0 and _ui_key != 0:
+        if hotkey_ch > 255:
+            if _ui_key == hotkey_ch:
+                return 1
+        else:
+            ka = _ui_key & 0xFF
+            if ka == hotkey_ch:
+                return 1
+            if 97 <= hotkey_ch <= 122 and ka == (hotkey_ch - 32):
+                return 1
+            if 65 <= hotkey_ch <= 90 and ka == (hotkey_ch + 32):
+                return 1
+    if _ui_just_clicked == 1:
+        if ui_hit_box(_ui_mx, _ui_my, x, y, w, h) == 1:
+            return 1
+    if mouse.click() == 1 and _ui_old_click == 0:
+        if ui_hit_box(mouse.x(), mouse.y(), x, y, w, h) == 1:
+            return 1
+    return 0
+
+class App:
+    def __init__(self, title="LamaOS App"):
+        self.x = 30
+        self.y = 10
+        self.w = 260
+        self.h = 164
+        self.title = title
+        self.win_col = color.LIGHT_GRAY
+        self.acc_col = color.BLUE
+        self.idx = 1
+
+    def mount(self, win):
+        self.x = win.x
+        self.y = win.y
+        self.w = win.w
+        self.h = win.h
+        self.win_col = win.win_col
+        self.acc_col = win.acc_col
+        self.title = win.title
+        wm_init_window(win.x, win.y, win.w, win.h)
+        return self
+
+    def poll_events(self):
+        ui_poll_events()
+        ka = _ui_key & 0xFF
+        if _ui_key == keyb.ESC or ka == 27:
+            self.idx = 0
+        mx = mouse.x()
+        my = mouse.y()
+        if _ui_just_clicked == 1:
+            if wm_hit_close(mx, my, self.x, self.y, self.w) == 1:
+                self.idx = 0
+            elif wm_hit_minimize(mx, my, self.x, self.y, self.w) == 1:
+                wm_toggle_minimize()
+            elif wm_hit_maximize(mx, my, self.x, self.y, self.w) == 1:
+                wm_toggle_maximize()
+            elif wm_hit_titlebar(mx, my, self.x, self.y, self.w) == 1:
+                wm_begin_drag(mx, my, self.x, self.y)
+        wm_update_drag(mx, my, mouse.click())
+        self.x = wm_get_x()
+        self.y = wm_get_y()
+        self.w = wm_get_w()
+        self.h = wm_get_h()
+        return _ui_key
+
+    def render(self):
+        if wm_is_minimized() == 1:
+            wm_draw_window_frame(self.x, self.y, self.w, 16, self.win_col, self.acc_col, self.title, 1, 1)
+        else:
+            wm_draw_window_frame(self.x, self.y, self.w, self.h, self.win_col, self.acc_col, self.title, 1, 1)
+            ui_draw_tooltip(self.x, self.y, self.w, self.h)
+        mouse.draw(mouse.x(), mouse.y())
+
+    def is_running(self) -> int:
+        return self.idx
+
+    def quit(self):
+        self.idx = 0
+
+class FlexRow:
+    def __init__(self, gap_px=4, pad_px=4):
+        self.x = 0
+        self.y = 0
+        self.w = 248
+        self.h = 24
+        self.dir_mode = 0
+        self.gap_px = gap_px
+        self.pad_px = pad_px
+        self.justify_mode = 0
+        self.align_mode = 0
+        self.cur_x = pad_px
+        self.cur_y = pad_px
+        self.mar_t = 0
+        self.mar_b = 0
+        self.mar_l = 0
+        self.mar_r = 0
+        self.flex_grow = 0
+        self.col_span = 1
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+
+    def bounds(self, x, y, w, h):
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+        self.cur_x = x + self.pad_px
+        self.cur_y = y + self.pad_px
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def layout(self, x, y, w, h):
+        return self.bounds(x, y, w, h)
+
+    def pos(self, x, y):
+        self.x = x
+        self.y = y
+        self.cur_x = x + self.pad_px
+        self.cur_y = y + self.pad_px
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def translate(self, dx, dy):
+        self.x = self.x + dx
+        self.y = self.y + dy
+        self.cur_x = self.cur_x + dx
+        self.cur_y = self.cur_y + dy
+        return self
+
+    def size(self, w, h):
+        self.w = w
+        self.h = h
+        return self
+
+    def gap(self, g):
+        self.gap_px = g
+        return self
+
+    def padding(self, p):
+        self.pad_px = p
+        self.cur_x = self.x + p
+        self.cur_y = self.y + p
+        return self
+
+    def padding_vh(self, v, h):
+        self.pad_px = h
+        self.cur_x = self.x + h
+        self.cur_y = self.y + v
+        return self
+
+    def margin(self, m):
+        self.mar_t = m
+        self.mar_b = m
+        self.mar_l = m
+        self.mar_r = m
+        return self
+
+    def grow(self, weight=1):
+        self.flex_grow = weight
+        return self
+
+    def span(self, cols=1):
+        self.col_span = cols
+        return self
+
+    def justify(self, j=0):
+        self.justify_mode = j
+        return self
+
+    def align(self, a=0):
+        self.align_mode = a
+        return self
+
+    def align_items(self, a=0):
+        self.align_mode = a
+        return self
+
+    def add(self, child):
+        if self.cur_x <= self.pad_px and self.x > 0:
+            self.cur_x = self.x + self.pad_px
+        if self.cur_y <= self.pad_px and self.y > 0:
+            self.cur_y = self.y + self.pad_px
+        child.x = self.cur_x + child.mar_l
+        child.y = self.cur_y + child.mar_t
+        child.cur_x = child.x + child.pad_px
+        child.cur_y = child.y + child.pad_px
+        child._ox = self._ox
+        child._oy = self._oy
+        self.cur_x = self.cur_x + child.w + child.mar_l + child.mar_r + self.gap_px
+        if child.h + (self.pad_px * 2) > self.h:
+            self.h = child.h + (self.pad_px * 2)
+        return self
+
+    def draw(self):
+        return 1
+
+class FlexCol:
+    def __init__(self, gap_px=4, pad_px=4):
+        self.x = 0
+        self.y = 0
+        self.w = 248
+        self.h = 60
+        self.dir_mode = 1
+        self.gap_px = gap_px
+        self.pad_px = pad_px
+        self.justify_mode = 0
+        self.align_mode = 0
+        self.cur_x = pad_px
+        self.cur_y = pad_px
+        self.mar_t = 0
+        self.mar_b = 0
+        self.mar_l = 0
+        self.mar_r = 0
+        self.flex_grow = 0
+        self.col_span = 1
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+
+    def bounds(self, x, y, w, h):
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+        self.cur_x = x + self.pad_px
+        self.cur_y = y + self.pad_px
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def layout(self, x, y, w, h):
+        return self.bounds(x, y, w, h)
+
+    def pos(self, x, y):
+        self.x = x
+        self.y = y
+        self.cur_x = x + self.pad_px
+        self.cur_y = y + self.pad_px
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def translate(self, dx, dy):
+        self.x = self.x + dx
+        self.y = self.y + dy
+        self.cur_x = self.cur_x + dx
+        self.cur_y = self.cur_y + dy
+        return self
+
+    def size(self, w, h):
+        self.w = w
+        self.h = h
+        return self
+
+    def gap(self, g):
+        self.gap_px = g
+        return self
+
+    def padding(self, p):
+        self.pad_px = p
+        self.cur_x = self.x + p
+        self.cur_y = self.y + p
+        return self
+
+    def padding_vh(self, v, h):
+        self.pad_px = h
+        self.cur_x = self.x + h
+        self.cur_y = self.y + v
+        return self
+
+    def margin(self, m):
+        self.mar_t = m
+        self.mar_b = m
+        self.mar_l = m
+        self.mar_r = m
+        return self
+
+    def grow(self, weight=1):
+        self.flex_grow = weight
+        return self
+
+    def span(self, cols=1):
+        self.col_span = cols
+        return self
+
+    def justify(self, j=0):
+        self.justify_mode = j
+        return self
+
+    def align(self, a=0):
+        self.align_mode = a
+        return self
+
+    def align_items(self, a=0):
+        self.align_mode = a
+        return self
+
+    def add(self, child):
+        if self.cur_x <= self.pad_px and self.x > 0:
+            self.cur_x = self.x + self.pad_px
+        if self.cur_y <= self.pad_px and self.y > 0:
+            self.cur_y = self.y + self.pad_px
+        child.x = self.cur_x + child.mar_l
+        child.y = self.cur_y + child.mar_t
+        child.cur_x = child.x + child.pad_px
+        child.cur_y = child.y + child.pad_px
+        child._ox = self._ox
+        child._oy = self._oy
+        self.cur_y = self.cur_y + child.h + child.mar_t + child.mar_b + self.gap_px
+        return self
+
+    def draw(self):
+        return 1
+
+class IconButton:
+    def __init__(self, icon_id=0, label="", w=36, h=24):
+        self.x = 0
+        self.y = 0
+        self.w = w
+        self.h = h
+        self.icon_id = icon_id
+        self.label = label
+        self.text = ""
+        self.win_col = color.LIGHT_GRAY
+        self.fg_col = color.BLACK
+        self.pad_px = 2
+        self.cur_x = 0
+        self.cur_y = 0
+        self.mar_t = 0
+        self.mar_b = 0
+        self.mar_l = 0
+        self.mar_r = 0
+        self.hotkey_ch = 0
+        self.flex_grow = 0
+        self.col_span = 1
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+
+    def padding(self, p):
+        self.pad_px = p
+        return self
+
+    def margin(self, m):
+        self.mar_t = m
+        self.mar_b = m
+        self.mar_l = m
+        self.mar_r = m
+        return self
+
+    def size(self, w, h):
+        self.w = w
+        self.h = h
+        return self
+
+    def pos(self, x, y):
+        self.x = x
+        self.y = y
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def translate(self, dx, dy):
+        self.x = self.x + dx
+        self.y = self.y + dy
+        return self
+
+    def bg(self, col):
+        self.win_col = col
+        return self
+
+    def fg(self, col):
+        self.fg_col = col
+        return self
+
+    def cls(self, name=""):
+        return self
+
+    def grow(self, weight=1):
+        self.flex_grow = weight
+        return self
+
+    def span(self, cols=1):
+        self.col_span = cols
+        return self
+
+    def hotkey(self, ch_str=""):
+        if len(ch_str) > 0:
+            self.hotkey_ch = ord(ch_str[0])
+        return self
+
+    def tooltip(self, text_str=""):
+        self.text = text_str
+        return self
+
+    def hovered(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        h = ui_widget_hovered(rx, ry, self.w, self.h)
+        if h == 1 and len(self.text) > 0:
+            ui_set_tooltip(self.text)
+        return h
+
+    def pressed(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_pressed(rx, ry, self.w, self.h)
+
+    def clicked(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_clicked(rx, ry, self.w, self.h, self.hotkey_ch)
+
+    def draw(self, pressed=0):
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        draw_Button(rx, ry, self.w, self.h, self.win_col, self.label, pressed)
+
+    def hit(self, mx, my) -> int:
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_hit_box(mx, my, rx, ry, self.w, self.h)
+
+class Heading:
+    def __init__(self, text="", fg_col=1):
+        self.x = 0
+        self.y = 0
+        self.w = len(text) * 8
+        self.h = 12
+        self.text = text
+        self.fg_col = fg_col
+        self.pad_px = 0
+        self.cur_x = 0
+        self.cur_y = 0
+        self.mar_t = 0
+        self.mar_b = 0
+        self.mar_l = 0
+        self.mar_r = 0
+        self.hotkey_ch = 0
+        self.flex_grow = 0
+        self.col_span = 1
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+
+    def padding(self, p):
+        self.pad_px = p
+        return self
+
+    def margin(self, m):
+        self.mar_t = m
+        self.mar_b = m
+        self.mar_l = m
+        self.mar_r = m
+        return self
+
+    def size(self, w, h):
+        self.w = w
+        self.h = h
+        return self
+
+    def pos(self, x, y):
+        self.x = x
+        self.y = y
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def translate(self, dx, dy):
+        self.x = self.x + dx
+        self.y = self.y + dy
+        return self
+
+    def fg(self, col):
+        self.fg_col = col
+        return self
+
+    def bg(self, col):
+        return self
+
+    def cls(self, name=""):
+        return self
+
+    def grow(self, weight=1):
+        self.flex_grow = weight
+        return self
+
+    def span(self, cols=1):
+        self.col_span = cols
+        return self
+
+    def hotkey(self, ch_str=""):
+        if len(ch_str) > 0:
+            self.hotkey_ch = ord(ch_str[0])
+        return self
+
+    def tooltip(self, text_str=""):
+        return self
+
+    def hovered(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_hovered(rx, ry, self.w, self.h)
+
+    def pressed(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_pressed(rx, ry, self.w, self.h)
+
+    def clicked(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_clicked(rx, ry, self.w, self.h, self.hotkey_ch)
+
+    def draw(self):
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        gfx_shadow_text(rx + self.pad_px, ry + self.pad_px, self.text, self.fg_col, color.WHITE)
+
+class Badge:
+    def __init__(self, text="", bg_col=1, fg_col=15):
+        self.x = 0
+        self.y = 0
+        self.w = len(text) * 8 + 8
+        self.h = 12
+        self.text = text
+        self.bg_col = bg_col
+        self.fg_col = fg_col
+        self.pad_px = 2
+        self.cur_x = 0
+        self.cur_y = 0
+        self.mar_t = 0
+        self.mar_b = 0
+        self.mar_l = 0
+        self.mar_r = 0
+        self.hotkey_ch = 0
+        self.flex_grow = 0
+        self.col_span = 1
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+
+    def padding(self, p):
+        self.pad_px = p
+        return self
+
+    def margin(self, m):
+        self.mar_t = m
+        self.mar_b = m
+        self.mar_l = m
+        self.mar_r = m
+        return self
+
+    def size(self, w, h):
+        self.w = w
+        self.h = h
+        return self
+
+    def pos(self, x, y):
+        self.x = x
+        self.y = y
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def translate(self, dx, dy):
+        self.x = self.x + dx
+        self.y = self.y + dy
+        return self
+
+    def bg(self, col):
+        self.bg_col = col
+        return self
+
+    def fg(self, col):
+        self.fg_col = col
+        return self
+
+    def cls(self, name=""):
+        return self
+
+    def grow(self, weight=1):
+        self.flex_grow = weight
+        return self
+
+    def span(self, cols=1):
+        self.col_span = cols
+        return self
+
+    def hotkey(self, ch_str=""):
+        if len(ch_str) > 0:
+            self.hotkey_ch = ord(ch_str[0])
+        return self
+
+    def tooltip(self, text_str=""):
+        return self
+
+    def hovered(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_hovered(rx, ry, self.w, self.h)
+
+    def pressed(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_pressed(rx, ry, self.w, self.h)
+
+    def clicked(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_clicked(rx, ry, self.w, self.h, self.hotkey_ch)
+
+    def draw(self):
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        fill_rect(rx, ry, self.w, self.h, self.bg_col)
+        rect(rx, ry, self.w, self.h, color.WHITE)
+        txt = self.text
+        max_c = (self.w - 6) // 8
+        if max_c < 0:
+            max_c = 0
+        if len(txt) > max_c:
+            txt = txt[:max_c]
+        if len(txt) > 0:
+            vga.draw_text(rx + 4, ry + 2, txt, self.fg_col)
+
+class CheckBox:
+    def __init__(self, label="", checked=0):
+        self.x = 0
+        self.y = 0
+        self.w = len(label) * 8 + 16
+        self.h = 12
+        self.label = label
+        self.text = ""
+        self.idx = checked
+        self.fg_col = color.BLACK
+        self.pad_px = 0
+        self.cur_x = 0
+        self.cur_y = 0
+        self.mar_t = 0
+        self.mar_b = 0
+        self.mar_l = 0
+        self.mar_r = 0
+        self.hotkey_ch = 0
+        self.flex_grow = 0
+        self.col_span = 1
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+
+    def padding(self, p):
+        self.pad_px = p
+        return self
+
+    def margin(self, m):
+        self.mar_t = m
+        self.mar_b = m
+        self.mar_l = m
+        self.mar_r = m
+        return self
+
+    def size(self, w, h):
+        self.w = w
+        self.h = h
+        return self
+
+    def pos(self, x, y):
+        self.x = x
+        self.y = y
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def translate(self, dx, dy):
+        self.x = self.x + dx
+        self.y = self.y + dy
+        return self
+
+    def bg(self, col):
+        return self
+
+    def fg(self, col):
+        self.fg_col = col
+        return self
+
+    def cls(self, name=""):
+        return self
+
+    def grow(self, weight=1):
+        self.flex_grow = weight
+        return self
+
+    def span(self, cols=1):
+        self.col_span = cols
+        return self
+
+    def hotkey(self, ch_str=""):
+        if len(ch_str) > 0:
+            self.hotkey_ch = ord(ch_str[0])
+        return self
+
+    def tooltip(self, text_str=""):
+        self.text = text_str
+        return self
+
+    def toggle(self):
+        if self.idx == 0:
+            self.idx = 1
+        else:
+            self.idx = 0
+        return self.idx
+
+    def is_checked(self) -> int:
+        return self.idx
+
+    def hovered(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        h = ui_widget_hovered(rx, ry, self.w, self.h)
+        if h == 1 and len(self.text) > 0:
+            ui_set_tooltip(self.text)
+        return h
+
+    def pressed(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_pressed(rx, ry, self.w, self.h)
+
+    def clicked(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        if ui_widget_clicked(rx, ry, self.w, self.h, self.hotkey_ch) == 1:
+            self.toggle()
+            return 1
+        return 0
+
+    def draw(self):
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        draw_Beveled_Box(rx, ry + 1, 10, 10, color.WHITE, 1)
+        if self.idx == 1:
+            vga.draw_text(rx + 1, ry + 2, "x", color.BLUE)
+        vga.draw_text(rx + 14, ry + 2, self.label, self.fg_col)
+
+class ToggleSwitch:
+    def __init__(self, label="", state=0):
+        self.x = 0
+        self.y = 0
+        self.w = len(label) * 8 + 28
+        self.h = 12
+        self.label = label
+        self.text = ""
+        self.idx = state
+        self.fg_col = color.BLACK
+        self.pad_px = 0
+        self.cur_x = 0
+        self.cur_y = 0
+        self.mar_t = 0
+        self.mar_b = 0
+        self.mar_l = 0
+        self.mar_r = 0
+        self.hotkey_ch = 0
+        self.flex_grow = 0
+        self.col_span = 1
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+
+    def padding(self, p):
+        self.pad_px = p
+        return self
+
+    def margin(self, m):
+        self.mar_t = m
+        self.mar_b = m
+        self.mar_l = m
+        self.mar_r = m
+        return self
+
+    def size(self, w, h):
+        self.w = w
+        self.h = h
+        return self
+
+    def pos(self, x, y):
+        self.x = x
+        self.y = y
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def translate(self, dx, dy):
+        self.x = self.x + dx
+        self.y = self.y + dy
+        return self
+
+    def bg(self, col):
+        return self
+
+    def fg(self, col):
+        self.fg_col = col
+        return self
+
+    def cls(self, name=""):
+        return self
+
+    def grow(self, weight=1):
+        self.flex_grow = weight
+        return self
+
+    def span(self, cols=1):
+        self.col_span = cols
+        return self
+
+    def hotkey(self, ch_str=""):
+        if len(ch_str) > 0:
+            self.hotkey_ch = ord(ch_str[0])
+        return self
+
+    def tooltip(self, text_str=""):
+        self.text = text_str
+        return self
+
+    def toggle(self):
+        if self.idx == 0:
+            self.idx = 1
+        else:
+            self.idx = 0
+        return self.idx
+
+    def is_on(self) -> int:
+        return self.idx
+
+    def hovered(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        h = ui_widget_hovered(rx, ry, self.w, self.h)
+        if h == 1 and len(self.text) > 0:
+            ui_set_tooltip(self.text)
+        return h
+
+    def pressed(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_pressed(rx, ry, self.w, self.h)
+
+    def clicked(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        if ui_widget_clicked(rx, ry, self.w, self.h, self.hotkey_ch) == 1:
+            self.toggle()
+            return 1
+        return 0
+
+    def draw(self):
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        draw_Beveled_Box(rx, ry + 1, 22, 10, color.DARK_GRAY, 1)
+        if self.idx == 1:
+            draw_Beveled_Box(rx + 11, ry + 2, 10, 8, color.LIGHT_GREEN, 0)
+        else:
+            draw_Beveled_Box(rx + 1, ry + 2, 10, 8, color.LIGHT_GRAY, 0)
+        vga.draw_text(rx + 26, ry + 2, self.label, self.fg_col)
+
+class Slider:
+    def __init__(self, val=50, max_val=100, w=120, h=12):
+        self.x = 0
+        self.y = 0
+        self.w = w
+        self.h = h
+        self.idx = val
+        self.cols = max_val
+        self.acc_col = color.BLUE
+        self.text = ""
+        self.pad_px = 0
+        self.cur_x = 0
+        self.cur_y = 0
+        self.mar_t = 0
+        self.mar_b = 0
+        self.mar_l = 0
+        self.mar_r = 0
+        self.hotkey_ch = 0
+        self.flex_grow = 0
+        self.col_span = 1
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+
+    def padding(self, p):
+        self.pad_px = p
+        return self
+
+    def margin(self, m):
+        self.mar_t = m
+        self.mar_b = m
+        self.mar_l = m
+        self.mar_r = m
+        return self
+
+    def size(self, w, h):
+        self.w = w
+        self.h = h
+        return self
+
+    def pos(self, x, y):
+        self.x = x
+        self.y = y
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def translate(self, dx, dy):
+        self.x = self.x + dx
+        self.y = self.y + dy
+        return self
+
+    def bg(self, col):
+        self.acc_col = col
+        return self
+
+    def fg(self, col):
+        self.acc_col = col
+        return self
+
+    def cls(self, name=""):
+        return self
+
+    def grow(self, weight=1):
+        self.flex_grow = weight
+        return self
+
+    def span(self, cols=1):
+        self.col_span = cols
+        return self
+
+    def hotkey(self, ch_str=""):
+        if len(ch_str) > 0:
+            self.hotkey_ch = ord(ch_str[0])
+        return self
+
+    def tooltip(self, text_str=""):
+        self.text = text_str
+        return self
+
+    def set_val(self, v):
+        self.idx = v
+        return self
+
+    def get_val(self) -> int:
+        return self.idx
+
+    def hovered(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        h = ui_widget_hovered(rx, ry, self.w, self.h)
+        if h == 1 and len(self.text) > 0:
+            ui_set_tooltip(self.text)
+        return h
+
+    def pressed(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_pressed(rx, ry, self.w, self.h)
+
+    def clicked(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        if ui_widget_clicked(rx, ry, self.w, self.h, self.hotkey_ch) == 1:
+            mx = _ui_mx
+            if mx >= rx and self.w > 8 and self.cols > 0:
+                self.idx = _ui_scale_safe(mx - rx, self.cols, self.w)
+            return 1
+        return 0
+
+    def draw(self):
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        draw_Beveled_Box(rx, ry + 4, self.w, 4, color.WHITE, 1)
+        knob_x = rx
+        if self.cols > 0 and self.w > 8:
+            knob_x = rx + _ui_scale_safe(self.idx, self.w - 8, self.cols)
+        draw_Beveled_Box(knob_x, ry + 1, 8, 10, self.acc_col, 0)
+
+class TextInput:
+    def __init__(self, text="", w=120, h=14):
+        self.x = 0
+        self.y = 0
+        self.w = w
+        self.h = h
+        self.text = text
+        self.bg_col = color.WHITE
+        self.fg_col = color.BLACK
+        self.pad_px = 2
+        self.cur_x = 0
+        self.cur_y = 0
+        self.mar_t = 0
+        self.mar_b = 0
+        self.mar_l = 0
+        self.mar_r = 0
+        self.hotkey_ch = 0
+        self.flex_grow = 0
+        self.col_span = 1
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+
+    def padding(self, p):
+        self.pad_px = p
+        return self
+
+    def margin(self, m):
+        self.mar_t = m
+        self.mar_b = m
+        self.mar_l = m
+        self.mar_r = m
+        return self
+
+    def size(self, w, h):
+        self.w = w
+        self.h = h
+        return self
+
+    def pos(self, x, y):
+        self.x = x
+        self.y = y
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def translate(self, dx, dy):
+        self.x = self.x + dx
+        self.y = self.y + dy
+        return self
+
+    def bg(self, col):
+        self.bg_col = col
+        return self
+
+    def fg(self, col):
+        self.fg_col = col
+        return self
+
+    def cls(self, name=""):
+        return self
+
+    def grow(self, weight=1):
+        self.flex_grow = weight
+        return self
+
+    def span(self, cols=1):
+        self.col_span = cols
+        return self
+
+    def hotkey(self, ch_str=""):
+        if len(ch_str) > 0:
+            self.hotkey_ch = ord(ch_str[0])
+        return self
+
+    def tooltip(self, text_str=""):
+        return self
+
+    def set_text(self, txt=""):
+        self.text = txt
+        return self
+
+    def get_text(self) -> str:
+        return self.text
+
+    def handle_key(self, raw_key=0) -> int:
+        k = raw_key
+        if k == 0:
+            k = _ui_key
+        if k == 0:
+            return 0
+        if key_is_f12(k) == 1:
+            key_toggle_layout()
+            return 1
+        ka = key_translate_cp866(k)
+        if k == keyb.BACKSPACE or ka == 8:
+            if len(self.text) > 0:
+                self.text = self.text[:len(self.text) - 1]
+            return 1
+        if (32 <= ka <= 126) or ka >= 128:
+            max_chars = (self.w - 10) // 8
+            if max_chars < 1:
+                max_chars = 1
+            if len(self.text) < max_chars:
+                self.text = self.text + chr(ka)
+            return 1
+        return 0
+
+    def hovered(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_hovered(rx, ry, self.w, self.h)
+
+    def pressed(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_pressed(rx, ry, self.w, self.h)
+
+    def clicked(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_clicked(rx, ry, self.w, self.h, self.hotkey_ch)
+
+    def draw(self, focused=0):
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        draw_Beveled_Box(rx, ry, self.w, self.h, self.bg_col, 1)
+        disp = self.text
+        max_vis = (self.w - 8) // 8
+        if max_vis < 1:
+            max_vis = 1
+        if len(disp) > max_vis:
+            disp = disp[len(disp) - max_vis:]
+        vga.draw_text(rx + 4, ry + 3, disp, self.fg_col)
+        if focused == 1:
+            cx = rx + 4 + len(disp) * 8
+            if cx < rx + self.w - 4:
+                fill_rect(cx, ry + 2, 2, self.h - 4, color.BLUE)
+
+class ListView:
+    def __init__(self, w=140, h=80):
+        self.x = 0
+        self.y = 0
+        self.w = w
+        self.h = h
+        self.idx = 0
+        self.bg_col = color.WHITE
+        self.acc_col = color.BLUE
+        self.text = ""
+        self.pad_px = 2
+        self.cur_x = 0
+        self.cur_y = 0
+        self.mar_t = 0
+        self.mar_b = 0
+        self.mar_l = 0
+        self.mar_r = 0
+        self.hotkey_ch = 0
+        self.flex_grow = 0
+        self.col_span = 1
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+
+    def padding(self, p):
+        self.pad_px = p
+        return self
+
+    def margin(self, m):
+        self.mar_t = m
+        self.mar_b = m
+        self.mar_l = m
+        self.mar_r = m
+        return self
+
+    def size(self, w, h):
+        self.w = w
+        self.h = h
+        return self
+
+    def pos(self, x, y):
+        self.x = x
+        self.y = y
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def translate(self, dx, dy):
+        self.x = self.x + dx
+        self.y = self.y + dy
+        return self
+
+    def bg(self, col):
+        self.bg_col = col
+        return self
+
+    def fg(self, col):
+        self.acc_col = col
+        return self
+
+    def cls(self, name=""):
+        return self
+
+    def grow(self, weight=1):
+        self.flex_grow = weight
+        return self
+
+    def span(self, cols=1):
+        self.col_span = cols
+        return self
+
+    def hotkey(self, ch_str=""):
+        if len(ch_str) > 0:
+            self.hotkey_ch = ord(ch_str[0])
+        return self
+
+    def tooltip(self, text_str=""):
+        self.text = text_str
+        return self
+
+    def select(self, sel_idx):
+        self.idx = sel_idx
+        return self
+
+    def selected(self) -> int:
+        return self.idx
+
+    def hovered(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_hovered(rx, ry, self.w, self.h)
+
+    def pressed(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_pressed(rx, ry, self.w, self.h)
+
+    def clicked(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        if ui_widget_clicked(rx, ry, self.w, self.h, self.hotkey_ch) == 1:
+            my = _ui_my
+            if my > ry + 2:
+                self.idx = (my - ry - 2) // 12
+            return 1
+        return 0
+
+    def draw(self):
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        draw_Beveled_Box(rx, ry, self.w, self.h, self.bg_col, 1)
+
+class TableView:
+    def __init__(self, cols=3, rows=4, w=180, h=80):
+        self.x = 0
+        self.y = 0
+        self.w = w
+        self.h = h
+        self.cols = cols
+        self.rows = rows
+        self.idx = 0
+        self.bg_col = color.WHITE
+        self.acc_col = color.BLUE
+        self.text = ""
+        self.pad_px = 2
+        self.cur_x = 0
+        self.cur_y = 0
+        self.mar_t = 0
+        self.mar_b = 0
+        self.mar_l = 0
+        self.mar_r = 0
+        self.hotkey_ch = 0
+        self.flex_grow = 0
+        self.col_span = 1
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+
+    def padding(self, p):
+        self.pad_px = p
+        return self
+
+    def margin(self, m):
+        self.mar_t = m
+        self.mar_b = m
+        self.mar_l = m
+        self.mar_r = m
+        return self
+
+    def size(self, w, h):
+        self.w = w
+        self.h = h
+        return self
+
+    def pos(self, x, y):
+        self.x = x
+        self.y = y
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def translate(self, dx, dy):
+        self.x = self.x + dx
+        self.y = self.y + dy
+        return self
+
+    def bg(self, col):
+        self.bg_col = col
+        return self
+
+    def fg(self, col):
+        self.acc_col = col
+        return self
+
+    def cls(self, name=""):
+        return self
+
+    def grow(self, weight=1):
+        self.flex_grow = weight
+        return self
+
+    def span(self, cols=1):
+        self.col_span = cols
+        return self
+
+    def hotkey(self, ch_str=""):
+        if len(ch_str) > 0:
+            self.hotkey_ch = ord(ch_str[0])
+        return self
+
+    def tooltip(self, text_str=""):
+        self.text = text_str
+        return self
+
+    def hovered(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_hovered(rx, ry, self.w, self.h)
+
+    def pressed(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_pressed(rx, ry, self.w, self.h)
+
+    def clicked(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_clicked(rx, ry, self.w, self.h, self.hotkey_ch)
+
+    def draw(self):
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        draw_Beveled_Box(rx, ry, self.w, self.h, self.bg_col, 1)
+        fill_rect(rx + 1, ry + 1, self.w - 2, 12, self.acc_col)
+
+class TabBar:
+    def __init__(self, w=240, h=16):
+        self.x = 0
+        self.y = 0
+        self.w = w
+        self.h = h
+        self.idx = 0
+        self.cur_x = 2
+        self.cur_y = 1
+        self.gap_px = 2
+        self.pad_px = 2
+        self.bg_col = color.LIGHT_GRAY
+        self.mar_t = 0
+        self.mar_b = 0
+        self.mar_l = 0
+        self.mar_r = 0
+        self.hotkey_ch = 0
+        self.flex_grow = 0
+        self.col_span = 1
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+
+    def padding(self, p):
+        self.pad_px = p
+        return self
+
+    def margin(self, m):
+        self.mar_t = m
+        self.mar_b = m
+        self.mar_l = m
+        self.mar_r = m
+        return self
+
+    def size(self, w, h):
+        self.w = w
+        self.h = h
+        return self
+
+    def pos(self, x, y):
+        self.x = x
+        self.y = y
+        self.cur_x = x + self.pad_px
+        self.cur_y = y + 1
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def translate(self, dx, dy):
+        self.x = self.x + dx
+        self.y = self.y + dy
+        self.cur_x = self.cur_x + dx
+        self.cur_y = self.cur_y + dy
+        return self
+
+    def bg(self, col):
+        self.bg_col = col
+        return self
+
+    def fg(self, col):
+        return self
+
+    def cls(self, name=""):
+        return self
+
+    def grow(self, weight=1):
+        self.flex_grow = weight
+        return self
+
+    def span(self, cols=1):
+        self.col_span = cols
+        return self
+
+    def hotkey(self, ch_str=""):
+        if len(ch_str) > 0:
+            self.hotkey_ch = ord(ch_str[0])
+        return self
+
+    def tooltip(self, text_str=""):
+        return self
+
+    def add(self, child):
+        if self.cur_x <= self.pad_px and self.x > 0:
+            self.cur_x = self.x + self.pad_px
+        child.x = self.cur_x
+        child.y = self.y + 1
+        child.h = self.h - 2
+        child._ox = self._ox
+        child._oy = self._oy
+        self.cur_x = self.cur_x + child.w + self.gap_px
+        return self
+
+    def hovered(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_hovered(rx, ry, self.w, self.h)
+
+    def pressed(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_pressed(rx, ry, self.w, self.h)
+
+    def clicked(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_clicked(rx, ry, self.w, self.h, self.hotkey_ch)
+
+    def draw(self):
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        draw_Beveled_Box(rx, ry, self.w, self.h, self.bg_col, 0)
+
+class Toolbar:
+    def __init__(self, w=248, h=18):
+        self.x = 0
+        self.y = 0
+        self.w = w
+        self.h = h
+        self.cur_x = 2
+        self.cur_y = 2
+        self.gap_px = 3
+        self.pad_px = 2
+        self.bg_col = color.LIGHT_GRAY
+        self.mar_t = 0
+        self.mar_b = 0
+        self.mar_l = 0
+        self.mar_r = 0
+        self.hotkey_ch = 0
+        self.flex_grow = 0
+        self.col_span = 1
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+
+    def padding(self, p):
+        self.pad_px = p
+        return self
+
+    def gap(self, g):
+        self.gap_px = g
+        return self
+
+    def margin(self, m):
+        self.mar_t = m
+        self.mar_b = m
+        self.mar_l = m
+        self.mar_r = m
+        return self
+
+    def size(self, w, h):
+        self.w = w
+        self.h = h
+        return self
+
+    def pos(self, x, y):
+        self.x = x
+        self.y = y
+        self.cur_x = x + self.pad_px
+        self.cur_y = y + self.pad_px
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def translate(self, dx, dy):
+        self.x = self.x + dx
+        self.y = self.y + dy
+        self.cur_x = self.cur_x + dx
+        self.cur_y = self.cur_y + dy
+        return self
+
+    def bg(self, col):
+        self.bg_col = col
+        return self
+
+    def fg(self, col):
+        return self
+
+    def cls(self, name=""):
+        return self
+
+    def grow(self, weight=1):
+        self.flex_grow = weight
+        return self
+
+    def span(self, cols=1):
+        self.col_span = cols
+        return self
+
+    def hotkey(self, ch_str=""):
+        if len(ch_str) > 0:
+            self.hotkey_ch = ord(ch_str[0])
+        return self
+
+    def tooltip(self, text_str=""):
+        return self
+
+    def add(self, child):
+        if self.cur_x <= self.pad_px and self.x > 0:
+            self.cur_x = self.x + self.pad_px
+        child.x = self.cur_x + child.mar_l
+        child.y = self.y + self.pad_px
+        child._ox = self._ox
+        child._oy = self._oy
+        self.cur_x = self.cur_x + child.w + child.mar_l + child.mar_r + self.gap_px
+        return self
+
+    def hovered(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_hovered(rx, ry, self.w, self.h)
+
+    def pressed(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_pressed(rx, ry, self.w, self.h)
+
+    def clicked(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_clicked(rx, ry, self.w, self.h, self.hotkey_ch)
+
+    def draw(self):
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        draw_Beveled_Box(rx, ry, self.w, self.h, self.bg_col, 0)
+
+class StatusBar:
+    def __init__(self, text="Ready", w=248, h=14):
+        self.x = 0
+        self.y = 0
+        self.w = w
+        self.h = h
+        self.text = text
+        self.bg_col = color.LIGHT_GRAY
+        self.fg_col = color.BLACK
+        self.cur_x = 4
+        self.cur_y = 2
+        self.gap_px = 4
+        self.pad_px = 2
+        self.mar_t = 0
+        self.mar_b = 0
+        self.mar_l = 0
+        self.mar_r = 0
+        self.hotkey_ch = 0
+        self.flex_grow = 0
+        self.col_span = 1
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+
+    def padding(self, p):
+        self.pad_px = p
+        return self
+
+    def margin(self, m):
+        self.mar_t = m
+        self.mar_b = m
+        self.mar_l = m
+        self.mar_r = m
+        return self
+
+    def size(self, w, h):
+        self.w = w
+        self.h = h
+        return self
+
+    def pos(self, x, y):
+        self.x = x
+        self.y = y
+        self.cur_x = x + 4
+        self.cur_y = y + 2
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def translate(self, dx, dy):
+        self.x = self.x + dx
+        self.y = self.y + dy
+        self.cur_x = self.cur_x + dx
+        self.cur_y = self.cur_y + dy
+        return self
+
+    def bg(self, col):
+        self.bg_col = col
+        return self
+
+    def fg(self, col):
+        self.fg_col = col
+        return self
+
+    def cls(self, name=""):
+        return self
+
+    def grow(self, weight=1):
+        self.flex_grow = weight
+        return self
+
+    def span(self, cols=1):
+        self.col_span = cols
+        return self
+
+    def hotkey(self, ch_str=""):
+        if len(ch_str) > 0:
+            self.hotkey_ch = ord(ch_str[0])
+        return self
+
+    def tooltip(self, text_str=""):
+        return self
+
+    def set_text(self, txt=""):
+        self.text = txt
+        return self
+
+    def add(self, child):
+        if self.cur_x <= 4 and self.x > 0:
+            self.cur_x = self.x + 4
+        child.x = self.cur_x
+        child.y = self.y + 2
+        child._ox = self._ox
+        child._oy = self._oy
+        self.cur_x = self.cur_x + child.w + self.gap_px
+        return self
+
+    def hovered(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_hovered(rx, ry, self.w, self.h)
+
+    def pressed(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_pressed(rx, ry, self.w, self.h)
+
+    def clicked(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_clicked(rx, ry, self.w, self.h, self.hotkey_ch)
+
+    def draw(self):
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        draw_Beveled_Box(rx, ry, self.w, self.h, self.bg_col, 1)
+        txt = self.text
+        max_c = (self.w - 8) // 8
+        if max_c < 0:
+            max_c = 0
+        if len(txt) > max_c:
+            txt = txt[:max_c]
+        if len(txt) > 0:
+            vga.draw_text(rx + 4, ry + 3, txt, self.fg_col)
+
+class Card:
+    def __init__(self, title="", w=120, h=64, bg_col=15):
+        self.x = 0
+        self.y = 0
+        self.w = w
+        self.h = h
+        self.title = title
+        self.bg_col = bg_col
+        self.acc_col = color.BLUE
+        self.pad_px = 4
+        self.gap_px = 3
+        self.cur_x = 4
+        self.cur_y = 16
+        self.mar_t = 0
+        self.mar_b = 0
+        self.mar_l = 0
+        self.mar_r = 0
+        self.hotkey_ch = 0
+        self.flex_grow = 0
+        self.col_span = 1
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+
+    def padding(self, p):
+        self.pad_px = p
+        self.cur_x = self.x + p
+        self.cur_y = self.y + 12 + p
+        return self
+
+    def gap(self, g):
+        self.gap_px = g
+        return self
+
+    def margin(self, m):
+        self.mar_t = m
+        self.mar_b = m
+        self.mar_l = m
+        self.mar_r = m
+        return self
+
+    def size(self, w, h):
+        self.w = w
+        self.h = h
+        return self
+
+    def pos(self, x, y):
+        self.x = x
+        self.y = y
+        self.cur_x = x + self.pad_px
+        self.cur_y = y + 12 + self.pad_px
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def translate(self, dx, dy):
+        self.x = self.x + dx
+        self.y = self.y + dy
+        self.cur_x = self.cur_x + dx
+        self.cur_y = self.cur_y + dy
+        return self
+
+    def bg(self, col):
+        self.bg_col = col
+        return self
+
+    def fg(self, col):
+        self.acc_col = col
+        return self
+
+    def cls(self, name=""):
+        return self
+
+    def grow(self, weight=1):
+        self.flex_grow = weight
+        return self
+
+    def span(self, cols=1):
+        self.col_span = cols
+        return self
+
+    def hotkey(self, ch_str=""):
+        if len(ch_str) > 0:
+            self.hotkey_ch = ord(ch_str[0])
+        return self
+
+    def tooltip(self, text_str=""):
+        return self
+
+    def add(self, child):
+        if self.cur_x <= self.pad_px and self.x > 0:
+            self.cur_x = self.x + self.pad_px
+        if self.cur_y <= 16 and self.y > 0:
+            self.cur_y = self.y + 12 + self.pad_px
+        child.x = self.cur_x + child.mar_l
+        child.y = self.cur_y + child.mar_t
+        child.cur_x = child.x + child.pad_px
+        child.cur_y = child.y + child.pad_px
+        child._ox = self._ox
+        child._oy = self._oy
+        self.cur_y = self.cur_y + child.h + child.mar_t + child.mar_b + self.gap_px
+        return self
+
+    def hovered(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_hovered(rx, ry, self.w, self.h)
+
+    def pressed(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_pressed(rx, ry, self.w, self.h)
+
+    def clicked(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_clicked(rx, ry, self.w, self.h, self.hotkey_ch)
+
+    def draw(self):
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        draw_Beveled_Box(rx, ry, self.w, self.h, self.bg_col, 0)
+        if len(self.title) > 0:
+            draw_Header_Bar(rx + 2, ry + 2, self.w - 4, 11, self.acc_col, self.title, color.WHITE)

@@ -1,0 +1,1122 @@
+# ==============================================================================
+# Lama2D v2.0 - 2D Game Engine & Level Editor for LamaOS (320x200 VGA)
+# Uses new TensorLang features: @inline hot helpers, mem.rodata_u8/i16 LUTs,
+# clipped vga.draw_span / vga.draw_column raster primitives, and PIT profiler.
+# Launch from shell: game2d [optional /HOME/MY.LVL]
+# ==============================================================================
+import vga
+import keyb
+import mouse
+import cpu
+import mem
+import irq
+import pit
+from api.sys_api import kticks, sys_get_arg
+from api.fs_api import fs_exists, fs_open, fs_read_fd, fs_write_fd, fs_close, fs_mkdir
+
+# --- Map & Layout Constants ---
+MAP_W = 20
+MAP_H = 12
+MAP_SIZE = 240
+TILE_PX = 12
+MAP_X = 8
+MAP_Y = 18
+SHADOW_SEG = 0x8000
+
+# --- Tile / Object IDs ---
+T_AIR    = 0
+T_GRASS  = 1
+T_BRICK  = 2
+T_PLAT   = 3
+T_SPIKE  = 4
+T_COIN   = 5
+T_GOAL   = 6
+T_SPAWN  = 7
+T_ENEMY  = 8
+T_SPRING = 9
+
+# --- Modes ---
+MODE_EDIT = 0
+MODE_PLAY = 1
+
+# --- Fixed-point (x4 sub-pixel) physics ---
+TILE_FP = 48
+PLR_W_FP = 32
+PLR_H_FP = 40
+GRAV_FP = 2
+MAX_FALL_FP = 24
+MOVE_SPEED_FP = 12
+JUMP_FP = -19
+SPRING_FP = -27
+STOMP_FP = -15
+
+MAX_ENEMIES = 12
+MAX_PARTICLES = 24
+
+# --- Zero-disk .bss buffers ---
+edit_map = mem.buffer(240)
+play_map = mem.buffer(240)
+io_buf = mem.buffer(280)
+
+en_active = mem.buffer(12)
+en_x = mem.buffer(24)
+en_y = mem.buffer(24)
+en_vx = mem.buffer(12)
+
+pt_active = mem.buffer(24)
+pt_x = mem.buffer(48)
+pt_y = mem.buffer(48)
+pt_vx = mem.buffer(24)
+pt_vy = mem.buffer(24)
+pt_col = mem.buffer(24)
+pt_life = mem.buffer(24)
+
+# --- Static .rodata LUTs (zero init code) ---
+LUT_MAGIC_L2D1 = mem.rodata_u8(76, 50, 68, 49)      # "L2D1"
+LUT_BURST_DX   = mem.rodata_i16(-2, -1, 1, 2)
+LUT_BURST_DY   = mem.rodata_i16(-3, -2, -2, -3)
+
+# --- Engine State ---
+mode = 0
+cur_tile = 1
+show_grid = 1
+show_prof = 0
+last_prof = 0
+sfx_on = 1
+preset_idx = 0
+active_path = "/HOME/GAME.LVL"
+status_msg = "EDIT: Paint & PLAY"
+
+COL_UI_BG = 7
+COL_UI_DARK = 8
+COL_UI_HI = 15
+COL_SKY = 9
+COL_SKY_TOP = 1
+
+px_fp = 48
+py_fp = 48
+vx_fp = 0
+vy_fp = 0
+p_ground = 0
+p_dir = 1
+p_alive = 1
+p_won = 0
+score = 0
+coins_left = 0
+coins_total = 0
+play_ticks = 0
+anim_tick = 0
+move_hold_l = 0
+move_hold_r = 0
+jump_buffer = 0
+
+painting = 0
+paint_val = 1
+
+
+# ==============================================================================
+# @inline Hot Helpers (expanded at call sites — zero call/ret overhead)
+# ==============================================================================
+
+@inline
+def clamp_i(v: int, lo: int, hi: int) -> int:
+    if v < lo:
+        return lo
+    if v > hi:
+        return hi
+    return v
+
+
+@inline
+def is_solid_tile(t: int) -> int:
+    if t == T_GRASS:
+        return 1
+    if t == T_BRICK:
+        return 1
+    return 0
+
+
+@inline
+def read_i16(buf: int, idx: int) -> int:
+    return mem.read16(cpu.ds(), buf + idx * 2)
+
+
+@inline
+def write_i16(buf: int, idx: int, val: int):
+    mem.write16(cpu.ds(), buf + idx * 2, val & 0xFFFF)
+
+
+@inline
+def read_i8(buf: int, idx: int) -> int:
+    return mem.read8(cpu.ds(), buf + idx)
+
+
+@inline
+def write_i8(buf: int, idx: int, val: int):
+    mem.write8(cpu.ds(), buf + idx, val & 0xFF)
+
+
+def decode_i8(v: int) -> int:
+    if v >= 128:
+        return v - 256
+    return v
+
+
+def beep(freq: int, dur: int):
+    if sfx_on == 1:
+        irq.syscall(27, freq, dur, 0)
+
+
+def silence_speaker():
+    cpu.outb(0x61, cpu.inb(0x61) & 0xFC)
+
+
+def draw_bevel(x: int, y: int, w: int, h: int, bg: int, sunken: int):
+    hi = COL_UI_HI
+    lo = COL_UI_DARK
+    if sunken == 1:
+        hi = COL_UI_DARK
+        lo = COL_UI_HI
+    vga.fill_rect(x, y, w, h, bg)
+    vga.draw_span(SHADOW_SEG, y, x, x + w - 1, hi)
+    vga.draw_column(SHADOW_SEG, x, y, y + h - 1, hi)
+    vga.draw_span(SHADOW_SEG, y + h - 1, x, x + w - 1, lo)
+    vga.draw_column(SHADOW_SEG, x + w - 1, y, y + h - 1, lo)
+
+
+def draw_btn(x: int, y: int, w: int, h: int, lbl: str, bg: int, fg: int, active: int):
+    draw_bevel(x, y, w, h, bg, active)
+    tx = x + ((w - len(lbl) * 8) // 2)
+    ty = y + ((h - 8) // 2)
+    if tx < x + 1:
+        tx = x + 1
+    vga.draw_text(tx, ty, lbl, fg)
+
+
+def set_status(msg: str):
+    global status_msg
+    status_msg = msg
+
+
+# ==============================================================================
+# Tilemap Access
+# ==============================================================================
+
+def map_get(buf: int, tx: int, ty: int) -> int:
+    if tx < 0 or tx >= MAP_W or ty < 0 or ty >= MAP_H:
+        return T_BRICK
+    return mem.read8(cpu.ds(), buf + ty * MAP_W + tx)
+
+
+def map_set(buf: int, tx: int, ty: int, val: int):
+    if tx >= 0 and tx < MAP_W and ty >= 0 and ty < MAP_H:
+        mem.write8(cpu.ds(), buf + ty * MAP_W + tx, val)
+
+
+def set_row_tiles(row_y: int, x0: int, x1: int, tile: int):
+    x = x0
+    while x <= x1:
+        map_set(edit_map, x, row_y, tile)
+        x = x + 1
+
+
+def clear_spawn_tiles():
+    i = 0
+    ds = cpu.ds()
+    while i < MAP_SIZE:
+        if mem.read8(ds, edit_map + i) == T_SPAWN:
+            mem.write8(ds, edit_map + i, T_AIR)
+        i = i + 1
+
+
+def clear_map():
+    mem.fill(cpu.ds(), edit_map, T_AIR, MAP_SIZE)
+    set_row_tiles(11, 0, 19, T_GRASS)
+    map_set(edit_map, 1, 10, T_SPAWN)
+    map_set(edit_map, 18, 10, T_GOAL)
+    set_status("Map cleared")
+
+
+def load_preset_demo():
+    mem.fill(cpu.ds(), edit_map, T_AIR, MAP_SIZE)
+    set_row_tiles(11, 0, 6, T_GRASS)
+    set_row_tiles(11, 9, 14, T_GRASS)
+    set_row_tiles(11, 16, 19, T_GRASS)
+    map_set(edit_map, 7, 11, T_SPIKE)
+    map_set(edit_map, 8, 11, T_SPIKE)
+    map_set(edit_map, 15, 11, T_SPIKE)
+    set_row_tiles(8, 3, 6, T_PLAT)
+    set_row_tiles(6, 7, 10, T_BRICK)
+    set_row_tiles(9, 11, 13, T_PLAT)
+    set_row_tiles(5, 12, 15, T_PLAT)
+    set_row_tiles(7, 16, 19, T_GRASS)
+    set_row_tiles(8, 16, 19, T_BRICK)
+    set_row_tiles(9, 16, 19, T_BRICK)
+    set_row_tiles(10, 16, 19, T_BRICK)
+    map_set(edit_map, 10, 10, T_SPRING)
+    map_set(edit_map, 4, 7, T_COIN)
+    map_set(edit_map, 5, 7, T_COIN)
+    map_set(edit_map, 8, 5, T_COIN)
+    map_set(edit_map, 9, 5, T_COIN)
+    map_set(edit_map, 13, 4, T_COIN)
+    map_set(edit_map, 14, 4, T_COIN)
+    map_set(edit_map, 12, 10, T_ENEMY)
+    map_set(edit_map, 17, 6, T_ENEMY)
+    map_set(edit_map, 1, 10, T_SPAWN)
+    map_set(edit_map, 18, 6, T_GOAL)
+    set_status("Preset: Demo Park")
+
+
+def load_preset_towers():
+    mem.fill(cpu.ds(), edit_map, T_AIR, MAP_SIZE)
+    set_row_tiles(11, 0, 19, T_BRICK)
+    y = 7
+    while y <= 10:
+        map_set(edit_map, 5, y, T_BRICK)
+        map_set(edit_map, 11, y, T_BRICK)
+        map_set(edit_map, 15, y, T_BRICK)
+        y = y + 1
+    set_row_tiles(6, 5, 6, T_GRASS)
+    set_row_tiles(6, 10, 12, T_GRASS)
+    set_row_tiles(6, 15, 19, T_GRASS)
+    map_set(edit_map, 3, 10, T_SPRING)
+    map_set(edit_map, 8, 10, T_SPRING)
+    map_set(edit_map, 13, 10, T_SPRING)
+    set_row_tiles(3, 7, 10, T_PLAT)
+    map_set(edit_map, 6, 10, T_SPIKE)
+    map_set(edit_map, 7, 10, T_SPIKE)
+    map_set(edit_map, 12, 10, T_SPIKE)
+    map_set(edit_map, 14, 10, T_SPIKE)
+    map_set(edit_map, 5, 5, T_COIN)
+    map_set(edit_map, 8, 2, T_COIN)
+    map_set(edit_map, 9, 2, T_COIN)
+    map_set(edit_map, 16, 5, T_COIN)
+    map_set(edit_map, 11, 5, T_ENEMY)
+    map_set(edit_map, 17, 5, T_ENEMY)
+    map_set(edit_map, 1, 10, T_SPAWN)
+    map_set(edit_map, 18, 5, T_GOAL)
+    set_status("Preset: Towers")
+
+
+def cycle_preset():
+    global preset_idx
+    preset_idx = (preset_idx + 1) % 3
+    if preset_idx == 0:
+        load_preset_demo()
+    elif preset_idx == 1:
+        load_preset_towers()
+    else:
+        clear_map()
+        set_status("Preset: Blank")
+    beep(587, 1)
+
+
+# ==============================================================================
+# File I/O: Compact Binary Format "L2D1" (using .rodata magic LUT)
+# ==============================================================================
+
+def save_level() -> int:
+    ds = cpu.ds()
+    fs_mkdir("/HOME")
+    mem.copy(ds, io_buf, ds, LUT_MAGIC_L2D1, 4)
+    mem.write8(ds, io_buf + 4, MAP_W)
+    mem.write8(ds, io_buf + 5, MAP_H)
+    mem.write8(ds, io_buf + 6, GRAV_FP)
+    mem.write8(ds, io_buf + 7, 2)
+    mem.fill(ds, io_buf + 8, 0, 8)
+    mem.copy(ds, io_buf + 16, ds, edit_map, MAP_SIZE)
+
+    fd = fs_open(active_path, 1)
+    if fd == 0xFFFF:
+        set_status("Save failed!")
+        beep(200, 2)
+        return 0
+    written = fs_write_fd(fd, io_buf, 16 + MAP_SIZE)
+    fs_close(fd)
+    if written >= 16 + MAP_SIZE:
+        set_status("Saved GAME.LVL")
+        beep(880, 1)
+        return 1
+    set_status("Write error!")
+    beep(200, 2)
+    return 0
+
+
+def load_level() -> int:
+    ds = cpu.ds()
+    if fs_exists(active_path) == 0:
+        set_status("No GAME.LVL")
+        beep(240, 1)
+        return 0
+    fd = fs_open(active_path, 0)
+    if fd == 0xFFFF:
+        set_status("Open error!")
+        return 0
+    n = fs_read_fd(fd, io_buf, 16 + MAP_SIZE)
+    fs_close(fd)
+    if n < 16 + MAP_SIZE:
+        set_status("Bad file size")
+        return 0
+    i = 0
+    while i < 4:
+        if mem.read8(ds, io_buf + i) != mem.read8(ds, LUT_MAGIC_L2D1 + i):
+            set_status("Bad L2D header")
+            return 0
+        i = i + 1
+    mem.copy(ds, edit_map, ds, io_buf + 16, MAP_SIZE)
+    set_status("Loaded GAME.LVL")
+    beep(740, 1)
+    return 1
+
+
+# ==============================================================================
+# Particles (using .rodata velocity LUTs)
+# ==============================================================================
+
+def clear_particles():
+    mem.fill(cpu.ds(), pt_active, 0, MAX_PARTICLES)
+
+
+def spawn_burst(cx: int, cy: int, col: int, count: int):
+    ds = cpu.ds()
+    spawned = 0
+    i = 0
+    while i < MAX_PARTICLES and spawned < count:
+        if mem.read8(ds, pt_active + i) == 0:
+            lut_i = spawned & 3
+            mem.write8(ds, pt_active + i, 1)
+            write_i16(pt_x, i, cx)
+            write_i16(pt_y, i, cy)
+            write_i8(pt_vx, i, mem.read16(ds, LUT_BURST_DX + lut_i * 2))
+            write_i8(pt_vy, i, mem.read16(ds, LUT_BURST_DY + lut_i * 2))
+            mem.write8(ds, pt_col + i, col)
+            mem.write8(ds, pt_life + i, 8 + lut_i)
+            spawned = spawned + 1
+        i = i + 1
+
+
+def step_particles():
+    ds = cpu.ds()
+    i = 0
+    while i < MAX_PARTICLES:
+        if mem.read8(ds, pt_active + i) == 1:
+            life = mem.read8(ds, pt_life + i) - 1
+            if life <= 0:
+                mem.write8(ds, pt_active + i, 0)
+            else:
+                mem.write8(ds, pt_life + i, life)
+                x = read_i16(pt_x, i) + decode_i8(read_i8(pt_vx, i))
+                y = read_i16(pt_y, i) + decode_i8(read_i8(pt_vy, i))
+                vy = clamp_i(decode_i8(read_i8(pt_vy, i)) + 1, -6, 4)
+                write_i16(pt_x, i, x)
+                write_i16(pt_y, i, y)
+                write_i8(pt_vy, i, vy)
+        i = i + 1
+
+
+# ==============================================================================
+# Runtime Play Initialization & Physics
+# ==============================================================================
+
+def start_play():
+    global mode, px_fp, py_fp, vx_fp, vy_fp, p_ground, p_dir, p_alive, p_won
+    global score, coins_left, coins_total, play_ticks, move_hold_l, move_hold_r, jump_buffer
+    ds = cpu.ds()
+    mem.copy(ds, play_map, ds, edit_map, MAP_SIZE)
+    mem.fill(ds, en_active, 0, MAX_ENEMIES)
+    clear_particles()
+
+    spawn_x = 1
+    spawn_y = 9
+    en_cnt = 0
+    coins_total = 0
+
+    ty = 0
+    while ty < MAP_H:
+        tx = 0
+        while tx < MAP_W:
+            t = map_get(play_map, tx, ty)
+            if t == T_SPAWN:
+                spawn_x = tx
+                spawn_y = ty
+                map_set(play_map, tx, ty, T_AIR)
+            elif t == T_COIN:
+                coins_total = coins_total + 1
+            elif t == T_ENEMY:
+                if en_cnt < MAX_ENEMIES:
+                    mem.write8(ds, en_active + en_cnt, 1)
+                    write_i16(en_x, en_cnt, tx * TILE_FP + 4)
+                    write_i16(en_y, en_cnt, ty * TILE_FP + 12)
+                    write_i8(en_vx, en_cnt, -1)
+                    en_cnt = en_cnt + 1
+                map_set(play_map, tx, ty, T_AIR)
+            tx = tx + 1
+        ty = ty + 1
+
+    px_fp = spawn_x * TILE_FP + 8
+    py_fp = spawn_y * TILE_FP + 8
+    vx_fp = 0
+    vy_fp = 0
+    p_ground = 0
+    p_dir = 1
+    p_alive = 1
+    p_won = 0
+    score = 0
+    coins_left = coins_total
+    play_ticks = 0
+    move_hold_l = 0
+    move_hold_r = 0
+    jump_buffer = 0
+    mode = MODE_PLAY
+    set_status("PLAY: A/D Move SPC Jump")
+    beep(523, 1)
+
+
+def enter_edit():
+    global mode, painting
+    mode = MODE_EDIT
+    painting = 0
+    silence_speaker()
+    set_status("EDIT: Paint & PLAY")
+
+
+def kill_player():
+    global p_alive
+    if p_alive == 1:
+        p_alive = 0
+        spawn_burst((px_fp >> 2) + 4, (py_fp >> 2) + 5, 12, 10)
+        beep(180, 3)
+        set_status("OUCH! [R]etry [E]dit")
+
+
+def win_level():
+    global p_won, score
+    if p_won == 0:
+        p_won = 1
+        score = score + 100
+        spawn_burst((px_fp >> 2) + 4, (py_fp >> 2) + 4, 14, 12)
+        beep(784, 2)
+        set_status("CLEAR! [R]eplay [E]dit")
+
+
+def step_enemies():
+    global vy_fp, score
+    ds = cpu.ds()
+    i = 0
+    while i < MAX_ENEMIES:
+        if mem.read8(ds, en_active + i) == 1:
+            ex = read_i16(en_x, i)
+            ey = read_i16(en_y, i)
+            evx = decode_i8(read_i8(en_vx, i))
+            nx = ex + evx * 4
+
+            turn = 0
+            if nx < 0 or nx + 36 > MAP_W * TILE_FP:
+                turn = 1
+            else:
+                if evx < 0:
+                    chk_tx = nx // TILE_FP
+                else:
+                    chk_tx = (nx + 35) // TILE_FP
+                mid_ty = (ey + 16) // TILE_FP
+                foot_ty = (ey + 36) // TILE_FP
+                if is_solid_tile(map_get(play_map, chk_tx, mid_ty)) == 1:
+                    turn = 1
+                elif is_solid_tile(map_get(play_map, chk_tx, foot_ty)) == 0 and map_get(play_map, chk_tx, foot_ty) != T_PLAT:
+                    turn = 1
+
+            if turn == 1:
+                write_i8(en_vx, i, 0 - evx)
+            else:
+                write_i16(en_x, i, nx)
+                ex = nx
+
+            if p_alive == 1 and p_won == 0:
+                if px_fp + PLR_W_FP > ex + 4 and px_fp < ex + 36:
+                    if py_fp + PLR_H_FP > ey + 4 and py_fp < ey + 36:
+                        if vy_fp > 0 and py_fp + PLR_H_FP <= ey + 22:
+                            mem.write8(ds, en_active + i, 0)
+                            vy_fp = STOMP_FP
+                            score = score + 50
+                            spawn_burst((ex >> 2) + 5, (ey >> 2) + 4, 10, 8)
+                            beep(660, 1)
+                        else:
+                            kill_player()
+        i = i + 1
+
+
+def step_player():
+    global px_fp, py_fp, vx_fp, vy_fp, p_ground, p_dir, score, coins_left, play_ticks
+    global move_hold_l, move_hold_r, jump_buffer
+    if p_alive == 0 or p_won == 1:
+        return
+
+    play_ticks = play_ticks + 1
+
+    if move_hold_l > 0 and move_hold_r == 0:
+        vx_fp = 0 - MOVE_SPEED_FP
+        p_dir = -1
+        move_hold_l = move_hold_l - 1
+    elif move_hold_r > 0 and move_hold_l == 0:
+        vx_fp = MOVE_SPEED_FP
+        p_dir = 1
+        move_hold_r = move_hold_r - 1
+    else:
+        vx_fp = 0
+        if move_hold_l > 0:
+            move_hold_l = move_hold_l - 1
+        if move_hold_r > 0:
+            move_hold_r = move_hold_r - 1
+
+    if jump_buffer > 0:
+        jump_buffer = jump_buffer - 1
+        if p_ground == 1:
+            vy_fp = JUMP_FP
+            p_ground = 0
+            jump_buffer = 0
+            beep(440, 1)
+
+    vy_fp = clamp_i(vy_fp + GRAV_FP, -40, MAX_FALL_FP)
+
+    nx = clamp_i(px_fp + vx_fp, 0, MAP_W * TILE_FP - PLR_W_FP)
+    ty0 = py_fp // TILE_FP
+    ty1 = (py_fp + PLR_H_FP - 1) // TILE_FP
+    if vx_fp > 0:
+        tx = (nx + PLR_W_FP - 1) // TILE_FP
+        if is_solid_tile(map_get(play_map, tx, ty0)) == 1 or is_solid_tile(map_get(play_map, tx, ty1)) == 1:
+            nx = tx * TILE_FP - PLR_W_FP
+            vx_fp = 0
+    elif vx_fp < 0:
+        tx = nx // TILE_FP
+        if is_solid_tile(map_get(play_map, tx, ty0)) == 1 or is_solid_tile(map_get(play_map, tx, ty1)) == 1:
+            nx = (tx + 1) * TILE_FP
+            vx_fp = 0
+    px_fp = nx
+
+    old_bot = py_fp + PLR_H_FP
+    ny = py_fp + vy_fp
+    p_ground = 0
+    tx0 = px_fp // TILE_FP
+    tx1 = (px_fp + PLR_W_FP - 1) // TILE_FP
+
+    if vy_fp > 0:
+        ty = (ny + PLR_H_FP - 1) // TILE_FP
+        hit_solid = 0
+        if is_solid_tile(map_get(play_map, tx0, ty)) == 1 or is_solid_tile(map_get(play_map, tx1, ty)) == 1:
+            hit_solid = 1
+        elif old_bot <= ty * TILE_FP + 4:
+            if map_get(play_map, tx0, ty) == T_PLAT or map_get(play_map, tx1, ty) == T_PLAT:
+                hit_solid = 1
+        if hit_solid == 1:
+            ny = ty * TILE_FP - PLR_H_FP
+            vy_fp = 0
+            p_ground = 1
+    elif vy_fp < 0:
+        ty = ny // TILE_FP
+        if is_solid_tile(map_get(play_map, tx0, ty)) == 1 or is_solid_tile(map_get(play_map, tx1, ty)) == 1:
+            ny = (ty + 1) * TILE_FP
+            vy_fp = 0
+    py_fp = ny
+
+    if py_fp > MAP_H * TILE_FP:
+        kill_player()
+        return
+
+    cx_t = (px_fp + PLR_W_FP // 2) // TILE_FP
+    cy_t = (py_fp + PLR_H_FP // 2) // TILE_FP
+    ft_t = (py_fp + PLR_H_FP - 2) // TILE_FP
+    t_mid = map_get(play_map, cx_t, cy_t)
+    t_foot = map_get(play_map, cx_t, ft_t)
+
+    if t_mid == T_COIN:
+        map_set(play_map, cx_t, cy_t, T_AIR)
+        score = score + 10
+        coins_left = coins_left - 1
+        spawn_burst(cx_t * TILE_PX + 6, cy_t * TILE_PX + 6, 14, 6)
+        beep(988, 1)
+    elif t_foot == T_COIN:
+        map_set(play_map, cx_t, ft_t, T_AIR)
+        score = score + 10
+        coins_left = coins_left - 1
+        spawn_burst(cx_t * TILE_PX + 6, ft_t * TILE_PX + 6, 14, 6)
+        beep(988, 1)
+
+    if t_mid == T_GOAL or t_foot == T_GOAL:
+        win_level()
+        return
+    if t_mid == T_SPIKE or t_foot == T_SPIKE:
+        kill_player()
+        return
+    if t_foot == T_SPRING and vy_fp >= 0:
+        vy_fp = SPRING_FP
+        p_ground = 0
+        spawn_burst(cx_t * TILE_PX + 6, ft_t * TILE_PX + 4, 11, 6)
+        beep(700, 1)
+
+
+def step_game():
+    global anim_tick
+    anim_tick = anim_tick + 1
+    if mode == MODE_PLAY:
+        step_player()
+        step_enemies()
+        step_particles()
+
+
+# ==============================================================================
+# Sprite & Tile Renderer
+# ==============================================================================
+
+def draw_tile_sprite(sx: int, sy: int, tile: int, in_play: int):
+    if tile == T_GRASS:
+        vga.fill_rect(sx, sy, 12, 12, 6)
+        vga.fill_rect(sx, sy, 12, 4, 2)
+        vga.draw_span(SHADOW_SEG, sy, sx, sx + 11, 10)
+        vga.pixel(sx + 2, sy + 6, 14)
+        vga.pixel(sx + 8, sy + 9, 14)
+    elif tile == T_BRICK:
+        vga.fill_rect(sx, sy, 12, 12, 4)
+        vga.draw_span(SHADOW_SEG, sy + 5, sx, sx + 11, 8)
+        vga.draw_span(SHADOW_SEG, sy + 11, sx, sx + 11, 8)
+        vga.draw_column(SHADOW_SEG, sx + 5, sy, sy + 4, 8)
+        vga.draw_column(SHADOW_SEG, sx + 11, sy + 6, sy + 11, 8)
+        vga.draw_span(SHADOW_SEG, sy, sx, sx + 10, 12)
+    elif tile == T_PLAT:
+        vga.fill_rect(sx, sy, 12, 4, 6)
+        vga.draw_span(SHADOW_SEG, sy, sx, sx + 11, 14)
+        vga.draw_span(SHADOW_SEG, sy + 3, sx, sx + 11, 0)
+    elif tile == T_SPIKE:
+        vga.fill_rect(sx + 1, sy + 9, 10, 3, 7)
+        vga.fill_rect(sx + 2, sy + 6, 3, 3, 15)
+        vga.pixel(sx + 3, sy + 4, 12)
+        vga.pixel(sx + 3, sy + 5, 15)
+        vga.fill_rect(sx + 7, sy + 6, 3, 3, 15)
+        vga.pixel(sx + 8, sy + 4, 12)
+        vga.pixel(sx + 8, sy + 5, 15)
+    elif tile == T_COIN:
+        bob = 0
+        if in_play == 1 and (anim_tick & 8) != 0:
+            bob = -1
+        vga.fill_rect(sx + 3, sy + 3 + bob, 6, 6, 14)
+        vga.fill_rect(sx + 4, sy + 2 + bob, 4, 8, 14)
+        vga.draw_column(SHADOW_SEG, sx + 5, sy + 4 + bob, sy + 7 + bob, 15)
+    elif tile == T_GOAL:
+        wave = 0
+        if in_play == 1 and (anim_tick & 4) != 0:
+            wave = 1
+        vga.draw_column(SHADOW_SEG, sx + 2, sy + 1, sy + 11, 15)
+        vga.fill_rect(sx + 3, sy + 1 + wave, 7, 5, 12)
+        vga.fill_rect(sx + 4, sy + 2 + wave, 3, 2, 14)
+        vga.pixel(sx + 2, sy, 14)
+    elif tile == T_SPAWN:
+        vga.fill_rect(sx + 2, sy + 2, 8, 8, 11)
+        vga.fill_rect(sx + 4, sy + 4, 4, 4, 15)
+        vga.pixel(sx + 5, sy + 5, 0)
+    elif tile == T_ENEMY:
+        vga.fill_rect(sx + 1, sy + 5, 10, 6, 10)
+        vga.fill_rect(sx + 2, sy + 4, 8, 2, 10)
+        vga.fill_rect(sx + 3, sy + 6, 2, 2, 15)
+        vga.fill_rect(sx + 7, sy + 6, 2, 2, 15)
+        vga.pixel(sx + 3, sy + 7, 0)
+        vga.pixel(sx + 7, sy + 7, 0)
+    elif tile == T_SPRING:
+        vga.fill_rect(sx + 1, sy + 9, 10, 3, 8)
+        vga.fill_rect(sx + 1, sy + 5, 10, 2, 11)
+        vga.draw_span(SHADOW_SEG, sy + 5, sx + 2, sx + 9, 15)
+        vga.draw_column(SHADOW_SEG, sx + 3, sy + 7, sy + 8, 7)
+        vga.draw_column(SHADOW_SEG, sx + 8, sy + 7, sy + 8, 7)
+
+
+def draw_player():
+    x = MAP_X + (px_fp >> 2)
+    y = MAP_Y + (py_fp >> 2)
+    if p_alive == 0:
+        return
+    vga.fill_rect(x + 1, y, 6, 4, 15)
+    vga.fill_rect(x, y, 8, 2, 12)
+    if p_dir > 0:
+        vga.pixel(x + 5, y + 2, 0)
+    else:
+        vga.pixel(x + 2, y + 2, 0)
+    vga.fill_rect(x + 1, y + 4, 6, 4, 11)
+    if p_ground == 1 and vx_fp != 0 and (anim_tick & 2) != 0:
+        vga.fill_rect(x, y + 8, 3, 2, 4)
+        vga.fill_rect(x + 5, y + 8, 3, 2, 4)
+    else:
+        vga.fill_rect(x + 1, y + 8, 2, 2, 4)
+        vga.fill_rect(x + 5, y + 8, 2, 2, 4)
+
+
+def draw_enemies():
+    ds = cpu.ds()
+    i = 0
+    while i < MAX_ENEMIES:
+        if mem.read8(ds, en_active + i) == 1:
+            ex = MAP_X + (read_i16(en_x, i) >> 2)
+            ey = MAP_Y + (read_i16(en_y, i) >> 2)
+            squish = 0
+            if (anim_tick & 4) != 0:
+                squish = 1
+            vga.fill_rect(ex, ey + 1 + squish, 9, 6 - squish, 10)
+            vga.fill_rect(ex + 1, ey + squish, 7, 2, 10)
+            vga.pixel(ex + 2, ey + 3 + squish, 0)
+            vga.pixel(ex + 6, ey + 3 + squish, 0)
+        i = i + 1
+
+
+def draw_particles():
+    ds = cpu.ds()
+    i = 0
+    while i < MAX_PARTICLES:
+        if mem.read8(ds, pt_active + i) == 1:
+            x = MAP_X + read_i16(pt_x, i)
+            y = MAP_Y + read_i16(pt_y, i)
+            if x >= MAP_X and x < MAP_X + MAP_W * TILE_PX and y >= MAP_Y and y < MAP_Y + MAP_H * TILE_PX:
+                vga.fill_rect(x, y, 2, 2, mem.read8(ds, pt_col + i))
+        i = i + 1
+
+
+# ==============================================================================
+# UI Render (with fast vga.fill_seg + PIT frame profiler)
+# ==============================================================================
+
+def draw_toolbar():
+    draw_bevel(0, 0, 320, 16, COL_UI_BG, 0)
+    if mode == MODE_PLAY:
+        draw_btn(2, 2, 44, 12, "EDIT", 14, 0, 0)
+    else:
+        draw_btn(2, 2, 44, 12, "PLAY", 10, 0, 0)
+    draw_btn(48, 2, 34, 12, "LVL", COL_UI_BG, 0, 0)
+    draw_btn(84, 2, 40, 12, "LOAD", COL_UI_BG, 0, 0)
+    draw_btn(126, 2, 40, 12, "SAVE", COL_UI_BG, 0, 0)
+    draw_btn(168, 2, 34, 12, "CLR", COL_UI_BG, 0, 0)
+    if sfx_on == 1:
+        draw_btn(204, 2, 34, 12, "SFX", 11, 0, 0)
+    else:
+        draw_btn(204, 2, 34, 12, "MUT", COL_UI_BG, 8, 1)
+
+    if show_prof == 1:
+        vga.draw_text(242, 4, "T:" + str(last_prof), 4)
+    elif mode == MODE_PLAY:
+        vga.draw_text(244, 4, "SCR:" + str(score), 1)
+    else:
+        vga.draw_text(246, 4, "LAMA 2D", 1)
+
+
+def draw_palette_panel():
+    draw_bevel(252, 17, 66, 146, COL_UI_BG, 0)
+    vga.draw_text(260, 20, "TILES", 1)
+    i = 0
+    while i < 10:
+        col_i = i & 1
+        row_i = i >> 1
+        bx = 256 + col_i * 30
+        by = 31 + row_i * 25
+        if i == cur_tile:
+            draw_bevel(bx - 1, by - 1, 28, 23, 14, 0)
+            vga.fill_rect(bx + 1, by + 1, 24, 19, COL_SKY)
+        else:
+            draw_bevel(bx, by, 26, 21, COL_SKY, 1)
+        if i > 0:
+            draw_tile_sprite(bx + 7, by + 4, i, 0)
+        else:
+            vga.draw_text(bx + 9, by + 6, "X", 0)
+        i = i + 1
+
+
+def draw_map_view():
+    draw_bevel(MAP_X - 2, MAP_Y - 2, MAP_W * TILE_PX + 4, MAP_H * TILE_PX + 4, COL_SKY, 1)
+    vga.fill_rect(MAP_X, MAP_Y, MAP_W * TILE_PX, 40, COL_SKY_TOP)
+    vga.fill_rect(MAP_X, MAP_Y + 40, MAP_W * TILE_PX, MAP_H * TILE_PX - 40, COL_SKY)
+
+    src_buf = edit_map
+    in_play = 0
+    if mode == MODE_PLAY:
+        src_buf = play_map
+        in_play = 1
+
+    ty = 0
+    while ty < MAP_H:
+        tx = 0
+        sy = MAP_Y + ty * TILE_PX
+        while tx < MAP_W:
+            sx = MAP_X + tx * TILE_PX
+            t = mem.read8(cpu.ds(), src_buf + ty * MAP_W + tx)
+            if t != T_AIR:
+                draw_tile_sprite(sx, sy, t, in_play)
+            if mode == MODE_EDIT and show_grid == 1:
+                vga.pixel(sx, sy, 11)
+            tx = tx + 1
+        ty = ty + 1
+
+    if mode == MODE_PLAY:
+        draw_enemies()
+        draw_player()
+        draw_particles()
+        if p_won == 1:
+            draw_bevel(68, 70, 120, 38, COL_UI_BG, 0)
+            vga.fill_rect(70, 72, 116, 13, 2)
+            vga.draw_text(80, 75, "LEVEL CLEAR!", 15)
+            vga.draw_text(84, 91, "SCR:" + str(score) + " [R]", 0)
+        elif p_alive == 0:
+            draw_bevel(72, 72, 112, 34, COL_UI_BG, 0)
+            vga.fill_rect(74, 74, 108, 12, 4)
+            vga.draw_text(92, 76, "GAME OVER", 15)
+            vga.draw_text(82, 91, "Press [R]!", 0)
+
+
+def tile_name(t: int) -> str:
+    if t == T_AIR:
+        return "Air"
+    if t == T_GRASS:
+        return "Grass"
+    if t == T_BRICK:
+        return "Brick"
+    if t == T_PLAT:
+        return "Plat"
+    if t == T_SPIKE:
+        return "Spike"
+    if t == T_COIN:
+        return "Coin"
+    if t == T_GOAL:
+        return "Goal"
+    if t == T_SPAWN:
+        return "Spawn"
+    if t == T_ENEMY:
+        return "Enemy"
+    return "Spring"
+
+
+def draw_statusbar():
+    draw_bevel(0, 165, 320, 35, COL_UI_BG, 0)
+    draw_bevel(3, 168, 224, 14, 15, 1)
+    vga.draw_text(7, 171, status_msg[:26], 0)
+    draw_bevel(230, 168, 87, 14, COL_UI_BG, 1)
+    vga.draw_text(235, 171, tile_name(cur_tile), 1)
+    if mode == MODE_EDIT:
+        vga.draw_text(6, 187, "0-9:Tile G:Grid F:Prof P:Play", 0)
+    else:
+        vga.draw_text(6, 187, "A/D:Move SPC:Jump F:Prof E:Edt", 0)
+
+
+def render_frame(mx: int, my: int, show_cursor: int):
+    global last_prof
+    t0 = pit.prof_start()
+    vga.fill_seg(SHADOW_SEG, COL_UI_BG)
+    draw_toolbar()
+    draw_map_view()
+    draw_palette_panel()
+    draw_statusbar()
+    if show_cursor == 1:
+        mouse.draw(mx, my)
+    last_prof = pit.prof_elapsed(t0)
+    vga.vsync()
+    vga.copy_seg(0xA000, SHADOW_SEG)
+
+
+# ==============================================================================
+# Input Handlers
+# ==============================================================================
+
+def paint_at(mx: int, my: int, val: int):
+    if mx >= MAP_X and mx < MAP_X + MAP_W * TILE_PX and my >= MAP_Y and my < MAP_Y + MAP_H * TILE_PX:
+        tx = (mx - MAP_X) // TILE_PX
+        ty = (my - MAP_Y) // TILE_PX
+        if val == T_SPAWN:
+            clear_spawn_tiles()
+        map_set(edit_map, tx, ty, val)
+
+
+def handle_toolbar_click(mx: int, my: int):
+    global sfx_on
+    if mx >= 2 and mx <= 45:
+        if mode == MODE_EDIT:
+            start_play()
+        else:
+            enter_edit()
+    elif mx >= 48 and mx <= 81:
+        if mode == MODE_PLAY:
+            enter_edit()
+        cycle_preset()
+    elif mx >= 84 and mx <= 123:
+        if mode == MODE_PLAY:
+            enter_edit()
+        load_level()
+    elif mx >= 126 and mx <= 165:
+        save_level()
+    elif mx >= 168 and mx <= 201:
+        if mode == MODE_PLAY:
+            enter_edit()
+        clear_map()
+        beep(330, 1)
+    elif mx >= 204 and mx <= 237:
+        sfx_on = 1 - sfx_on
+        if sfx_on == 1:
+            set_status("SFX: ON")
+            beep(880, 1)
+        else:
+            silence_speaker()
+            set_status("SFX: OFF")
+
+
+def handle_palette_click(mx: int, my: int):
+    global cur_tile
+    i = 0
+    while i < 10:
+        col_i = i & 1
+        row_i = i >> 1
+        bx = 256 + col_i * 30
+        by = 31 + row_i * 25
+        if mx >= bx and mx <= bx + 26 and my >= by and my <= by + 21:
+            cur_tile = i
+            set_status("Brush: " + tile_name(i))
+            beep(500 + i * 35, 1)
+            return
+        i = i + 1
+
+
+# ==============================================================================
+# Main Loop
+# ==============================================================================
+
+def main():
+    global cur_tile, show_grid, show_prof, sfx_on, painting, paint_val
+    global move_hold_l, move_hold_r, jump_buffer, active_path
+
+    arg = sys_get_arg().strip()
+    if len(arg) > 0:
+        active_path = arg
+
+    vga.init(0x13)
+    vga.use_buffer()
+    mouse.init()
+
+    if len(arg) > 0 and fs_exists(active_path) == 1:
+        load_level()
+    else:
+        load_preset_demo()
+
+    last_tick = kticks()
+    prev_lb = 0
+    running = 1
+    need_redraw = 1
+
+    mx = mouse.x()
+    my = mouse.y()
+    render_frame(mx, my, 1)
+
+    while running == 1:
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            sc = (k >> 8) & 0xFF
+            if ka == 102 or ka == 70:
+                show_prof = 1 - show_prof
+                need_redraw = 1
+            elif mode == MODE_EDIT:
+                if ka == 27 or sc == 1:
+                    running = 0
+                elif ka >= 48 and ka <= 57:
+                    cur_tile = ka - 48
+                    set_status("Brush: " + tile_name(cur_tile))
+                    need_redraw = 1
+                elif ka == 112 or ka == 80 or ka == 13 or ka == 32:
+                    start_play()
+                    need_redraw = 1
+                elif ka == 103 or ka == 71:
+                    show_grid = 1 - show_grid
+                    need_redraw = 1
+                elif ka == 110 or ka == 78:
+                    cycle_preset()
+                    need_redraw = 1
+                elif ka == 115 or ka == 83:
+                    save_level()
+                    need_redraw = 1
+                elif ka == 108 or ka == 76:
+                    load_level()
+                    need_redraw = 1
+                elif ka == 99 or ka == 67:
+                    clear_map()
+                    need_redraw = 1
+                elif ka == 109 or ka == 77:
+                    sfx_on = 1 - sfx_on
+                    if sfx_on == 0:
+                        silence_speaker()
+                    need_redraw = 1
+            else:
+                if ka == 27 or sc == 1 or ka == 101 or ka == 69 or ka == 9:
+                    enter_edit()
+                    need_redraw = 1
+                elif ka == 114 or ka == 82:
+                    start_play()
+                    need_redraw = 1
+                elif ka == 109 or ka == 77:
+                    sfx_on = 1 - sfx_on
+                    if sfx_on == 0:
+                        silence_speaker()
+                    need_redraw = 1
+                elif ka == 97 or ka == 65 or sc == 75:
+                    move_hold_l = 4
+                    move_hold_r = 0
+                elif ka == 100 or ka == 68 or sc == 77:
+                    move_hold_r = 4
+                    move_hold_l = 0
+                elif ka == 119 or ka == 87 or ka == 32 or sc == 72:
+                    jump_buffer = 4
+
+        mouse.update()
+        nmx = mouse.x()
+        nmy = mouse.y()
+        lb = mouse.click()
+        rb = mouse.rclick()
+
+        if nmx != mx or nmy != my:
+            mx = nmx
+            my = nmy
+            need_redraw = 1
+
+        if lb == 1 and prev_lb == 0:
+            if my <= 15:
+                handle_toolbar_click(mx, my)
+                need_redraw = 1
+            elif mode == MODE_EDIT:
+                if mx >= 252 and my >= 17 and my <= 163:
+                    handle_palette_click(mx, my)
+                    need_redraw = 1
+                elif mx >= MAP_X and mx < MAP_X + MAP_W * TILE_PX and my >= MAP_Y and my < MAP_Y + MAP_H * TILE_PX:
+                    painting = 1
+                    paint_val = cur_tile
+                    paint_at(mx, my, paint_val)
+                    need_redraw = 1
+        elif lb == 1 and painting == 1 and mode == MODE_EDIT:
+            paint_at(mx, my, paint_val)
+            need_redraw = 1
+        elif lb == 0:
+            painting = 0
+
+        if rb == 1 and mode == MODE_EDIT:
+            if mx >= MAP_X and mx < MAP_X + MAP_W * TILE_PX and my >= MAP_Y and my < MAP_Y + MAP_H * TILE_PX:
+                paint_at(mx, my, T_AIR)
+                need_redraw = 1
+
+        prev_lb = lb
+
+        now_tick = kticks()
+        if now_tick != last_tick:
+            last_tick = now_tick
+            if mode == MODE_PLAY:
+                step_game()
+                need_redraw = 1
+        elif need_redraw == 0:
+            cpu.idle()
+
+        if running == 1 and need_redraw == 1:
+            render_frame(mx, my, 1)
+            need_redraw = 0
+
+    silence_speaker()
+    mouse.shutdown()
+    vga.reset()
+
+
+main()

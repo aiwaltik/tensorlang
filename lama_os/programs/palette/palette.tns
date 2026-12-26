@@ -1,0 +1,603 @@
+# ==============================================================================
+# LamaPalette v5.0 - Real 256-Color VGA DAC Studio & .PAL File Manager
+# Reads/writes hardware 6-bit RGB (0..63) VGA DAC ports 0x3C7 / 0x3C8 / 0x3C9
+# 16x16 color matrix, mouse-draggable RGB sliders, (R,G,B) + #RRGGBB readout,
+# gradient ramp builder, and 768B .PAL load/save (/HOME/THEME.PAL).
+# ==============================================================================
+
+import vga
+import color
+import mouse
+import keyb
+import cpu
+import mem
+import irq
+from api.sys_api import sys_get_arg
+from api.fs_api import fs_exists, fs_open, fs_read_fd, fs_write_fd, fs_close, fs_mkdir
+
+HEX_DIGITS = "0123456789ABCDEF"
+
+# .bss zero-disk buffers: 256 * 3 = 768 B DAC cache + 768 B factory backup
+pal_buf = mem.buffer(768)
+orig_pal = mem.buffer(768)
+disp_buf = mem.buffer(28)
+
+bg_col = 3
+win_col = 7
+acc_col = 1
+
+sel_idx = 1
+mark_idx = 0
+cur_r = 0
+cur_g = 0
+cur_b = 42
+
+active_path = "/HOME/THEME.PAL"
+status_msg = "1-6:RGB ^S:Save"
+
+
+def load_sys_theme():
+    global bg_col, win_col, acc_col
+    if mem.read16(0x0800, 0x001E) == 1:
+        packed = irq.int86(0x81, 4, 0, 0, 0)
+        if packed != 0xFFFF:
+            bg_col = packed & 0xFF
+            win_col = cpu.shr(packed, 8) & 0xFF
+            acc_col = irq.bx() & 0xFF
+
+
+def ui_box(x: int, y: int, w: int, h: int, bg: int, sunken: int):
+    vga.fill_rect(x, y, w, h, bg)
+    tl = color.WHITE
+    br = color.DARK_GRAY
+    if sunken == 1:
+        tl = color.DARK_GRAY
+        br = color.WHITE
+    vga.hline(x, y, w, tl)
+    vga.vline(x, y, h, tl)
+    vga.hline(x, y + h - 1, w, br)
+    vga.vline(x + w - 1, y, h, br)
+
+
+def ui_btn(x: int, y: int, w: int, h: int, lbl: str, tx: int):
+    ui_box(x, y, w, h, win_col, 0)
+    ty = y + ((h - 8) // 2)
+    vga.draw_text(x + tx, ty, lbl, color.BLACK)
+
+
+# ==============================================================================
+# Hardware VGA DAC 6-Bit RGB Port I/O (0x3C7 Read / 0x3C8 Write / 0x3C9 Data)
+# ==============================================================================
+
+def dac_read_one(idx: int):
+    ds = cpu.ds()
+    off = pal_buf + (idx & 255) * 3
+    cpu.outb(0x3C7, idx & 255)
+    r = cpu.inb(0x3C9) & 63
+    g = cpu.inb(0x3C9) & 63
+    b = cpu.inb(0x3C9) & 63
+    mem.write8(ds, off, r)
+    mem.write8(ds, off + 1, g)
+    mem.write8(ds, off + 2, b)
+
+
+def dac_write_one(idx: int, r: int, g: int, b: int):
+    ds = cpu.ds()
+    rc = r
+    gc = g
+    bc = b
+    if rc < 0:
+        rc = 0
+    if rc > 63:
+        rc = 63
+    if gc < 0:
+        gc = 0
+    if gc > 63:
+        gc = 63
+    if bc < 0:
+        bc = 0
+    if bc > 63:
+        bc = 63
+
+    off = pal_buf + (idx & 255) * 3
+    mem.write8(ds, off, rc)
+    mem.write8(ds, off + 1, gc)
+    mem.write8(ds, off + 2, bc)
+
+    cpu.outb(0x3C8, idx & 255)
+    cpu.outb(0x3C9, rc)
+    cpu.outb(0x3C9, gc)
+    cpu.outb(0x3C9, bc)
+
+
+def dac_read_all_256():
+    i = 0
+    while i < 256:
+        dac_read_one(i)
+        i = i + 1
+
+
+def dac_apply_all_256():
+    ds = cpu.ds()
+    i = 0
+    while i < 256:
+        off = pal_buf + i * 3
+        dac_write_one(i, mem.read8(ds, off), mem.read8(ds, off + 1), mem.read8(ds, off + 2))
+        i = i + 1
+
+
+def sync_selected_rgb():
+    global cur_r, cur_g, cur_b
+    dac_read_one(sel_idx)
+    ds = cpu.ds()
+    off = pal_buf + sel_idx * 3
+    cur_r = mem.read8(ds, off)
+    cur_g = mem.read8(ds, off + 1)
+    cur_b = mem.read8(ds, off + 2)
+
+
+def make_gradient_ramp():
+    ds = cpu.ds()
+    i0 = mark_idx
+    i1 = sel_idx
+    if i0 == i1:
+        return
+    if i0 > i1:
+        tmp = i0
+        i0 = i1
+        i1 = tmp
+    r0 = mem.read8(ds, pal_buf + i0 * 3)
+    g0 = mem.read8(ds, pal_buf + i0 * 3 + 1)
+    b0 = mem.read8(ds, pal_buf + i0 * 3 + 2)
+    r1 = mem.read8(ds, pal_buf + i1 * 3)
+    g1 = mem.read8(ds, pal_buf + i1 * 3 + 1)
+    b1 = mem.read8(ds, pal_buf + i1 * 3 + 2)
+    span = i1 - i0
+    k = 1
+    while k < span:
+        nr = r0 + ((r1 - r0) * k) // span
+        ng = g0 + ((g1 - g0) * k) // span
+        nb = b0 + ((b1 - b0) * k) // span
+        dac_write_one(i0 + k, nr, ng, nb)
+        k = k + 1
+
+
+# ==============================================================================
+# Real 768-Byte .PAL Load & Save (/HOME/THEME.PAL)
+# ==============================================================================
+
+def load_pal_file(path: str) -> int:
+    if fs_exists(path) == 0:
+        return 0
+    fd = fs_open(path, 0)
+    if fd == 0xFFFF:
+        return 0
+    ds = cpu.ds()
+    n = fs_read_fd(fd, pal_buf, 768)
+    fs_close(fd)
+    if n != 768:
+        dac_read_all_256()
+        return 0
+
+    # Auto-detect 8-bit (0..255) vs 6-bit (0..63) .PAL files
+    has_8bit = 0
+    i = 0
+    while i < 768:
+        if mem.read8(ds, pal_buf + i) > 63:
+            has_8bit = 1
+            break
+        i = i + 1
+    if has_8bit == 1:
+        i = 0
+        while i < 768:
+            mem.write8(ds, pal_buf + i, cpu.shr(mem.read8(ds, pal_buf + i), 2) & 63)
+            i = i + 1
+
+    dac_apply_all_256()
+    sync_selected_rgb()
+    return 1
+
+
+def save_pal_file(path: str) -> int:
+    dac_read_all_256()
+    fd = fs_open(path, 1)
+    if fd == 0xFFFF:
+        fs_mkdir("/HOME")
+        fd = fs_open(path, 1)
+        if fd == 0xFFFF:
+            return 0
+    w = fs_write_fd(fd, pal_buf, 768)
+    fs_close(fd)
+    if w != 768:
+        return 0
+    return 1
+
+
+# ==============================================================================
+# Mode 0x13 Renderer: 16x16 Matrix + RGB DAC Sliders + (R,G,B) + #RRGGBB
+# ==============================================================================
+
+def write_hex2(off: int, val: int):
+    ds = cpu.ds()
+    hsrc = mem.addr(HEX_DIGITS)
+    mem.write8(ds, off, mem.read8(ds, hsrc + (cpu.shr(val, 4) & 15)))
+    mem.write8(ds, off + 1, mem.read8(ds, hsrc + (val & 15)))
+
+
+def write_dec3(off: int, val: int):
+    ds = cpu.ds()
+    mem.write8(ds, off, 48 + ((val // 100) % 10))
+    mem.write8(ds, off + 1, 48 + ((val // 10) % 10))
+    mem.write8(ds, off + 2, 48 + (val % 10))
+
+
+def write_dec2(off: int, val: int):
+    ds = cpu.ds()
+    mem.write8(ds, off, 48 + ((val // 10) % 10))
+    mem.write8(ds, off + 1, 48 + (val % 10))
+
+
+def draw_rgb_slider(sy: int, lbl: str, val: int, bar_col: int):
+    ds = cpu.ds()
+    vga.draw_text(162, sy + 2, lbl, color.BLACK)
+    ui_btn(172, sy, 13, 12, "-", 3)
+    # Track: x=187, w=76 (inner 0..63 mapped across 72 px)
+    ui_box(187, sy, 76, 12, color.BLACK, 1)
+    fill_w = (val * 72) // 63
+    if fill_w > 0:
+        vga.fill_rect(189, sy + 2, fill_w, 8, bar_col)
+    knob_x = 188 + fill_w
+    vga.vline(knob_x, sy + 1, 10, color.WHITE)
+    ui_btn(265, sy, 13, 12, "+", 3)
+
+    # Explicit dark backing fill_rect before drawing 2-digit DAC value
+    vga.fill_rect(281, sy, 26, 12, color.BLACK)
+    vga.rect(281, sy, 26, 12, color.DARK_GRAY)
+    mem.fill(ds, disp_buf, 0, 4)
+    write_dec2(disp_buf, val)
+    vga.draw_text(286, sy + 2, mem.read_str(ds, disp_buf, 2), color.LIGHT_CYAN)
+
+
+def render_palette():
+    ds = cpu.ds()
+    vga.fill_rect(0, 0, 320, 200, bg_col)
+    ui_box(2, 2, 316, 196, win_col, 0)
+    vga.fill_rect(4, 4, 312, 12, acc_col)
+    vga.draw_text(8, 6, "LamaPalette v5.0 - VGA DAC", color.WHITE)
+    ui_box(303, 5, 11, 10, win_col, 0)
+    vga.draw_text(305, 6, "X", color.BLACK)
+
+    # Left: 16x16 Matrix of all 256 Colors (x=8, y=20, cell=9x9 -> 144x144)
+    ui_box(7, 19, 146, 146, color.BLACK, 1)
+    ry = 0
+    while ry < 16:
+        rx = 0
+        while rx < 16:
+            cidx = ry * 16 + rx
+            px = 8 + rx * 9
+            py = 20 + ry * 9
+            vga.fill_rect(px, py, 8, 8, cidx)
+            if cidx == mark_idx:
+                vga.rect(px, py, 8, 8, color.LIGHT_GREEN)
+            if cidx == sel_idx:
+                vga.rect(px - 1, py - 1, 10, 10, color.WHITE)
+                vga.rect(px, py, 8, 8, color.BLACK)
+            rx = rx + 1
+        ry = ry + 1
+
+    # Right: Selected Swatch & Inspector (x=158..311, y=19..67)
+    ui_box(158, 19, 154, 49, color.WHITE, 1)
+    ui_box(162, 23, 34, 41, sel_idx, 1)
+
+    # Explicit fill_rect before redrawing index / (R,G,B) / #RRGGBB readouts
+    vga.fill_rect(198, 21, 112, 45, color.WHITE)
+
+    # Row 1: "Idx:001 0x01" (12 chars = 96 px)
+    mem.fill(ds, disp_buf, 0, 20)
+    mem.copy_str(ds, disp_buf, ds, mem.addr("Idx:"), 5)
+    write_dec3(disp_buf + 4, sel_idx)
+    mem.write8(ds, disp_buf + 7, 32)
+    mem.write8(ds, disp_buf + 8, 48)
+    mem.write8(ds, disp_buf + 9, 120)
+    write_hex2(disp_buf + 10, sel_idx)
+    vga.draw_text(200, 24, mem.read_str(ds, disp_buf, 12), color.BLACK)
+
+    # Row 2: "RGB(00,00,42)" (13 chars = 104 px)
+    mem.fill(ds, disp_buf, 0, 20)
+    mem.copy_str(ds, disp_buf, ds, mem.addr("RGB("), 5)
+    write_dec2(disp_buf + 4, cur_r)
+    mem.write8(ds, disp_buf + 6, 44)
+    write_dec2(disp_buf + 7, cur_g)
+    mem.write8(ds, disp_buf + 9, 44)
+    write_dec2(disp_buf + 10, cur_b)
+    mem.write8(ds, disp_buf + 12, 41)
+    vga.draw_text(200, 37, mem.read_str(ds, disp_buf, 13), color.BLUE)
+
+    # Row 3: "#0000AA M:000" (13 chars = 104 px)
+    r8 = cpu.shl(cur_r, 2) | cpu.shr(cur_r, 4)
+    g8 = cpu.shl(cur_g, 2) | cpu.shr(cur_g, 4)
+    b8 = cpu.shl(cur_b, 2) | cpu.shr(cur_b, 4)
+    mem.fill(ds, disp_buf, 0, 20)
+    mem.write8(ds, disp_buf, 35)
+    write_hex2(disp_buf + 1, r8)
+    write_hex2(disp_buf + 3, g8)
+    write_hex2(disp_buf + 5, b8)
+    mem.write8(ds, disp_buf + 7, 32)
+    mem.write8(ds, disp_buf + 8, 77)
+    mem.write8(ds, disp_buf + 9, 58)
+    write_dec3(disp_buf + 10, mark_idx)
+    vga.draw_text(200, 50, mem.read_str(ds, disp_buf, 13), color.DARK_GRAY)
+
+    # Interactive 6-bit RGB Sliders (y=70..123)
+    ui_box(158, 70, 154, 54, win_col, 0)
+    draw_rgb_slider(74, "R", cur_r, color.LIGHT_RED)
+    draw_rgb_slider(91, "G", cur_g, color.LIGHT_GREEN)
+    draw_rgb_slider(108, "B", cur_b, color.LIGHT_BLUE)
+
+    # Studio Ramp & Preset Buttons (y=127..140, all w > len(label)*8 + 6)
+    ui_btn(158, 127, 48, 14, "Mark", 8)
+    ui_btn(210, 127, 50, 14, "Grad", 9)
+    ui_btn(264, 127, 48, 14, "Reset", 4)
+
+    # Live 16-entry row preview strip (y=145..164)
+    ui_box(158, 145, 154, 20, color.BLACK, 1)
+    row_base = (sel_idx // 16) * 16
+    k = 0
+    while k < 16:
+        sx = 161 + k * 9
+        vga.fill_rect(sx, 148, 9, 14, row_base + k)
+        if row_base + k == sel_idx:
+            vga.rect(sx, 147, 9, 16, color.WHITE)
+        k = k + 1
+
+    # Bottom File Bar (y=172..187)
+    ui_btn(7, 172, 48, 16, "Save", 8)
+    ui_btn(58, 172, 48, 16, "Load", 8)
+    ui_btn(270, 172, 42, 16, "Exit", 5)
+
+    ui_box(109, 172, 158, 16, color.BLACK, 1)
+    vga.fill_rect(110, 173, 156, 14, color.BLACK)
+    mem.fill(ds, disp_buf, 0, 24)
+    mem.copy_str(ds, disp_buf, ds, mem.addr(status_msg), 18)
+    vga.draw_text(114, 176, mem.read_str(ds, disp_buf, 18), color.LIGHT_GREEN)
+
+
+def do_save_pal():
+    global status_msg
+    if save_pal_file("/HOME/THEME.PAL") == 1:
+        if active_path != "/HOME/THEME.PAL":
+            save_pal_file(active_path)
+        status_msg = "Saved .PAL!"
+    else:
+        status_msg = "Save Error!"
+
+
+def slider_val_from_mx(mx: int) -> int:
+    rel = mx - 189
+    if rel < 0:
+        rel = 0
+    if rel > 72:
+        rel = 72
+    return (rel * 63) // 72
+
+
+def main():
+    global sel_idx, mark_idx, cur_r, cur_g, cur_b, active_path, status_msg
+
+    load_sys_theme()
+    arg = sys_get_arg()
+    if arg != "":
+        active_path = arg
+
+    vga.init(0x13)
+    vga.use_buffer()
+
+    # Snapshot real hardware Mode 0x13 VGA DAC before loading custom .PAL
+    ds = cpu.ds()
+    dac_read_all_256()
+    mem.copy(ds, orig_pal, ds, pal_buf, 768)
+
+    if load_pal_file(active_path) == 1:
+        status_msg = "Loaded .PAL"
+    elif active_path != "/HOME/THEME.PAL" and load_pal_file("/HOME/THEME.PAL") == 1:
+        active_path = "/HOME/THEME.PAL"
+        status_msg = "THEME.PAL"
+    else:
+        sync_selected_rgb()
+        status_msg = "DAC Live!"
+
+    mouse.init()
+    mx = mouse.x()
+    my = mouse.y()
+    prev_btn = mouse.click()
+
+    render_palette()
+    mouse.draw(mx, my)
+
+    running = 1
+    while running == 1:
+        need_redraw = 0
+
+        mouse.update()
+        mx = mouse.x()
+        my = mouse.y()
+        btn = mouse.click()
+        just_pressed = 0
+        if btn == 1 and prev_btn == 0:
+            just_pressed = 1
+        prev_btn = btn
+
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            if k == keyb.ESC or ka == 27 or k == keyb.CTRL_Q:
+                running = 0
+            elif k == keyb.CTRL_S or ka == 19 or k == keyb.F2:
+                do_save_pal()
+                need_redraw = 1
+            elif k == keyb.LEFT:
+                sel_idx = (sel_idx + 255) & 255
+                sync_selected_rgb()
+                need_redraw = 1
+            elif k == keyb.RIGHT:
+                sel_idx = (sel_idx + 1) & 255
+                sync_selected_rgb()
+                need_redraw = 1
+            elif k == keyb.UP:
+                sel_idx = (sel_idx + 240) & 255
+                sync_selected_rgb()
+                need_redraw = 1
+            elif k == keyb.DOWN:
+                sel_idx = (sel_idx + 16) & 255
+                sync_selected_rgb()
+                need_redraw = 1
+            elif (ka == 49 or ka == 113 or ka == 81) and cur_r > 0:
+                cur_r = cur_r - 1
+                dac_write_one(sel_idx, cur_r, cur_g, cur_b)
+                need_redraw = 1
+            elif (ka == 50 or ka == 119 or ka == 87) and cur_r < 63:
+                cur_r = cur_r + 1
+                dac_write_one(sel_idx, cur_r, cur_g, cur_b)
+                need_redraw = 1
+            elif (ka == 51 or ka == 97 or ka == 65) and cur_g > 0:
+                cur_g = cur_g - 1
+                dac_write_one(sel_idx, cur_r, cur_g, cur_b)
+                need_redraw = 1
+            elif (ka == 52 or ka == 115 or ka == 83) and cur_g < 63:
+                cur_g = cur_g + 1
+                dac_write_one(sel_idx, cur_r, cur_g, cur_b)
+                need_redraw = 1
+            elif (ka == 53 or ka == 122 or ka == 90) and cur_b > 0:
+                cur_b = cur_b - 1
+                dac_write_one(sel_idx, cur_r, cur_g, cur_b)
+                need_redraw = 1
+            elif (ka == 54 or ka == 120 or ka == 88) and cur_b < 63:
+                cur_b = cur_b + 1
+                dac_write_one(sel_idx, cur_r, cur_g, cur_b)
+                need_redraw = 1
+            elif ka == 109 or ka == 77:
+                mark_idx = sel_idx
+                status_msg = "Marked!"
+                need_redraw = 1
+            elif ka == 103 or ka == 71:
+                make_gradient_ramp()
+                sync_selected_rgb()
+                status_msg = "Ramp built!"
+                need_redraw = 1
+            elif ka == 48:
+                mem.copy(ds, pal_buf, ds, orig_pal, 768)
+                dac_apply_all_256()
+                sync_selected_rgb()
+                status_msg = "DAC Reset!"
+                need_redraw = 1
+
+        # Continuous mouse-drag support on the 3 RGB DAC slider tracks
+        if btn == 1 and mx >= 187 and mx <= 263:
+            if my >= 74 and my <= 86:
+                nv = slider_val_from_mx(mx)
+                if nv != cur_r:
+                    cur_r = nv
+                    dac_write_one(sel_idx, cur_r, cur_g, cur_b)
+                    need_redraw = 1
+            elif my >= 91 and my <= 103:
+                nv = slider_val_from_mx(mx)
+                if nv != cur_g:
+                    cur_g = nv
+                    dac_write_one(sel_idx, cur_r, cur_g, cur_b)
+                    need_redraw = 1
+            elif my >= 108 and my <= 120:
+                nv = slider_val_from_mx(mx)
+                if nv != cur_b:
+                    cur_b = nv
+                    dac_write_one(sel_idx, cur_r, cur_g, cur_b)
+                    need_redraw = 1
+
+        if just_pressed == 1:
+            if (mx >= 302 and mx <= 316 and my >= 4 and my <= 16) or (mx >= 270 and mx <= 312 and my >= 172 and my <= 188):
+                running = 0
+            # 16x16 Matrix click (x=8..151, y=20..163)
+            elif mx >= 8 and mx < 152 and my >= 20 and my < 164:
+                sel_idx = ((my - 20) // 9) * 16 + ((mx - 8) // 9)
+                sync_selected_rgb()
+                need_redraw = 1
+            # 16-entry row preview strip click (x=161..304, y=148..162)
+            elif mx >= 161 and mx < 305 and my >= 147 and my <= 163:
+                sel_idx = (sel_idx // 16) * 16 + ((mx - 161) // 9)
+                sync_selected_rgb()
+                need_redraw = 1
+            # R - / +
+            elif mx >= 172 and mx <= 185 and my >= 74 and my <= 86:
+                if cur_r > 0:
+                    cur_r = cur_r - 1
+                    dac_write_one(sel_idx, cur_r, cur_g, cur_b)
+                    need_redraw = 1
+            elif mx >= 265 and mx <= 278 and my >= 74 and my <= 86:
+                if cur_r < 63:
+                    cur_r = cur_r + 1
+                    dac_write_one(sel_idx, cur_r, cur_g, cur_b)
+                    need_redraw = 1
+            # G - / +
+            elif mx >= 172 and mx <= 185 and my >= 91 and my <= 103:
+                if cur_g > 0:
+                    cur_g = cur_g - 1
+                    dac_write_one(sel_idx, cur_r, cur_g, cur_b)
+                    need_redraw = 1
+            elif mx >= 265 and mx <= 278 and my >= 91 and my <= 103:
+                if cur_g < 63:
+                    cur_g = cur_g + 1
+                    dac_write_one(sel_idx, cur_r, cur_g, cur_b)
+                    need_redraw = 1
+            # B - / +
+            elif mx >= 172 and mx <= 185 and my >= 108 and my <= 120:
+                if cur_b > 0:
+                    cur_b = cur_b - 1
+                    dac_write_one(sel_idx, cur_r, cur_g, cur_b)
+                    need_redraw = 1
+            elif mx >= 265 and mx <= 278 and my >= 108 and my <= 120:
+                if cur_b < 63:
+                    cur_b = cur_b + 1
+                    dac_write_one(sel_idx, cur_r, cur_g, cur_b)
+                    need_redraw = 1
+            # [Mark]
+            elif mx >= 158 and mx <= 206 and my >= 127 and my <= 141:
+                mark_idx = sel_idx
+                status_msg = "Marked!"
+                need_redraw = 1
+            # [Grad]
+            elif mx >= 210 and mx <= 260 and my >= 127 and my <= 141:
+                make_gradient_ramp()
+                sync_selected_rgb()
+                status_msg = "Ramp built!"
+                need_redraw = 1
+            # [Reset]
+            elif mx >= 264 and mx <= 312 and my >= 127 and my <= 141:
+                mem.copy(ds, pal_buf, ds, orig_pal, 768)
+                dac_apply_all_256()
+                sync_selected_rgb()
+                status_msg = "DAC Reset!"
+                need_redraw = 1
+            # [Save]
+            elif mx >= 7 and mx <= 55 and my >= 172 and my <= 188:
+                do_save_pal()
+                need_redraw = 1
+            # [Load]
+            elif mx >= 58 and mx <= 106 and my >= 172 and my <= 188:
+                if load_pal_file(active_path) == 1:
+                    status_msg = "Reloaded!"
+                else:
+                    status_msg = "No .PAL"
+                need_redraw = 1
+
+        if running == 1 and need_redraw == 1:
+            render_palette()
+            mouse.draw(mx, my)
+
+        cpu.idle()
+
+    while mouse.click() == 1:
+        mouse.update()
+    mouse.shutdown()
+    vga.reset()
+
+
+main()

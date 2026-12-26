@@ -1,0 +1,433 @@
+# ==============================================================================
+# LamaOS v5.0 - LamaMemory (4x4 Geometric Vector Match, Fisher-Yates, PIT Timer)
+# ==============================================================================
+import vga
+import keyb
+import mouse
+import cpu
+import mem
+import irq
+from api.sys_api import kticks
+
+CARD_W = 42
+CARD_H = 36
+STEP_X = 46
+STEP_Y = 40
+BOARD_X = 14
+BOARD_Y = 24
+
+card_icon = mem.buffer(16)
+card_st = mem.buffer(16)
+
+cur_idx = 0
+first_idx = -1
+second_idx = -1
+mismatch_ticks = 0
+pairs = 0
+moves = 0
+elapsed_sec = 0
+best_moves = 0
+timer_running = 0
+last_sec_tick = 0
+rng_seed = 0x47B3
+
+
+def beep(freq: int, dur: int):
+    irq.syscall(27, freq, dur, 0)
+
+
+def gtext(x: int, y: int, s: str, c: int):
+    vga.draw_text(x, y, s, c)
+
+
+def draw_bevel(x: int, y: int, w: int, h: int, bg: int, sunken: int):
+    hi = 15
+    lo = 8
+    if sunken == 1:
+        hi = 8
+        lo = 15
+    vga.fill_rect(x, y, w, h, bg)
+    vga.hline(x, y, w, hi)
+    vga.vline(x, y, h, hi)
+    vga.hline(x, y + h - 1, w, lo)
+    vga.vline(x + w - 1, y, h, lo)
+
+
+def next_rand(mod_v: int) -> int:
+    global rng_seed
+    rng_seed = (rng_seed * 25173 + 13849 + kticks()) & 0x7FFF
+    return rng_seed % mod_v
+
+
+def reset_game():
+    global cur_idx, first_idx, second_idx, mismatch_ticks
+    global pairs, moves, elapsed_sec, timer_running, rng_seed
+
+    ds = cpu.ds()
+    rng_seed = ((rng_seed ^ kticks()) * 109 + 89) & 0x7FFF
+    if rng_seed == 0:
+        rng_seed = 0x2F19
+
+    i = 0
+    while i < 16:
+        mem.write8(ds, card_icon + i, i // 2)
+        mem.write8(ds, card_st + i, 0)
+        i = i + 1
+
+    # Fisher-Yates shuffle seeded from kticks()
+    i = 15
+    while i > 0:
+        j = next_rand(i + 1)
+        ti = mem.read8(ds, card_icon + i)
+        tj = mem.read8(ds, card_icon + j)
+        mem.write8(ds, card_icon + i, tj)
+        mem.write8(ds, card_icon + j, ti)
+        i = i - 1
+
+    cur_idx = 0
+    first_idx = -1
+    second_idx = -1
+    mismatch_ticks = 0
+    pairs = 0
+    moves = 0
+    elapsed_sec = 0
+    timer_running = 0
+
+
+def resolve_mismatch():
+    global first_idx, second_idx, mismatch_ticks
+    ds = cpu.ds()
+    if first_idx >= 0 and second_idx >= 0:
+        if mem.read8(ds, card_st + first_idx) == 1:
+            mem.write8(ds, card_st + first_idx, 0)
+        if mem.read8(ds, card_st + second_idx) == 1:
+            mem.write8(ds, card_st + second_idx, 0)
+    first_idx = -1
+    second_idx = -1
+    mismatch_ticks = 0
+
+
+def flip_card(idx: int):
+    global first_idx, second_idx, mismatch_ticks, pairs, moves, best_moves
+    global timer_running, last_sec_tick
+
+    if idx < 0 or idx >= 16:
+        return
+    if mismatch_ticks > 0:
+        resolve_mismatch()
+
+    ds = cpu.ds()
+    if mem.read8(ds, card_st + idx) != 0:
+        return
+
+    if timer_running == 0 and pairs < 8:
+        timer_running = 1
+        last_sec_tick = kticks()
+
+    mem.write8(ds, card_st + idx, 1)
+
+    if first_idx < 0:
+        first_idx = idx
+        beep(660, 1)
+    elif second_idx < 0 and idx != first_idx:
+        second_idx = idx
+        moves = moves + 1
+        ic1 = mem.read8(ds, card_icon + first_idx)
+        ic2 = mem.read8(ds, card_icon + second_idx)
+        if ic1 == ic2:
+            mem.write8(ds, card_st + first_idx, 2)
+            mem.write8(ds, card_st + second_idx, 2)
+            first_idx = -1
+            second_idx = -1
+            pairs = pairs + 1
+            if pairs >= 8:
+                timer_running = 0
+                if best_moves == 0 or moves < best_moves:
+                    best_moves = moves
+                beep(523, 1)
+                beep(659, 1)
+                beep(784, 2)
+            else:
+                beep(784, 1)
+        else:
+            mismatch_ticks = 15
+            beep(240, 1)
+
+
+def draw_geo_symbol(cx: int, cy: int, sym: int):
+    # Draws 8 distinct colorful geometric symbols centered in 42x36 card
+    mx = cx + 21
+    my = cy + 18
+
+    if sym == 0:
+        # Ruby Diamond
+        r = 0
+        while r <= 10:
+            vga.hline(mx - r, my - 10 + r, r * 2 + 1, 12)
+            vga.hline(mx - r, my + 10 - r, r * 2 + 1, 4)
+            r = r + 1
+        vga.fill_rect(mx - 3, my - 5, 3, 3, 15)
+    elif sym == 1:
+        # Solar 8-Ray Starburst
+        vga.line(mx - 11, my, mx + 11, my, 14)
+        vga.line(mx, my - 11, mx, my + 11, 14)
+        vga.line(mx - 8, my - 8, mx + 8, my + 8, 14)
+        vga.line(mx - 8, my + 8, mx + 8, my - 8, 14)
+        vga.fill_rect(mx - 4, my - 4, 9, 9, 6)
+        vga.fill_rect(mx - 2, my - 2, 5, 5, 14)
+    elif sym == 2:
+        # Emerald Concentric Rings
+        vga.fill_rect(mx - 10, my - 10, 21, 21, 2)
+        vga.fill_rect(mx - 7, my - 7, 15, 15, 15)
+        vga.fill_rect(mx - 4, my - 4, 9, 9, 10)
+        vga.rect(mx - 10, my - 10, 21, 21, 0)
+    elif sym == 3:
+        # Cyan Pyramid Delta
+        r = 0
+        while r < 18:
+            hw = (r * 11) // 17
+            vga.hline(mx - hw, cy + 9 + r, hw * 2 + 1, 3)
+            r = r + 1
+        vga.line(mx, cy + 9, mx - 11, cy + 26, 11)
+        vga.line(mx, cy + 9, mx + 11, cy + 26, 11)
+        vga.hline(mx - 11, cy + 26, 23, 11)
+    elif sym == 4:
+        # Magenta Heart
+        vga.fill_rect(mx - 9, my - 7, 8, 7, 13)
+        vga.fill_rect(mx + 2, my - 7, 8, 7, 13)
+        r = 0
+        while r < 11:
+            hw = 10 - r
+            vga.hline(mx - hw, my - 1 + r, hw * 2 + 1, 5)
+            r = r + 1
+        vga.fill_rect(mx - 7, my - 5, 3, 2, 15)
+    elif sym == 5:
+        # Sapphire Swiss Cross
+        vga.fill_rect(mx - 4, my - 10, 9, 21, 1)
+        vga.fill_rect(mx - 10, my - 4, 21, 9, 1)
+        vga.fill_rect(mx - 2, my - 8, 5, 17, 9)
+        vga.fill_rect(mx - 8, my - 2, 17, 5, 9)
+    elif sym == 6:
+        # Amber Hourglass
+        vga.fill_rect(mx - 10, my - 11, 21, 3, 6)
+        vga.fill_rect(mx - 10, my + 9, 21, 3, 6)
+        r = 0
+        while r < 9:
+            hw = 9 - r
+            vga.hline(mx - hw, my - 8 + r, hw * 2 + 1, 14)
+            vga.hline(mx - hw, my + 8 - r, hw * 2 + 1, 6)
+            r = r + 1
+    else:
+        # Royal 3-Spire Crown
+        vga.fill_rect(mx - 11, my + 3, 23, 6, 5)
+        vga.hline(mx - 11, my + 9, 23, 14)
+        r = 0
+        while r < 9:
+            w = 1 + (r // 2)
+            vga.hline(mx - 9, my - 6 + r, w + 2, 5)
+            vga.hline(mx - (w // 2), my - 8 + r, w + 1, 5)
+            vga.hline(mx + 8 - w, my - 6 + r, w + 2, 5)
+            r = r + 1
+        vga.fill_rect(mx - 10, my - 8, 3, 3, 14)
+        vga.fill_rect(mx - 1, my - 10, 3, 3, 14)
+        vga.fill_rect(mx + 8, my - 8, 3, 3, 14)
+
+
+def render_frame():
+    ds = cpu.ds()
+    vga.fill_rect(0, 0, 320, 200, 3)
+    draw_bevel(4, 4, 312, 192, 7, 0)
+    vga.fill_rect(6, 6, 308, 12, 1)
+    gtext(10, 8, "LamaMemory v5.0 - 4x4 Pair Match", 15)
+    draw_bevel(302, 7, 10, 10, 12, 0)
+    gtext(303, 8, "X", 15)
+
+    # Board container
+    draw_bevel(10, 20, 188, 168, 0, 1)
+
+    i = 0
+    while i < 16:
+        c = i & 3
+        r = i >> 2
+        cx = BOARD_X + c * STEP_X
+        cy = BOARD_Y + r * STEP_Y
+        st = mem.read8(ds, card_st + i)
+        ic = mem.read8(ds, card_icon + i)
+
+        if st == 0:
+            draw_bevel(cx, cy, CARD_W, CARD_H, 1, 0)
+            vga.rect(cx + 4, cy + 4, CARD_W - 8, CARD_H - 8, 9)
+            vga.line(cx + 6, cy + 6, cx + CARD_W - 7, cy + CARD_H - 7, 9)
+            vga.line(cx + CARD_W - 7, cy + 6, cx + 6, cy + CARD_H - 7, 9)
+            vga.fill_rect(cx + 16, cy + 12, 10, 12, 1)
+            gtext(cx + 17, cy + 14, "?", 15)
+        elif st == 1:
+            draw_bevel(cx, cy, CARD_W, CARD_H, 15, 0)
+            draw_geo_symbol(cx, cy, ic)
+        else:
+            draw_bevel(cx, cy, CARD_W, CARD_H, 7, 1)
+            draw_geo_symbol(cx, cy, ic)
+            vga.rect(cx + 2, cy + 2, CARD_W - 4, CARD_H - 4, 2)
+
+        if i == cur_idx:
+            vga.rect(cx - 1, cy - 1, CARD_W + 2, CARD_H + 2, 14)
+
+        i = i + 1
+
+    if pairs >= 8:
+        draw_bevel(24, 84, 160, 40, 15, 0)
+        gtext(32, 92, "ALL PAIRS MATCHED!", 2)
+        gtext(32, 107, "Press [R] New Game", 1)
+
+    # Right stats & buttons sidebar
+    draw_bevel(204, 20, 106, 114, 15, 1)
+    gtext(210, 26, "MOVES", 8)
+    gtext(210, 36, ustr(moves), 1)
+    gtext(210, 50, "TIME", 8)
+    gtext(210, 60, ustr(elapsed_sec) + "s", 4)
+    gtext(210, 74, "PAIRS", 8)
+    gtext(210, 84, ustr(pairs) + " / 8", 2)
+    gtext(210, 98, "BEST MOVES", 8)
+    if best_moves > 0:
+        gtext(210, 108, ustr(best_moves), 5)
+    else:
+        gtext(210, 108, "--", 8)
+
+    draw_bevel(204, 138, 106, 15, 7, 0)
+    gtext(217, 142, "Flip (Spc)", 0)
+    draw_bevel(204, 155, 106, 15, 7, 0)
+    gtext(213, 159, "Restart (R)", 0)
+    draw_bevel(204, 172, 106, 15, 7, 0)
+    gtext(217, 176, "Quit (ESC)", 0)
+
+
+def main():
+    global cur_idx, mismatch_ticks, elapsed_sec, last_sec_tick, rng_seed
+
+    rng_seed = (kticks() ^ 0x47B3) & 0x7FFF
+    vga.init(0x13)
+    vga.use_buffer()
+    mouse.init()
+
+    reset_game()
+    mx = mouse.x()
+    my = mouse.y()
+    prev_mx = mx
+    prev_my = my
+    prev_lb = mouse.click()
+
+    render_frame()
+    mouse.draw(mx, my)
+
+    last_tick = kticks()
+    last_sec_tick = last_tick
+    need_redraw = 0
+    running = 1
+
+    while running == 1:
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            sc = (k >> 8) & 0xFF
+            if ka == 27 or sc == 1 or ka == 113 or ka == 81:
+                running = 0
+            elif ka == 114 or ka == 82 or ka == 110 or ka == 78:
+                reset_game()
+                beep(523, 1)
+                need_redraw = 1
+            elif sc == 72 or ka == 119 or ka == 87:
+                if cur_idx >= 4:
+                    cur_idx = cur_idx - 4
+                else:
+                    cur_idx = cur_idx + 12
+                need_redraw = 1
+            elif sc == 80 or ka == 115 or ka == 83:
+                if cur_idx < 12:
+                    cur_idx = cur_idx + 4
+                else:
+                    cur_idx = cur_idx - 12
+                need_redraw = 1
+            elif sc == 75 or ka == 97 or ka == 65:
+                if (cur_idx & 3) > 0:
+                    cur_idx = cur_idx - 1
+                else:
+                    cur_idx = cur_idx + 3
+                need_redraw = 1
+            elif sc == 77 or ka == 100 or ka == 68:
+                if (cur_idx & 3) < 3:
+                    cur_idx = cur_idx + 1
+                else:
+                    cur_idx = cur_idx - 3
+                need_redraw = 1
+            elif ka == 32 or ka == 13:
+                flip_card(cur_idx)
+                need_redraw = 1
+
+        mx = mouse.x()
+        my = mouse.y()
+        lb = mouse.click()
+        just_lb = 0
+        if lb == 1 and prev_lb == 0:
+            just_lb = 1
+        moved = 0
+        if mx != prev_mx or my != prev_my:
+            moved = 1
+        prev_mx = mx
+        prev_my = my
+        prev_lb = lb
+
+        if just_lb == 1:
+            if (mx >= 300 and mx <= 313 and my >= 6 and my <= 18) or (mx >= 204 and mx <= 309 and my >= 172 and my <= 186):
+                running = 0
+            elif mx >= 204 and mx <= 309 and my >= 155 and my <= 169:
+                reset_game()
+                beep(523, 1)
+                need_redraw = 1
+            elif mx >= 204 and mx <= 309 and my >= 138 and my <= 152:
+                flip_card(cur_idx)
+                need_redraw = 1
+            else:
+                i = 0
+                while i < 16:
+                    cx = BOARD_X + (i & 3) * STEP_X
+                    cy = BOARD_Y + (i >> 2) * STEP_Y
+                    if mx >= cx and mx < cx + CARD_W and my >= cy and my < cy + CARD_H:
+                        cur_idx = i
+                        flip_card(i)
+                        need_redraw = 1
+                        break
+                    i = i + 1
+
+        now_tick = kticks()
+        if now_tick != last_tick:
+            last_tick = now_tick
+            if mismatch_ticks > 0:
+                mismatch_ticks = mismatch_ticks - 1
+                if mismatch_ticks == 0:
+                    resolve_mismatch()
+                    need_redraw = 1
+
+            if timer_running == 1 and pairs < 8:
+                if cpu.uge(now_tick - last_sec_tick, 18) == 1:
+                    last_sec_tick = now_tick
+                    if elapsed_sec < 9999:
+                        elapsed_sec = elapsed_sec + 1
+                        need_redraw = 1
+
+            if running == 1:
+                if need_redraw == 1:
+                    render_frame()
+                    mouse.draw(mx, my)
+                    need_redraw = 0
+                elif moved == 1:
+                    mouse.draw(mx, my)
+        else:
+            if running == 1 and moved == 1 and need_redraw == 0:
+                mouse.draw(mx, my)
+            cpu.idle()
+
+    mouse.shutdown()
+    vga.reset()
+
+
+main()

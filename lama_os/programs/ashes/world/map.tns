@@ -1,0 +1,279 @@
+# ==============================================================================
+# world/map.tns - MAP1 Loader (incl. objects), Tile Helpers, Camera & Triggers
+# ==============================================================================
+import cpu
+import mem
+from api.fs_api import fs_exists, fs_open, fs_read_far, fs_close
+from render.spr import spr_seg_get
+from core.cfg import (
+    T_CONCRETE, T_WALL, T_DOOR, T_TERM, T_CRATE, T_EXIT,
+    MAX_MAP_CELLS, MAX_NPCS, MAX_OBJECTS, MAX_TRIGS
+)
+from core.state import (
+    ptr_map_tiles, ptr_map_fog,
+    ptr_npc_active, ptr_npc_x, ptr_npc_y, ptr_npc_faction, ptr_npc_hp, ptr_npc_dlg, ptr_npc_hostile,
+    ptr_npc_prev_x, ptr_npc_prev_y, ptr_npc_max_hp,
+    ptr_obj_x, ptr_obj_y, ptr_obj_kind, ptr_obj_lock, ptr_obj_loot,
+    ptr_trig_x, ptr_trig_y, ptr_trig_loc, ptr_trig_tx, ptr_trig_ty,
+    ptr_npc_dead,
+    st_map_w, st_map_h, st_cur_loc, st_npc_count, st_obj_count, st_trig_count,
+    st_set_map_size, st_set_cur_loc, st_set_npc_count, st_set_obj_count, st_set_trig_count,
+    st_cam_ox, st_cam_oy, st_pan_ox, st_pan_oy, st_set_cam,
+    st_px, st_py, st_prev_px, st_prev_py, st_walk_t,
+    st_set_goal, st_set_pending,
+    clamp_i, set_log
+)
+
+
+@inline
+def tile_at(x: int, y: int) -> int:
+    mw = st_map_w()
+    mh = st_map_h()
+    if x < 0 or x >= mw or y < 0 or y >= mh:
+        return T_WALL
+    return mem.read8(spr_seg_get(), ptr_map_tiles() + y * mw + x)
+
+
+@inline
+def set_tile(x: int, y: int, val: int):
+    mw = st_map_w()
+    mh = st_map_h()
+    if x >= 0 and x < mw and y >= 0 and y < mh:
+        mem.write8(spr_seg_get(), ptr_map_tiles() + y * mw + x, val & 0xFF)
+
+
+@inline
+def is_blocking(t: int) -> int:
+    if t == T_WALL or t == T_DOOR or t == T_TERM or t == T_CRATE:
+        return 1
+    return 0
+
+
+@inline
+def is_tall_tile(t: int) -> int:
+    if t == T_WALL or t == T_DOOR or t == T_TERM or t == T_CRATE:
+        return 1
+    return 0
+
+
+@inline
+def iso_x(tx: int, ty: int) -> int:
+    return (tx - ty) * 16 + st_cam_ox()
+
+
+@inline
+def iso_y(tx: int, ty: int) -> int:
+    return (tx + ty) * 8 + st_cam_oy()
+
+
+def screen_to_iso_x(mx: int, my: int) -> int:
+    ox = mx - st_cam_ox() - 16
+    oy = my - st_cam_oy() - 23
+    num = ox + oy * 2 + 16
+    if num >= 0:
+        return num // 32
+    return (num - 31) // 32
+
+
+def screen_to_iso_y(mx: int, my: int) -> int:
+    ox = mx - st_cam_ox() - 16
+    oy = my - st_cam_oy() - 23
+    num = oy * 2 - ox + 16
+    if num >= 0:
+        return num // 32
+    return (num - 31) // 32
+
+
+def find_npc_at(tx: int, ty: int) -> int:
+    ds = cpu.ds()
+    n = st_npc_count()
+    i = 0
+    while i < n:
+        if mem.read8(ds, ptr_npc_active() + i) == 1:
+            if mem.read8(ds, ptr_npc_x() + i) == tx and mem.read8(ds, ptr_npc_y() + i) == ty:
+                return i
+        i = i + 1
+    return -1
+
+
+def find_obj_at(tx: int, ty: int) -> int:
+    ds = cpu.ds()
+    n = st_obj_count()
+    i = 0
+    while i < n:
+        if mem.read8(ds, ptr_obj_x() + i) == tx and mem.read8(ds, ptr_obj_y() + i) == ty:
+            return i
+        i = i + 1
+    return -1
+
+
+def update_camera():
+    px = st_px()
+    py = st_py()
+    new_ox = 144 - (px - py) * 16
+    new_oy = 62 - (px + py) * 8
+    wt = st_walk_t()
+    if wt > 0 and wt < 4:
+        ppx = st_prev_px()
+        ppy = st_prev_py()
+        old_ox = 144 - (ppx - ppy) * 16
+        old_oy = 62 - (ppx + ppy) * 8
+        st_set_cam(
+            old_ox + ((new_ox - old_ox) * wt) // 4 + st_pan_ox(),
+            old_oy + ((new_oy - old_oy) * wt) // 4 + st_pan_oy()
+        )
+    else:
+        st_set_cam(new_ox + st_pan_ox(), new_oy + st_pan_oy())
+
+
+def load_fallback_map():
+    ds = cpu.ds()
+    mseg = spr_seg_get()
+    st_set_cur_loc(0)
+    st_set_map_size(24, 16)
+    mem.fill(mseg, ptr_map_tiles(), T_CONCRETE, 24 * 16)
+    mem.fill(mseg, ptr_map_fog(), 0, MAX_MAP_CELLS)
+    mem.fill(ds, ptr_npc_active(), 0, MAX_NPCS)
+
+    x = 0
+    while x < 24:
+        set_tile(x, 0, T_WALL)
+        set_tile(x, 15, T_WALL)
+        x = x + 1
+    y = 0
+    while y < 16:
+        set_tile(0, y, T_WALL)
+        set_tile(23, y, T_WALL)
+        y = y + 1
+
+    set_tile(9, 1, T_WALL)
+    set_tile(9, 2, T_WALL)
+    set_tile(9, 3, T_WALL)
+    set_tile(9, 4, T_WALL)
+    set_tile(9, 5, T_DOOR)
+    set_tile(9, 6, T_WALL)
+    set_tile(2, 2, T_TERM)
+    set_tile(3, 13, T_CRATE)
+    set_tile(22, 7, T_EXIT)
+
+    mem.write8(ds, ptr_npc_active(), 1)
+    mem.write8(ds, ptr_npc_x(), 6)
+    mem.write8(ds, ptr_npc_y(), 4)
+    mem.write8(ds, ptr_npc_faction(), 1)
+    mem.write8(ds, ptr_npc_hp(), 24)
+    mem.write8(ds, ptr_npc_hostile(), 0)
+    st_set_npc_count(1)
+    st_set_obj_count(0)
+    st_set_trig_count(0)
+    set_log("РЕЗЕРВНАЯ КАРТА (нет /ASHES/)")
+
+
+def load_map_file(loc_id: int) -> int:
+    st_set_goal(0, st_px(), st_py())
+    st_set_pending(0, 0, 0)
+    path = "/ASHES/LOC00.MAP"
+    if loc_id == 1:
+        path = "/ASHES/LOC01.MAP"
+    elif loc_id == 2:
+        path = "/ASHES/LOC02.MAP"
+
+    if fs_exists(path) == 0:
+        load_fallback_map()
+        return 0
+
+    fd = fs_open(path, 0)
+    if fd == 0xFFFF:
+        load_fallback_map()
+        return 0
+
+    rseg = spr_seg_get()
+    if rseg == 0:
+        fs_close(fd)
+        load_fallback_map()
+        return 0
+    ds = cpu.ds()
+    raw = 25856
+    got = fs_read_far(fd, rseg, raw, 1024)
+    fs_close(fd)
+    if got < 12:
+        load_fallback_map()
+        return 0
+
+    if mem.read16(rseg, raw) != 0x414D or mem.read16(rseg, raw + 2) != 0x3150:
+        load_fallback_map()
+        return 0
+
+    mw = mem.read8(rseg, raw + 4)
+    mh = mem.read8(rseg, raw + 5)
+    n_cnt = mem.read8(rseg, raw + 7)
+    o_cnt = mem.read8(rseg, raw + 8)
+    t_cnt = mem.read8(rseg, raw + 9)
+
+    sz = mw * mh
+    if sz > MAX_MAP_CELLS:
+        load_fallback_map()
+        return 0
+
+    st_set_cur_loc(loc_id)
+    st_set_map_size(mw, mh)
+    mem.copy(rseg, ptr_map_tiles(), rseg, raw + 12, sz)
+    mem.fill(rseg, ptr_map_fog(), 0, MAX_MAP_CELLS)
+    mem.fill(ds, ptr_npc_active(), 0, MAX_NPCS)
+
+    off = 12 + sz * 2
+    nc = clamp_i(n_cnt, 0, MAX_NPCS)
+    st_set_npc_count(nc)
+    i = 0
+    while i < nc:
+        base = raw + off + i * 10
+        alive = 1
+        if mem.read8(ds, ptr_npc_dead() + loc_id * 16 + i) == 1:
+            alive = 0
+        mem.write8(ds, ptr_npc_active() + i, alive)
+        nx_l = mem.read8(rseg, base + 1)
+        ny_l = mem.read8(rseg, base + 2)
+        mem.write8(ds, ptr_npc_x() + i, nx_l)
+        mem.write8(ds, ptr_npc_y() + i, ny_l)
+        mem.write8(ds, ptr_npc_prev_x() + i, nx_l)
+        mem.write8(ds, ptr_npc_prev_y() + i, ny_l)
+        mem.write8(ds, ptr_npc_faction() + i, mem.read8(rseg, base + 3))
+        nhp_l = mem.read8(rseg, base + 5)
+        mem.write8(ds, ptr_npc_hp() + i, nhp_l)
+        mem.write8(ds, ptr_npc_max_hp() + i, nhp_l)
+        mem.write8(ds, ptr_npc_dlg() + i, mem.read8(rseg, base + 7))
+        mem.write8(ds, ptr_npc_hostile() + i, mem.read16(rseg, base + 8) & 1)
+        i = i + 1
+
+    off = off + n_cnt * 10
+    oc = clamp_i(o_cnt, 0, MAX_OBJECTS)
+    st_set_obj_count(oc)
+    k = 0
+    while k < oc:
+        ob = raw + off + k * 10
+        mem.write8(ds, ptr_obj_x() + k, mem.read8(rseg, ob))
+        mem.write8(ds, ptr_obj_y() + k, mem.read8(rseg, ob + 1))
+        mem.write8(ds, ptr_obj_kind() + k, mem.read8(rseg, ob + 2))
+        mem.write8(ds, ptr_obj_lock() + k, mem.read8(rseg, ob + 3))
+        mem.write8(ds, ptr_obj_loot() + k, mem.read8(rseg, ob + 4))
+        k = k + 1
+
+    off = off + o_cnt * 10
+    tc = clamp_i(t_cnt, 0, MAX_TRIGS)
+    st_set_trig_count(tc)
+    j = 0
+    while j < tc:
+        tb = raw + off + j * 8
+        mem.write8(ds, ptr_trig_x() + j, mem.read8(rseg, tb))
+        mem.write8(ds, ptr_trig_y() + j, mem.read8(rseg, tb + 1))
+        mem.write8(ds, ptr_trig_loc() + j, mem.read8(rseg, tb + 3))
+        mem.write8(ds, ptr_trig_tx() + j, mem.read8(rseg, tb + 4))
+        mem.write8(ds, ptr_trig_ty() + j, mem.read8(rseg, tb + 5))
+        j = j + 1
+
+    if loc_id == 0:
+        set_log("ЛОК: БУНКЕР СЕКТОР-7 (ВЫХОД -> ВОСТОК)")
+    elif loc_id == 1:
+        set_log("ЛОК: КОРДОН-0 (МАЯК -> ВОСТОК)")
+    else:
+        set_log("ЛОК: ПОДСТАНЦИЯ МАЯК (НАЙДИ МФС!)")
+    return 1

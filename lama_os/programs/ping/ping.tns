@@ -1,0 +1,400 @@
+# ==============================================================================
+# LamaOS v5.0 - ICMP Echo & Hostname Resolution Utility (PING.BIN)
+# Uses api.net_api (SYSNET INT 0x82) + /ETC/HOSTS.CFG + PIT kticks()
+# ==============================================================================
+
+import cpu
+import mem
+import irq
+import keyb
+import color
+from api.sys_api import sys_get_arg, sys_set_arg, kticks
+from api.net_api import (
+    net_sysnet_ready,
+    net_is_up,
+    net_get_ip,
+    net_get_mac,
+    net_get_gateway,
+    net_resolve_host,
+    net_ping_ms,
+)
+
+arg_buf = mem.buffer(96)
+host_buf = mem.buffer(68)
+ip_buf = mem.buffer(24)
+hosts_buf = mem.buffer(512)
+num_buf = mem.buffer(12)
+
+def _vec82_ok() -> int:
+    if mem.read16(0, 0x82 * 4 + 2) != 0 and net_sysnet_ready() == 1:
+        return 1
+    return 0
+
+def _to_lower(c: int) -> int:
+    if c >= 65 and c <= 90:
+        return c + 32
+    return c
+
+def _u16_str(val: int) -> str:
+    ds = cpu.ds()
+    v = val & 0xFFFF
+    if v == 0:
+        return "0"
+    tmp = mem.buffer(8)
+    n = 0
+    while v != 0 and n < 6:
+        rem = cpu.umod(v, 10)
+        mem.write8(ds, tmp + n, 48 + rem)
+        v = cpu.udiv(v, 10)
+        n = n + 1
+    i = 0
+    while i < n:
+        mem.write8(ds, num_buf + i, mem.read8(ds, tmp + (n - 1 - i)))
+        i = i + 1
+    mem.write8(ds, num_buf + n, 0)
+    return mem.read_str(ds, num_buf, 10)
+
+def _str_eq_ci_ds(a_off: int, b_str: str) -> int:
+    ds = cpu.ds()
+    b_off = mem.addr(b_str)
+    i = 0
+    while i < 64:
+        ca = _to_lower(mem.read8(ds, a_off + i))
+        cb = _to_lower(mem.read8(ds, b_off + i))
+        if ca != cb:
+            return 0
+        if ca == 0:
+            return 1
+        i = i + 1
+    return 1
+
+def _is_valid_ipv4_ds(s_off: int, out_off: int) -> int:
+    ds = cpu.ds()
+    octets = mem.buffer(4)
+    si = 0
+    part = 0
+    acc = 0
+    digits = 0
+    while part < 4:
+        c = mem.read8(ds, s_off + si)
+        if c >= 48 and c <= 57:
+            acc = acc * 10 + (c - 48)
+            if acc > 255:
+                return 0
+            digits = digits + 1
+            si = si + 1
+        elif c == 46 and part < 3 and digits > 0:
+            mem.write8(ds, octets + part, acc)
+            part = part + 1
+            acc = 0
+            digits = 0
+            si = si + 1
+        elif c == 0 and part == 3 and digits > 0:
+            mem.write8(ds, octets + 3, acc)
+            part = 4
+        else:
+            return 0
+    pos = 0
+    p = 0
+    while p < 4:
+        v = mem.read8(ds, octets + p)
+        if v >= 100:
+            mem.write8(ds, out_off + pos, 48 + (v // 100))
+            pos = pos + 1
+            mem.write8(ds, out_off + pos, 48 + ((v // 10) % 10))
+            pos = pos + 1
+            mem.write8(ds, out_off + pos, 48 + (v % 10))
+            pos = pos + 1
+        elif v >= 10:
+            mem.write8(ds, out_off + pos, 48 + (v // 10))
+            pos = pos + 1
+            mem.write8(ds, out_off + pos, 48 + (v % 10))
+            pos = pos + 1
+        else:
+            mem.write8(ds, out_off + pos, 48 + v)
+            pos = pos + 1
+        if p < 3:
+            mem.write8(ds, out_off + pos, 46)
+            pos = pos + 1
+        p = p + 1
+    mem.write8(ds, out_off + pos, 0)
+    return 1
+
+def _read_hosts_file() -> int:
+    ds = cpu.ds()
+    mem.fill(ds, hosts_buf, 0, 512)
+    n = irq.syscall(12, mem.addr("/ETC/HOSTS.CFG"), hosts_buf, 510)
+    if n == 0 or n == 0xFFFF:
+        n = irq.syscall(12, mem.addr("A:\\ETC\\HOSTS.CFG"), hosts_buf, 510)
+    if n == 0 or n == 0xFFFF:
+        n = irq.syscall(12, mem.addr("HOSTS.CFG"), hosts_buf, 510)
+    if n == 0 or n == 0xFFFF:
+        return 0
+    if n > 510:
+        n = 510
+    mem.write8(ds, hosts_buf + n, 0)
+    return n
+
+def _lookup_hosts_cfg(h_off: int, dst_ip_off: int) -> int:
+    ds = cpu.ds()
+    total = _read_hosts_file()
+    if total == 0:
+        return 0
+    hlen = mem.str_len(ds, h_off, 64)
+    if hlen == 0:
+        return 0
+    tok_ip = mem.buffer(24)
+    pos = 0
+    while pos < total:
+        while pos < total:
+            c = mem.read8(ds, hosts_buf + pos)
+            if c == 32 or c == 9 or c == 13 or c == 10:
+                pos = pos + 1
+            else:
+                break
+        if pos >= total:
+            break
+        line_end = pos
+        while line_end < total:
+            ce = mem.read8(ds, hosts_buf + line_end)
+            if ce == 10 or ce == 13 or ce == 0:
+                break
+            line_end = line_end + 1
+
+        if mem.read8(ds, hosts_buf + pos) != 35:
+            ti = 0
+            cur = pos
+            while cur < line_end and ti < 20:
+                ch = mem.read8(ds, hosts_buf + cur)
+                if ch == 32 or ch == 9 or ch == 35:
+                    break
+                mem.write8(ds, tok_ip + ti, ch)
+                ti = ti + 1
+                cur = cur + 1
+            mem.write8(ds, tok_ip + ti, 0)
+
+            if ti > 0:
+                while cur < line_end:
+                    while cur < line_end:
+                        ch = mem.read8(ds, hosts_buf + cur)
+                        if ch == 32 or ch == 9:
+                            cur = cur + 1
+                        else:
+                            break
+                    if cur >= line_end or mem.read8(ds, hosts_buf + cur) == 35:
+                        break
+                    a_start = cur
+                    while cur < line_end:
+                        ch = mem.read8(ds, hosts_buf + cur)
+                        if ch == 32 or ch == 9 or ch == 35:
+                            break
+                        cur = cur + 1
+                    a_len = cur - a_start
+                    if a_len == hlen:
+                        matched = 1
+                        mi = 0
+                        while mi < hlen:
+                            if _to_lower(mem.read8(ds, hosts_buf + a_start + mi)) != _to_lower(mem.read8(ds, h_off + mi)):
+                                matched = 0
+                                break
+                            mi = mi + 1
+                        if matched == 1 and _is_valid_ipv4_ds(tok_ip, dst_ip_off) == 1:
+                            return 1
+        pos = line_end + 1
+    return 0
+
+def _resolve_target(h_off: int, dst_ip_off: int) -> int:
+    ds = cpu.ds()
+    mem.write8(ds, dst_ip_off, 0)
+    if _is_valid_ipv4_ds(h_off, dst_ip_off) == 1:
+        return 1
+    if _lookup_hosts_cfg(h_off, dst_ip_off) == 1:
+        return 1
+    if _str_eq_ci_ds(h_off, "localhost") == 1 or _str_eq_ci_ds(h_off, "lama.local") == 1 or _str_eq_ci_ds(h_off, "loopback") == 1:
+        mem.write_str(ds, dst_ip_off, "127.0.0.1")
+        return 1
+    if _str_eq_ci_ds(h_off, "gateway") == 1 or _str_eq_ci_ds(h_off, "gw") == 1 or _str_eq_ci_ds(h_off, "host.local") == 1 or _str_eq_ci_ds(h_off, "repo.local") == 1:
+        if _vec82_ok() == 1:
+            gw_s = net_get_gateway()
+            if len(gw_s) > 0:
+                mem.write_str(ds, dst_ip_off, gw_s)
+                return 1
+        mem.write_str(ds, dst_ip_off, "10.0.2.2")
+        return 1
+    if _str_eq_ci_ds(h_off, "dns.local") == 1:
+        mem.write_str(ds, dst_ip_off, "10.0.2.3")
+        return 1
+    if _vec82_ok() == 1:
+        h_s = mem.read_str(ds, h_off, 64)
+        res_ip = net_resolve_host(h_s)
+        if len(res_ip) > 0:
+            mem.write_str(ds, dst_ip_off, res_ip)
+            return 1
+    return 0
+
+def _is_loopback_str(s_off: int) -> int:
+    ds = cpu.ds()
+    if mem.read8(ds, s_off) == 49 and mem.read8(ds, s_off + 1) == 50 and mem.read8(ds, s_off + 2) == 55 and mem.read8(ds, s_off + 3) == 46:
+        return 1
+    return 0
+
+def _parse_cli_args() -> int:
+    ds = cpu.ds()
+    raw = sys_get_arg().strip()
+    sys_set_arg("")
+    mem.write_str(ds, arg_buf, raw)
+    mem.write8(ds, host_buf, 0)
+
+    count = 4
+    i = 0
+    n = mem.str_len(ds, arg_buf, 92)
+    while i < n:
+        while i < n and mem.read8(ds, arg_buf + i) == 32:
+            i = i + 1
+        if i >= n:
+            break
+        t_start = i
+        while i < n and mem.read8(ds, arg_buf + i) != 32:
+            i = i + 1
+        t_len = i - t_start
+        c0 = mem.read8(ds, arg_buf + t_start)
+        c1 = mem.read8(ds, arg_buf + t_start + 1)
+        if c0 == 45 and (c1 == 104 or c1 == 63 or c1 == 45):
+            return 0
+        elif c0 == 45 and c1 == 99 and t_len == 2:
+            while i < n and mem.read8(ds, arg_buf + i) == 32:
+                i = i + 1
+            val = 0
+            while i < n:
+                d = mem.read8(ds, arg_buf + i)
+                if d < 48 or d > 57:
+                    break
+                val = val * 10 + (d - 48)
+                i = i + 1
+            if val >= 1 and val <= 16:
+                count = val
+        elif mem.read8(ds, host_buf) == 0:
+            cp = t_len
+            if cp > 64:
+                cp = 64
+            mem.copy(ds, host_buf, ds, arg_buf + t_start, cp)
+            mem.write8(ds, host_buf + cp, 0)
+
+    if mem.read8(ds, host_buf) == 0:
+        if _vec82_ok() == 1 and net_is_up() == 1:
+            mem.write_str(ds, host_buf, "10.0.2.2")
+        elif irq.syscall(19, 1, 0, 0) == 1:
+            mem.write_str(ds, host_buf, "10.0.2.2")
+        else:
+            mem.write_str(ds, host_buf, "127.0.0.1")
+    return count
+
+def _pause_between(ticks_wait: int) -> int:
+    t0 = kticks()
+    while cpu.ult((kticks() - t0) & 0xFFFF, ticks_wait):
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            sc = cpu.shr(k, 8) & 0xFF
+            if ka == 3 or ka == 27 or sc == 1 or ka == ord("q") or ka == ord("Q"):
+                return 1
+        cpu.idle()
+    return 0
+
+def run_ping():
+    color.set(color.WHITE)
+    ds = cpu.ds()
+    pkt_count = _parse_cli_args()
+    s_up = _vec82_ok()
+    n_up = 0
+    if s_up == 1:
+        n_up = net_is_up()
+    else:
+        n_up = irq.syscall(19, 1, 0, 0) & 1
+
+    if pkt_count == 0:
+        print(f"{color.YELLOW}LamaOS v5.0 ICMP Ping Utility{color.WHITE}")
+        loc_ip = "127.0.0.1"
+        loc_mac = "00:00:00:00:00:01"
+        if s_up == 1:
+            loc_ip = net_get_ip()
+            loc_mac = net_get_mac()
+        print(f"SYSNET: {s_up} | NIC: {n_up} | IP: {loc_ip} | MAC: {loc_mac}")
+        print("Usage: ping [-c 1..16] [hostname | ipv4]")
+        return
+
+    host_s = mem.read_str(ds, host_buf, 64)
+    if _resolve_target(host_buf, ip_buf) == 0:
+        print(f"{color.LIGHT_RED}ping: cannot resolve {host_s}: Unknown host{color.WHITE}")
+        return
+
+    ip_s = mem.read_str(ds, ip_buf, 20)
+    is_lo = _is_loopback_str(ip_buf)
+    ttl_val = 64
+    if is_lo == 1:
+        ttl_val = 128
+
+    print(f"{color.LIGHT_CYAN}PING {host_s} ({ip_s}): 32 data bytes{color.WHITE}")
+    if s_up == 0 and is_lo == 0:
+        print(f"{color.YELLOW}[SYSNET offline: non-loopback ICMP unreachable]{color.WHITE}")
+
+    tx_cnt = 0
+    rx_cnt = 0
+    rtt_min = 0xFFFF
+    rtt_max = 0
+    rtt_sum = 0
+
+    seq = 1
+    while seq <= pkt_count:
+        k_pre = keyb.check_key()
+        if k_pre != 0:
+            ka_pre = k_pre & 0xFF
+            sc_pre = cpu.shr(k_pre, 8) & 0xFF
+            if ka_pre == 3 or ka_pre == 27 or sc_pre == 1 or ka_pre == ord("q") or ka_pre == ord("Q"):
+                break
+        tx_cnt = tx_cnt + 1
+        t0 = kticks()
+        if s_up == 1:
+            rtt = net_ping_ms(ip_s, seq)
+            dt_ticks = (kticks() - t0) & 0xFFFF
+            if rtt != 0xFFFF and rtt == 0:
+                rtt = dt_ticks * 55
+                if rtt == 0:
+                    rtt = 1
+        else:
+            if is_lo == 1:
+                rtt = 1
+            else:
+                rtt = 0xFFFF
+
+        if rtt == 0xFFFF:
+            print(f"{color.YELLOW}Request timeout for icmp_seq {seq}{color.WHITE}")
+        else:
+            rx_cnt = rx_cnt + 1
+            rtt_sum = rtt_sum + rtt
+            if cpu.ult(rtt, rtt_min):
+                rtt_min = rtt
+            if cpu.ugt(rtt, rtt_max):
+                rtt_max = rtt
+            rtt_s = _u16_str(rtt)
+            print(f"64 bytes from {ip_s}: icmp_seq={seq} ttl={ttl_val} time={rtt_s} ms")
+
+        if seq < pkt_count:
+            if _pause_between(3) == 1:
+                break
+        seq = seq + 1
+
+    lost = tx_cnt - rx_cnt
+    loss_pct = 0
+    if tx_cnt > 0:
+        loss_pct = (lost * 100) // tx_cnt
+    print(f"{color.LIGHT_CYAN}--- {host_s} ping statistics ---{color.WHITE}")
+    print(f"{tx_cnt} packets transmitted, {rx_cnt} received, {loss_pct}% packet loss")
+    if rx_cnt > 0:
+        rtt_avg = cpu.udiv(rtt_sum, rx_cnt)
+        min_s = _u16_str(rtt_min)
+        avg_s = _u16_str(rtt_avg)
+        max_s = _u16_str(rtt_max)
+        print(f"{color.LIGHT_GREEN}round-trip min/avg/max = {min_s}/{avg_s}/{max_s} ms{color.WHITE}")
+
+run_ping()

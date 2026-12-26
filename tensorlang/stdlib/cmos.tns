@@ -1,0 +1,117 @@
+# TensorLang Standard Library - CMOS & Real-Time Clock (RTC) Driver
+# Pure TensorLang hardware abstraction using cpu module
+
+import cpu
+
+CMOS_ADDR = 0x70
+CMOS_DATA = 0x71
+
+# Считывает 1 байт из регистра микросхемы CMOS/RTC по номеру reg (через порты 0x70/0x71, бит NMI=0).
+# Параметры:
+#   - reg: int: Номер регистра CMOS (например, 0x00 — секунды, 0x04 — часы, 0x0B — регистр статуса B).
+# Возвращает: int — прочитанный байт (0..255).
+# Пример:
+#   raw = cmos.read_reg(0x00)
+def read_reg(reg):
+    cpu.outb(0x70, reg & 0x7F)
+    cpu.io_wait()
+    return cpu.inb(0x71)
+
+# Записывает 1 байт val в регистр микросхемы CMOS/RTC по номеру reg (порты 0x70/0x71).
+# Параметры:
+#   - reg: int: Номер регистра CMOS.
+#   - val: int: Записываемое 8-битное значение.
+# Пример:
+#   cmos.write_reg(0x0B, 0x02)
+def write_reg(reg, val):
+    cpu.outb(0x70, reg & 0x7F)
+    cpu.io_wait()
+    cpu.outb(0x71, val & 0xFF)
+
+# Преобразует байт из двоично-десятичного формата BCD (Binary-Coded Decimal) в обычное целое число.
+# Параметры:
+#   - val: int: Значение в формате BCD (например, 0x59 -> 59).
+# Возвращает: int — десятичное число (0..99).
+# Пример:
+#   n = cmos.bcd_to_bin(0x23)  # 23
+def bcd_to_bin(val):
+    return (val & 0x0F) + (cpu.shr(val, 4) * 10)
+
+# Проверяет флаг обновления времени UIP (бит 7 регистра статуса A = 0x0A) часов реального времени RTC.
+# Возвращает: int — ненулевое значение (0x80), если микросхема RTC прямо сейчас обновляет время, иначе 0.
+# Пример:
+#   while cmos.is_updating() != 0:
+#       cpu.pause()
+def is_updating():
+    return read_reg(0x0A) & 0x80
+
+# Безопасно считывает регистр времени/даты RTC (дожидаясь сброса флага UIP) и автоматически переводит из BCD в число.
+# Параметры:
+#   - reg: int: Номер регистра RTC (0x00, 0x02, 0x04, 0x07, 0x08, 0x09).
+# Возвращает: int — декодированное значение регистра времени/даты.
+# Пример:
+#   sec = cmos.read_rtc_reg(0x00)
+def read_rtc_reg(reg):
+    while is_updating() != 0:
+        cpu.pause()
+    raw = read_reg(reg)
+    status_b = read_reg(0x0B)
+    if (status_b & 0x04) == 0:
+        return bcd_to_bin(raw)
+    return raw
+
+# Возвращает текущие секунды (0..59) часов реального времени RTC (регистр 0x00).
+# Возвращает: int — секунды (0..59).
+# Пример:
+#   s = cmos.seconds()
+def seconds():
+    return read_rtc_reg(0x00)
+
+# Возвращает текущие минуты (0..59) часов реального времени RTC (регистр 0x02).
+# Возвращает: int — минуты (0..59).
+# Пример:
+#   m = cmos.minutes()
+def minutes():
+    return read_rtc_reg(0x02)
+
+# Возвращает текущие часы (0..23) часов реального времени RTC (регистр 0x04).
+# Возвращает: int — часы (0..23).
+# Пример:
+#   h = cmos.hours()
+def hours():
+    return read_rtc_reg(0x04)
+
+# Возвращает текущий день месяца (1..31) из часов реального времени RTC (регистр 0x07).
+# Возвращает: int — число месяца (1..31).
+# Пример:
+#   d = cmos.day()
+def day():
+    return read_rtc_reg(0x07)
+
+# Возвращает текущий номер месяца (1..12) из часов реального времени RTC (регистр 0x08).
+# Возвращает: int — месяц (1..12).
+# Пример:
+#   mo = cmos.month()
+def month():
+    return read_rtc_reg(0x08)
+
+# Возвращает текущий полный год (2000+) из часов реального времени RTC (регистр 0x09).
+# Возвращает: int — полный год (например, 2026).
+# Пример:
+#   y = cmos.year()
+def year():
+    return 2000 + read_rtc_reg(0x09)
+
+# Считывает объём базовой памяти в КБ из регистров CMOS 0x15 (младший байт) и 0x16 (старший байт).
+# Возвращает: int — размер базовой памяти в КБ (обычно 640).
+# Пример:
+#   base_kb = cmos.base_mem_kb()
+def base_mem_kb():
+    return cpu.hl(read_reg(0x16), read_reg(0x15))
+
+# Считывает объём расширенной памяти (выше 1 МБ) в КБ из регистров CMOS 0x17 и 0x18.
+# Возвращает: int — размер расширенной памяти в КБ.
+# Пример:
+#   ext_kb = cmos.ext_mem_kb()
+def ext_mem_kb():
+    return cpu.hl(read_reg(0x18), read_reg(0x17))

@@ -1,0 +1,163 @@
+# ==============================================================================
+# gameplay/combat.tns - Turn-based / realtime combat, enemy AI, XP & loot
+# ==============================================================================
+import cpu
+import mem
+from api.sys_api import kticks
+from core.cfg import C_AMBER, C_RED, C_WHITE
+from core.state import (
+    ptr_npc_active, ptr_npc_x, ptr_npc_y, ptr_npc_hp, ptr_npc_hostile, ptr_npc_dead,
+    ptr_npc_prev_x, ptr_npc_prev_y,
+    st_npc_count, st_cur_loc, st_px, st_py, st_set_p_dir,
+    st_hp, st_hp_max, st_ap, st_ap_max, st_in_combat, st_player_dead,
+    st_set_hp, st_set_hp_max, st_set_ap, st_set_player_dead, st_set_need_redraw,
+    st_set_npc_walk, fx_trigger_shot, st_set_enemy_pending, fx_trigger_hurt,
+    fx_trigger_float, fx_trigger_die,
+    clamp_i, abs_i, set_log, beep
+)
+from gameplay.rpg import (
+    rpg_armor_ac, rpg_weap_ap, rpg_consume_ammo, rpg_roll_damage,
+    rpg_last_crit, rpg_add_xp, rpg_hp_max, rpg_rand, rpg_add_caps
+)
+from world.map import tile_at, is_blocking, find_npc_at
+
+
+def enemy_turn():
+    """Hostile NPCs pursue the player and shoot back during combat."""
+    ds = cpu.ds()
+    px = st_px()
+    py = st_py()
+    hp = st_hp()
+    hm = st_hp_max()
+    dead = st_player_dead()
+    armor_mit = rpg_armor_ac() // 3
+    acted = 0
+    n = st_npc_count()
+    i = 0
+    while i < n:
+        if mem.read8(ds, ptr_npc_active() + i) == 1 and mem.read8(ds, ptr_npc_hostile() + i) == 1:
+            nx = mem.read8(ds, ptr_npc_x() + i)
+            ny = mem.read8(ds, ptr_npc_y() + i)
+            dist = abs_i(px - nx) + abs_i(py - ny)
+            if dist <= 9:
+                if dist > 4:
+                    mx_d = 0
+                    my_d = 0
+                    if px > nx:
+                        mx_d = 1
+                    elif px < nx:
+                        mx_d = -1
+                    if py > ny:
+                        my_d = 1
+                    elif py < ny:
+                        my_d = -1
+                    tx_n = nx + mx_d
+                    ty_n = ny
+                    if mx_d != 0 and is_blocking(tile_at(tx_n, ty_n)) == 0 and find_npc_at(tx_n, ty_n) == -1 and (tx_n != px or ty_n != py):
+                        mem.write8(ds, ptr_npc_prev_x() + i, nx)
+                        mem.write8(ds, ptr_npc_prev_y() + i, ny)
+                        mem.write8(ds, ptr_npc_x() + i, tx_n)
+                        nx = tx_n
+                        st_set_npc_walk(1, kticks())
+                        acted = 1
+                    elif my_d != 0 and is_blocking(tile_at(nx, ny + my_d)) == 0 and find_npc_at(nx, ny + my_d) == -1 and (nx != px or ny + my_d != py):
+                        mem.write8(ds, ptr_npc_prev_x() + i, nx)
+                        mem.write8(ds, ptr_npc_prev_y() + i, ny)
+                        mem.write8(ds, ptr_npc_y() + i, ny + my_d)
+                        ny = ny + my_d
+                        st_set_npc_walk(1, kticks())
+                        acted = 1
+                    dist = abs_i(px - nx) + abs_i(py - ny)
+                if dist <= 5 and dead == 0:
+                    acted = 1
+                    fx_trigger_shot(nx, ny, px, py, C_RED, kticks())
+                    fx_trigger_hurt(-1, 0, kticks())
+                    raw_d = 3 + (rpg_rand() % 5)
+                    dmg = raw_d - armor_mit
+                    if dmg < 1:
+                        dmg = 1
+                    fx_trigger_float(px, py, "-" + str(dmg), C_RED, kticks())
+                    hp = clamp_i(hp - dmg, 0, hm)
+                    st_set_hp(hp)
+                    if hp <= 0:
+                        dead = 1
+                        st_set_player_dead(1)
+                        set_log("ВЫ ПОГИБЛИ! [L] ЗАГР / [R] ЗАНОВО")
+                        beep(140, 6)
+                    else:
+                        set_log("РЕЙДЕР ПОПАЛ: -" + str(dmg) + " ОЗ! (ОЗ:" + str(hp) + ")")
+                        beep(190, 2)
+        i = i + 1
+    if acted == 1:
+        st_set_need_redraw(1)
+
+
+def attack_npc(ni: int):
+    ds = cpu.ds()
+    cost = rpg_weap_ap()
+    in_c = st_in_combat()
+    ap = st_ap()
+    if in_c == 1 and ap < cost:
+        set_log("НУЖНО " + str(cost) + " ОД! Нажми [SPACE].")
+        st_set_need_redraw(1)
+        return
+    if rpg_consume_ammo() == 0:
+        set_log("НЕТ ПАТРОНОВ 9ММ!")
+        beep(160, 3)
+        st_set_need_redraw(1)
+        return
+    dmg = rpg_roll_damage()
+    ntx = mem.read8(ds, ptr_npc_x() + ni)
+    nty = mem.read8(ds, ptr_npc_y() + ni)
+    ppx = st_px()
+    ppy = st_py()
+    # Turn hero toward target before firing
+    if abs_i(ntx - ppx) >= abs_i(nty - ppy):
+        if ntx >= ppx:
+            st_set_p_dir(1)
+        else:
+            st_set_p_dir(3)
+    else:
+        if nty >= ppy:
+            st_set_p_dir(2)
+        else:
+            st_set_p_dir(0)
+    tk = kticks()
+    fx_trigger_shot(ppx, ppy, ntx, nty, C_AMBER, tk)
+    hk_v = 0
+    fcol = C_AMBER
+    ftxt = "-" + str(dmg)
+    if rpg_last_crit() == 1:
+        hk_v = 1
+        fcol = C_WHITE
+        ftxt = "КРИТ-" + str(dmg)
+    fx_trigger_hurt(ni, hk_v, tk)
+    fx_trigger_float(ntx, nty, ftxt, fcol, tk)
+    if in_c == 1:
+        st_set_ap(clamp_i(ap - cost, 0, st_ap_max()))
+    nhp = mem.read8(ds, ptr_npc_hp() + ni) - dmg
+    if nhp <= 0:
+        mem.write8(ds, ptr_npc_active() + ni, 0)
+        mem.write8(ds, ptr_npc_dead() + st_cur_loc() * 16 + ni, 1)
+        fx_trigger_die(ntx, nty, tk)
+        rpg_add_caps(10)
+        if rpg_add_xp(25) == 1:
+            hm = rpg_hp_max()
+            st_set_hp_max(hm)
+            st_set_hp(hm)
+            set_log("НОВЫЙ УРОВЕНЬ! (+25 ОП, +10 ЖЕТ.)")
+            beep(1040, 5)
+        else:
+            set_log("ВРАГ ПОВЕРЖЕН! (" + str(dmg) + ") +25 ОП +10 ЖЕТ.")
+            beep(900, 4)
+    else:
+        mem.write8(ds, ptr_npc_hp() + ni, nhp)
+        if rpg_last_crit() == 1:
+            set_log("КРИТ! " + str(dmg) + " УРН (ОЗ:" + str(nhp) + ")")
+            beep(480, 3)
+        else:
+            set_log("ПОПАДАНИЕ " + str(dmg) + " (ОЗ:" + str(nhp) + ")")
+            beep(220, 2)
+        if in_c == 0:
+            st_set_enemy_pending(1)
+    st_set_need_redraw(1)

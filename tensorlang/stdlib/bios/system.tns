@@ -1,0 +1,73 @@
+# ==============================================================================
+# TensorLang Standard Library - BIOS System Services (bios.system)
+# Level-1 Hardware Abstraction Layer for memory size, equipment, RTC, and power
+# Pure TensorLang implementation using cpu, mem, and irq primitives.
+# ==============================================================================
+
+import cpu
+import mem
+import irq
+
+# Возвращает объём базовой (conventional) памяти в килобайтах через BIOS (INT 12h).
+# Возвращает: int — размер доступной нижней памяти в КБ (обычно 639 или 640 КБ).
+# Пример:
+#   kb = bios.base_memory_kb()
+def base_memory_kb():
+    return irq.int86(0x12, 0, 0, 0, 0)
+
+# Возвращает 16-битное слово конфигурации оборудования BIOS (Equipment List, INT 11h).
+# Возвращает: int — битовая маска установленного оборудования в AX.
+# Пример:
+#   eq = bios.equipment_list()
+def equipment_list():
+    return irq.int86(0x11, 0, 0, 0, 0)
+
+# Выполняет микросекундную задержку через сервис ожидания BIOS (INT 15h, AH=86h, CX:DX = hi_us:lo_us).
+# Параметры:
+#   - hi_us: int: Старшие 16 бит интервала в микросекундах (CX).
+#   - lo_us: int: Младшие 16 бит интервала в микросекундах (DX).
+# Пример:
+#   bios.sleep_us(0x0007, 0xA120)  # ~500 000 мкс (0.5 сек)
+def sleep_us(hi_us, lo_us):
+    irq.int86(0x15, 0x8600, 0, hi_us, lo_us)
+
+# Приостанавливает выполнение примерно на ms миллисекунд через таймер BIOS (INT 15h, AH=86h).
+# Параметры:
+#   - ms: int: Время задержки в миллисекундах.
+# Пример:
+#   bios.sleep_ms(250)
+def sleep_ms(ms):
+    hi = cpu.shr(ms, 6)
+    lo = cpu.shl(ms & 63, 10)
+    sleep_us(hi, lo)
+
+# Считывает младшее 16-битное слово счётчика системных тиков BIOS (18.2 Гц) через INT 1Ah, AH=00h.
+# Возвращает: int — текущее значение счётчика тиков в регистре DX.
+# Пример:
+#   t0 = bios.get_rtc_ticks()
+def get_rtc_ticks():
+    irq.int86(0x1A, 0x0000, 0, 0, 0)
+    return irq.dx()
+
+# Выключает питание компьютера через APM BIOS (INT 15h, AH=53h) и порт ACPI QEMU (0x604).
+# Пример:
+#   bios.apm_shutdown()
+def apm_shutdown():
+    irq.int86(0x15, 0x5301, 0, 0, 0)
+    irq.int86(0x15, 0x530E, 0, 0x0102, 0)
+    irq.int86(0x15, 0x5307, 1, 3, 0)
+    cpu.outw(0x604, 0x2000)
+
+# Выполняет «тёплую» перезагрузку системы (без длительного теста памяти POST), записывая 0x1234 по адресу 0040:0072.
+# Пример:
+#   bios.warm_reboot()
+def warm_reboot():
+    mem.write16(0x0040, 0x0072, 0x1234)
+    cpu.reboot()
+
+# Выполняет «холодную» перезагрузку системы (с полным тестом POST), записывая 0x0000 по адресу 0040:0072.
+# Пример:
+#   bios.cold_reboot()
+def cold_reboot():
+    mem.write16(0x0040, 0x0072, 0x0000)
+    cpu.reboot()

@@ -1,0 +1,579 @@
+# ==============================================================================
+# LamaOS v5.0 - Live Network Interface, ARP & TCP Socket Diagnostics (NETSTAT.BIN)
+# Reads real Kernel NIC (syscall 19) & Resident SYSNET.BIN (INT 0x82 / net_api)
+# ==============================================================================
+
+import vga
+import color
+import keyb
+import cpu
+import mem
+import irq
+import mouse
+from api.sys_api import sys_get_arg, sys_set_arg, kticks
+from api.ui_api import ui_hit_rect, ui_hit_close
+from api.gfx_primitives import clear_screen_color, fill_rect, draw_Beveled_Box, draw_Button, draw_Window
+from api.net_api import (
+    net_sysnet_ready,
+    net_is_up,
+    net_get_ip,
+    net_get_mac,
+    net_get_gateway,
+    net_ping_ms,
+    net_stats,
+    net_arp_entry,
+    net_sock_entry,
+)
+
+bg_col = color.CYAN
+win_col = color.LIGHT_GRAY
+acc_col = color.BLUE
+
+stats_buf = mem.buffer(16)
+entry_buf = mem.buffer(16)
+dns_buf = mem.buffer(24)
+fmt_buf = mem.buffer(48)
+num_buf = mem.buffer(12)
+
+view_mode = 0
+ping_seq = 1
+status_line = "Live telemetry ready ([P]PingGW [L]Loop)"
+
+def _vec82_ok() -> int:
+    if mem.read16(0, 0x82 * 4 + 2) != 0 and net_sysnet_ready() == 1:
+        return 1
+    return 0
+
+def _u16_str(val: int) -> str:
+    ds = cpu.ds()
+    v = val & 0xFFFF
+    if v == 0:
+        return "0"
+    tmp = mem.buffer(8)
+    n = 0
+    while v != 0 and n < 6:
+        rem = cpu.umod(v, 10)
+        mem.write8(ds, tmp + n, 48 + rem)
+        v = cpu.udiv(v, 10)
+        n = n + 1
+    i = 0
+    while i < n:
+        mem.write8(ds, num_buf + i, mem.read8(ds, tmp + (n - 1 - i)))
+        i = i + 1
+    mem.write8(ds, num_buf + n, 0)
+    return mem.read_str(ds, num_buf, 10)
+
+def _hex_nib(n: int) -> int:
+    v = n & 15
+    if v < 10:
+        return 48 + v
+    return 55 + v
+
+def _fmt_ip4(off: int) -> str:
+    ds = cpu.ds()
+    pos = 0
+    p = 0
+    while p < 4:
+        v = mem.read8(ds, off + p)
+        if v >= 100:
+            mem.write8(ds, fmt_buf + pos, 48 + (v // 100))
+            pos = pos + 1
+            mem.write8(ds, fmt_buf + pos, 48 + ((v // 10) % 10))
+            pos = pos + 1
+            mem.write8(ds, fmt_buf + pos, 48 + (v % 10))
+            pos = pos + 1
+        elif v >= 10:
+            mem.write8(ds, fmt_buf + pos, 48 + (v // 10))
+            pos = pos + 1
+            mem.write8(ds, fmt_buf + pos, 48 + (v % 10))
+            pos = pos + 1
+        else:
+            mem.write8(ds, fmt_buf + pos, 48 + v)
+            pos = pos + 1
+        if p < 3:
+            mem.write8(ds, fmt_buf + pos, 46)
+            pos = pos + 1
+        p = p + 1
+    mem.write8(ds, fmt_buf + pos, 0)
+    return mem.read_str(ds, fmt_buf, 20)
+
+def _fmt_mac6(off: int) -> str:
+    ds = cpu.ds()
+    pos = 0
+    i = 0
+    while i < 6:
+        b = mem.read8(ds, off + i)
+        mem.write8(ds, fmt_buf + pos, _hex_nib(cpu.shr(b, 4)))
+        mem.write8(ds, fmt_buf + pos + 1, _hex_nib(b & 15))
+        pos = pos + 2
+        if i < 5:
+            mem.write8(ds, fmt_buf + pos, 58)
+            pos = pos + 1
+        i = i + 1
+    mem.write8(ds, fmt_buf + pos, 0)
+    return mem.read_str(ds, fmt_buf, 20)
+
+def _sock_state_name(st: int) -> str:
+    if st == 1:
+        return "SYN_SENT"
+    if st == 2:
+        return "ESTAB"
+    if st == 3:
+        return "CLOSE_WT"
+    if st == 4:
+        return "LOOPBACK"
+    return "CLOSED"
+
+def _get_dns_str(s_up: int, n_up: int) -> str:
+    ds = cpu.ds()
+    if s_up == 1:
+        mem.write8(ds, dns_buf, 0)
+        irq.int86(0x82, 1, dns_buf, 4, 0)
+        if mem.read8(ds, dns_buf) != 0:
+            return mem.read_str(ds, dns_buf, 20)
+    if n_up == 1:
+        return "10.0.2.3"
+    return "127.0.0.1"
+
+def run_cli_report():
+    color.set(color.WHITE)
+    ds = cpu.ds()
+    k_nic = irq.syscall(19, 1, 0, 0) & 1
+    s_up = _vec82_ok()
+    n_up = k_nic
+    if s_up == 1:
+        n_up = net_is_up()
+
+    ip_s = "127.0.0.1"
+    gw_s = "0.0.0.0"
+    mask_s = "255.0.0.0"
+    mac_s = "00:00:00:00:00:01"
+    if s_up == 1:
+        if n_up == 1:
+            ip_s = net_get_ip()
+            gw_s = net_get_gateway()
+            mask_s = "255.255.255.0"
+            mac_s = net_get_mac()
+        else:
+            mac_s = net_get_mac()
+
+    dns_s = _get_dns_str(s_up, n_up)
+    mem.fill(ds, stats_buf, 0, 16)
+    if s_up == 1:
+        net_stats(stats_buf)
+
+    tx_p = _u16_str(mem.read16(ds, stats_buf))
+    rx_p = _u16_str(mem.read16(ds, stats_buf + 2))
+    tx_b = _u16_str(mem.read16(ds, stats_buf + 4))
+    rx_b = _u16_str(mem.read16(ds, stats_buf + 6))
+    arp_n = _u16_str(mem.read16(ds, stats_buf + 8))
+    tcp_n = _u16_str(mem.read16(ds, stats_buf + 10))
+    ic_tx = _u16_str(mem.read16(ds, stats_buf + 12))
+    ic_rx = _u16_str(mem.read16(ds, stats_buf + 14))
+
+    print(f"{color.LIGHT_CYAN}=== LamaOS v5.0 Network Interface & Protocol Status ==={color.WHITE}")
+    if s_up == 1 and n_up == 1:
+        print(f"Interface : eth0 (NE2000 @ 0x300) UP | Kernel NIC={k_nic} | SYSNET=READY")
+    elif s_up == 1:
+        print(f"Interface : lo0 (Loopback Mode - NIC Link Down) | Kernel NIC={k_nic} | SYSNET=READY")
+    else:
+        print(f"Interface : lo0 (Standalone Loopback - SYSNET Not Loaded) | Kernel NIC={k_nic}")
+    print(f"IPv4      : {ip_s}  Netmask: {mask_s}  Gateway: {gw_s}  DNS: {dns_s}")
+    print(f"HWaddr    : {mac_s}")
+    print(f"Counters  : TX {tx_p} pkts ({tx_b} B) | RX {rx_p} pkts ({rx_b} B) | ICMP {ic_tx} tx/{ic_rx} rx")
+    print(f"{color.YELLOW}--- ARP Cache ({arp_n} valid) ---{color.WHITE}")
+    ai = 0
+    shown_arp = 0
+    while ai < 8:
+        v = 0
+        if s_up == 1:
+            v = net_arp_entry(ai, entry_buf)
+        if v != 0:
+            aip = _fmt_ip4(entry_buf + 2)
+            amac = _fmt_mac6(entry_buf + 6)
+            fl = mem.read16(ds, entry_buf + 14)
+            kind = "DYNAMIC"
+            if fl == 2 or v == 2:
+                kind = "STATIC"
+            print(f"  [{ai}] {aip} -> {amac} ({kind})")
+            shown_arp = shown_arp + 1
+        ai = ai + 1
+    if shown_arp == 0:
+        print("  (ARP cache empty)")
+
+    print(f"{color.YELLOW}--- Active TCP Sockets ({tcp_n}/4) ---{color.WHITE}")
+    si = 0
+    while si < 4:
+        st = 0
+        if s_up == 1:
+            st = net_sock_entry(si, entry_buf)
+        st_s = _sock_state_name(st)
+        lp_s = _u16_str(mem.read16(ds, entry_buf + 2))
+        rp_s = _u16_str(mem.read16(ds, entry_buf + 4))
+        rip_s = _fmt_ip4(entry_buf + 6)
+        rx_u = _u16_str(mem.read16(ds, entry_buf + 10))
+        print(f"  sock#{si}: 0.0.0.0:{lp_s} -> {rip_s}:{rp_s} [{st_s}] rx_q={rx_u}B")
+        si = si + 1
+
+def draw_netstat_ui():
+    ds = cpu.ds()
+    vga.use_buffer()
+    clear_screen_color(bg_col)
+    draw_Window(4, 4, 312, 192, win_col, acc_col, "LamaNet v5.0 - Network Diagnostics", 1)
+
+    k_nic = irq.syscall(19, 1, 0, 0) & 1
+    s_up = _vec82_ok()
+    n_up = k_nic
+    if s_up == 1:
+        n_up = net_is_up()
+
+    ip_s = "127.0.0.1"
+    gw_s = "0.0.0.0"
+    mask_s = "255.0.0.0"
+    mac_s = "00:00:00:00:00:01"
+    if s_up == 1:
+        mac_s = net_get_mac()
+        if n_up == 1:
+            ip_s = net_get_ip()
+            gw_s = net_get_gateway()
+            mask_s = "255.255.255.0"
+    dns_s = _get_dns_str(s_up, n_up)
+
+    mem.fill(ds, stats_buf, 0, 16)
+    if s_up == 1:
+        net_stats(stats_buf)
+
+    # 1. Interface & NIC Status Panel (y=20..53)
+    draw_Beveled_Box(10, 20, 300, 34, color.BLACK, 1)
+    if s_up == 1 and n_up == 1:
+        vga.draw_text(14, 23, "NIC: NE2000 @0x300 UP | SYSNET: ON", color.LIGHT_GREEN)
+    elif s_up == 1:
+        vga.draw_text(14, 23, "NIC: LOOPBACK ONLY | SYSNET: READY", color.YELLOW)
+    else:
+        vga.draw_text(14, 23, f"NIC: HW={k_nic} | SYSNET: OFFLINE (LO)", color.LIGHT_RED)
+    ip_ln = f"IP:{ip_s} M:{mask_s}"
+    if len(ip_ln) > 36:
+        ip_ln = ip_ln[:36]
+    vga.draw_text(14, 33, ip_ln, color.LIGHT_CYAN)
+    gw_ln = f"GW:{gw_s} MAC:{mac_s}"
+    if len(gw_ln) > 36:
+        gw_ln = f"GW:{gw_s} {mac_s}"
+    if len(gw_ln) > 36:
+        gw_ln = gw_ln[:36]
+    vga.draw_text(14, 43, gw_ln, color.WHITE)
+
+    # 2. Live Packet & Byte Counters Panel (y=56..79)
+    draw_Beveled_Box(10, 56, 300, 24, color.BLACK, 1)
+    tx_p = _u16_str(mem.read16(ds, stats_buf))
+    rx_p = _u16_str(mem.read16(ds, stats_buf + 2))
+    tx_b = _u16_str(mem.read16(ds, stats_buf + 4))
+    rx_b = _u16_str(mem.read16(ds, stats_buf + 6))
+    arp_n = _u16_str(mem.read16(ds, stats_buf + 8))
+    tcp_n = _u16_str(mem.read16(ds, stats_buf + 10))
+    ic_tx = _u16_str(mem.read16(ds, stats_buf + 12))
+    ic_rx = _u16_str(mem.read16(ds, stats_buf + 14))
+    c_ln1 = f"TX:{tx_p}p/{tx_b}B  RX:{rx_p}p/{rx_b}B"
+    if len(c_ln1) > 36:
+        c_ln1 = f"TX:{tx_p}p/{tx_b}B RX:{rx_p}p/{rx_b}B"
+    if len(c_ln1) > 36:
+        c_ln1 = c_ln1[:36]
+    vga.draw_text(14, 59, c_ln1, color.LIGHT_GREEN)
+    c_ln2 = f"ICMP:{ic_tx}/{ic_rx} ARP:{arp_n} TCP:{tcp_n} DNS:{dns_s}"
+    if len(c_ln2) > 36:
+        c_ln2 = f"IC:{ic_tx}/{ic_rx} A:{arp_n} T:{tcp_n} D:{dns_s}"
+    if len(c_ln2) > 36:
+        c_ln2 = c_ln2[:36]
+    vga.draw_text(14, 69, c_ln2, color.YELLOW)
+
+    # 3. Live ARP Cache & TCP Socket Inspector Panel (y=82..155)
+    draw_Beveled_Box(10, 82, 300, 74, color.BLACK, 1)
+    if view_mode == 0:
+        vga.draw_text(14, 85, "ARP CACHE: IP          MAC / TYPE", color.LIGHT_CYAN)
+        ry = 95
+        ai = 0
+        shown = 0
+        while ai < 8 and shown < 2:
+            v = 0
+            if s_up == 1:
+                v = net_arp_entry(ai, entry_buf)
+            if v != 0:
+                aip = _fmt_ip4(entry_buf + 2)
+                amac = _fmt_mac6(entry_buf + 6)
+                tp = "DYN"
+                if v == 2 or mem.read16(ds, entry_buf + 14) == 2:
+                    tp = "STA"
+                vga.draw_text(14, ry, f"{aip}", color.WHITE)
+                vga.draw_text(138, ry, f"{amac} {tp}", color.LIGHT_GREEN)
+                ry = ry + 10
+                shown = shown + 1
+            ai = ai + 1
+        if shown == 0:
+            vga.draw_text(14, ry, "(no ARP entries - loopback mode)", color.DARK_GRAY)
+
+        vga.draw_text(14, 116, "TCP SOCK: LPORT  REMOTE        STATE", color.LIGHT_CYAN)
+        ry = 126
+        si = 0
+        s_shown = 0
+        while si < 4 and s_shown < 3:
+            st = 0
+            if s_up == 1:
+                st = net_sock_entry(si, entry_buf)
+            if st != 0 or si < 2:
+                lp_s = _u16_str(mem.read16(ds, entry_buf + 2))
+                rp_s = _u16_str(mem.read16(ds, entry_buf + 4))
+                rip_s = _fmt_ip4(entry_buf + 6)
+                st_s = _sock_state_name(st)
+                scol = color.DARK_GRAY
+                if st != 0:
+                    scol = color.LIGHT_GREEN
+                rem_ep = f"{rip_s}:{rp_s}"
+                if len(rem_ep) > 19:
+                    rem_ep = rem_ep[:19]
+                vga.draw_text(14, ry, f"#{si}:{lp_s}", scol)
+                vga.draw_text(82, ry, rem_ep, scol)
+                vga.draw_text(242, ry, st_s, scol)
+                ry = ry + 9
+                s_shown = s_shown + 1
+            si = si + 1
+    elif view_mode == 1:
+        vga.draw_text(14, 85, "FULL ARP CACHE (SLOTS 0..7) [Tab]", color.YELLOW)
+        ry = 95
+        ai = 0
+        shown = 0
+        while ai < 8 and shown < 6:
+            v = 0
+            if s_up == 1:
+                v = net_arp_entry(ai, entry_buf)
+            if v != 0:
+                aip = _fmt_ip4(entry_buf + 2)
+                amac = _fmt_mac6(entry_buf + 6)
+                tp = "DYN"
+                if v == 2 or mem.read16(ds, entry_buf + 14) == 2:
+                    tp = "STA"
+                if len(aip) <= 12:
+                    vga.draw_text(14, ry, f"[{ai}]{aip}", color.WHITE)
+                    vga.draw_text(138, ry, f"{amac} {tp}", color.LIGHT_GREEN)
+                else:
+                    vga.draw_text(14, ry, f"{ai}:{aip}", color.WHITE)
+                    vga.draw_text(154, ry, f"{amac} {tp[:1]}", color.LIGHT_GREEN)
+                ry = ry + 10
+                shown = shown + 1
+            ai = ai + 1
+        if shown == 0:
+            vga.draw_text(14, 106, "(ARP table empty)", color.DARK_GRAY)
+    else:
+        vga.draw_text(14, 85, "TCP SOCKET TABLE (SLOTS 0..3) [Tab]", color.YELLOW)
+        si = 0
+        while si < 4:
+            st = 0
+            if s_up == 1:
+                st = net_sock_entry(si, entry_buf)
+            lp_s = _u16_str(mem.read16(ds, entry_buf + 2))
+            rp_s = _u16_str(mem.read16(ds, entry_buf + 4))
+            rip_s = _fmt_ip4(entry_buf + 6)
+            rx_q = _u16_str(mem.read16(ds, entry_buf + 10))
+            st_s = _sock_state_name(st)
+            scol = color.WHITE
+            if st == 0:
+                scol = color.DARK_GRAY
+            elif st == 2 or st == 4:
+                scol = color.LIGHT_GREEN
+            ry = 98 + si * 13
+            s_ln = f"S{si}:{lp_s}->{rip_s}:{rp_s} {st_s} Q:{rx_q}"
+            if len(s_ln) > 36:
+                s_ln = f"{si}:{lp_s}>{rip_s}:{rp_s} {st_s[:4]} Q{rx_q}"
+            if len(s_ln) > 36:
+                s_ln = s_ln[:36]
+            vga.draw_text(14, ry, s_ln, scol)
+            si = si + 1
+
+    # Status line + Bottom Buttons
+    draw_Beveled_Box(10, 157, 300, 13, color.BLACK, 1)
+    st_txt = status_line
+    if len(st_txt) > 36:
+        st_txt = st_txt[:36]
+    vga.draw_text(14, 160, st_txt, color.LIGHT_GREEN)
+
+    draw_Button(10, 172, 58, 16, win_col, "P:Ping", 0)
+    draw_Button(71, 172, 58, 16, win_col, "L:Loop", 0)
+    draw_Button(132, 172, 58, 16, win_col, "Tab:Vw", 0)
+    draw_Button(193, 172, 56, 16, win_col, "R:Refr", 0)
+    draw_Button(252, 172, 58, 16, win_col, "Esc:Ex", 0)
+
+def _do_live_ping(is_loop: int):
+    global ping_seq, status_line
+    s_up = _vec82_ok()
+    target = "127.0.0.1"
+    if is_loop == 0:
+        if s_up == 1:
+            gw = net_get_gateway()
+            if len(gw) > 0:
+                target = gw
+            else:
+                target = "10.0.2.2"
+        else:
+            target = "10.0.2.2"
+    rtt = 0xFFFF
+    if s_up == 1:
+        rtt = net_ping_ms(target, ping_seq)
+    elif is_loop == 1:
+        rtt = 1
+    if rtt == 0xFFFF:
+        status_line = f"Ping {target} seq={ping_seq}: TIMEOUT"
+    else:
+        rtt_s = _u16_str(rtt)
+        status_line = f"Reply {target} seq={ping_seq}: {rtt_s} ms"
+    ping_seq = ping_seq + 1
+
+def _wait_mouse_up():
+    while mouse.click() == 1:
+        mouse.update()
+
+def _parse_csv_col(buf_off: int, idx: int, def_v: int) -> int:
+    ds = cpu.ds()
+    cur = 0
+    val = 0
+    has = 0
+    i = 0
+    while i < 20:
+        c = mem.read8(ds, buf_off + i)
+        if c == 0 or c == 10 or c == 13 or c == 44:
+            if cur == idx:
+                if has == 1 and val <= 255:
+                    return val
+                return def_v
+            if c != 44:
+                return def_v
+            cur = cur + 1
+            val = 0
+            has = 0
+        elif c >= 48 and c <= 57 and cur == idx:
+            val = val * 10 + (c - 48)
+            has = 1
+        i = i + 1
+    return def_v
+
+def _load_theme_cols():
+    global bg_col, win_col, acc_col
+    if mem.read16(0, 0x81 * 4 + 2) != 0 and mem.read16(0x0800, 0x0000) == 0x4C4B and mem.read16(0x0800, 0x001E) == 1:
+        pk = irq.int86(0x81, 4, 0, 0, 0)
+        if pk != 0xFFFF:
+            bg_col = pk & 0xFF
+            win_col = cpu.shr(pk, 8) & 0xFF
+            acc_col = irq.bx() & 0xFF
+            return
+    tbuf = mem.buffer(24)
+    n = irq.syscall(12, mem.addr("/ETC/SYS.CFG"), tbuf, 20)
+    if n == 0 or n == 0xFFFF:
+        n = irq.syscall(12, mem.addr("SYS.CFG"), tbuf, 20)
+    if n >= 5 and n != 0xFFFF:
+        mem.write8(cpu.ds(), tbuf + n, 0)
+        bg_col = _parse_csv_col(tbuf, 0, color.CYAN)
+        win_col = _parse_csv_col(tbuf, 1, color.LIGHT_GRAY)
+        acc_col = _parse_csv_col(tbuf, 2, color.BLUE)
+
+def run_gui():
+    global view_mode, status_line
+
+    _load_theme_cols()
+
+    vga.init(0x13)
+    mouse.init()
+    mouse.update()
+    old_click = mouse.click()
+
+    draw_netstat_ui()
+    mouse.draw(mouse.x(), mouse.y())
+
+    last_poll = kticks()
+    running = 1
+    while running == 1:
+        mouse.update()
+        mx = mouse.x()
+        my = mouse.y()
+        cur_click = mouse.click()
+        just_clicked = 0
+        if cur_click == 1 and old_click == 0:
+            just_clicked = 1
+        old_click = cur_click
+
+        need_draw = 0
+        now_t = kticks()
+        if cpu.uge((now_t - last_poll) & 0xFFFF, 18):
+            last_poll = now_t
+            need_draw = 1
+
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            sc = cpu.shr(k, 8) & 0xFF
+            if k == keyb.ESC or sc == 1 or ka == 27 or ka == ord("q") or ka == ord("Q"):
+                running = 0
+            elif ka == 9 or ka == ord("v") or ka == ord("V"):
+                view_mode = (view_mode + 1) % 3
+                if view_mode == 0:
+                    status_line = "View: Combined ARP + TCP"
+                elif view_mode == 1:
+                    status_line = "View: Full 8-Slot ARP Cache"
+                else:
+                    status_line = "View: Full 4-Slot TCP Table"
+                need_draw = 1
+            elif ka == ord("p") or ka == ord("P"):
+                _do_live_ping(0)
+                need_draw = 1
+            elif ka == ord("l") or ka == ord("L"):
+                _do_live_ping(1)
+                need_draw = 1
+            elif ka == ord("r") or ka == ord("R"):
+                status_line = "Polled SYSNET & NE2000 counters"
+                need_draw = 1
+
+        if just_clicked == 1 and running == 1:
+            if ui_hit_close(mx, my, 4, 4, 312) == 1 or ui_hit_rect(mx, my, 252, 172, 58, 16) == 1:
+                _wait_mouse_up()
+                running = 0
+            elif ui_hit_rect(mx, my, 10, 172, 58, 16) == 1:
+                _do_live_ping(0)
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+            elif ui_hit_rect(mx, my, 71, 172, 58, 16) == 1:
+                _do_live_ping(1)
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+            elif ui_hit_rect(mx, my, 132, 172, 58, 16) == 1 or ui_hit_rect(mx, my, 10, 82, 300, 74) == 1:
+                view_mode = (view_mode + 1) % 3
+                if view_mode == 0:
+                    status_line = "View: Combined ARP + TCP"
+                elif view_mode == 1:
+                    status_line = "View: Full 8-Slot ARP Cache"
+                else:
+                    status_line = "View: Full 4-Slot TCP Table"
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+            elif ui_hit_rect(mx, my, 193, 172, 56, 16) == 1:
+                status_line = "Polled SYSNET & NE2000 counters"
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+
+        if need_draw == 1 and running == 1:
+            draw_netstat_ui()
+            mouse.draw(mouse.x(), mouse.y())
+
+        cpu.idle()
+
+    mouse.shutdown()
+    vga.reset()
+
+def main():
+    arg = sys_get_arg().strip()
+    sys_set_arg("")
+    if arg == "-t" or arg == "--text" or arg == "cli" or arg == "status" or arg == "-a":
+        run_cli_report()
+    else:
+        run_gui()
+
+main()

@@ -1,0 +1,179 @@
+# ==============================================================================
+# LamaOS Kernel v5.0 - System, MCB, Process & CLI/CWD Syscall SDK (sys_api.tns)
+# ==============================================================================
+import cpu
+import irq
+import mem
+
+KDATA_SEG = 0x0800
+KOFF_CWD_STR = 0x0080
+KOFF_ARGV_STR = 0x0100
+
+SYS_VER = 0
+SYS_TICKS = 1
+SYS_SYSCALLS = 2
+SYS_HALLOC = 3
+SYS_HFREE = 4
+SYS_HUSED = 5
+SYS_POWER = 8
+SYS_TSTEP = 9
+SYS_TASK_CTL = 22
+SYS_KLOG = 23
+SYS_ENV = 24
+SYS_IPC = 25
+SYS_GFX = 26
+SYS_MCB_ALLOC = 31
+SYS_MCB_FREE = 32
+SYS_PROC_EXEC = 33
+SYS_TICKS32 = 34
+SYS_OVL_OP = 45
+SYS_PROC_MCB_ENUM = 46
+SYS_HFREE_BLK = 47
+
+def kver():
+    return irq.syscall(0, 0, 0, 0)
+
+def kticks():
+    return irq.syscall(1, 0, 0, 0)
+
+def sys_ticks32_lo():
+    return irq.syscall(34, 0, 0, 0)
+
+def sys_ticks32(dst_buf_off: int):
+    return irq.syscall(34, dst_buf_off, 0, 0)
+
+def sys_sleep_ticks(wait_ticks: int):
+    if wait_ticks <= 0:
+        return 0
+    t0 = irq.syscall(1, 0, 0, 0)
+    while cpu.ult(irq.syscall(1, 0, 0, 0) - t0, wait_ticks):
+        cpu.idle()
+    return 1
+
+def ksyscalls():
+    return irq.syscall(2, 0, 0, 0)
+
+def kheap_alloc(size):
+    return irq.syscall(3, size, 0, 0)
+
+def kheap_free_block(ptr_off):
+    return irq.syscall(47, ptr_off, 0, 0)
+
+def kheap_free():
+    return irq.syscall(4, 0, 0, 0)
+
+def kheap_used():
+    return irq.syscall(5, 0, 0, 0)
+
+def sys_mcb_alloc(paragraphs: int) -> int:
+    return irq.syscall(31, paragraphs, 0, 0)
+
+def sys_mcb_alloc_named(paragraphs: int, tag_name: str) -> int:
+    return irq.syscall(31, paragraphs, mem.addr(tag_name), 0)
+
+def sys_mcb_free(payload_seg: int) -> int:
+    return irq.syscall(32, payload_seg, 0, 0)
+
+def sys_mcb_free_paras() -> int:
+    return irq.syscall(46, 0, 0, 1)
+
+def sys_mcb_used_paras() -> int:
+    return irq.syscall(46, 0, 0, 2)
+
+def sys_mcb_free_kb() -> int:
+    return cpu.shr(irq.syscall(46, 0, 0, 1), 6)
+
+def sys_mcb_used_kb() -> int:
+    return cpu.shr(irq.syscall(46, 0, 0, 2), 6)
+
+def sys_mcb_enum(slot_idx: int, info_buf_off: int) -> int:
+    return irq.syscall(46, slot_idx, info_buf_off, 0)
+
+def sys_proc_enum(slot_idx: int, proc_buf_off: int) -> int:
+    return irq.syscall(46, slot_idx, proc_buf_off, 3)
+
+def sys_exec(path: str, arg_str: str = "") -> int:
+    sys_set_arg(arg_str)
+    return irq.syscall(33, mem.addr(path), mem.addr(arg_str), 0)
+
+def sys_ovl_load(path: str, slot: int = 0) -> int:
+    return irq.syscall(45, mem.addr(path), slot, 0)
+
+def sys_ovl_call(slot: int, fn_idx: int = 0) -> int:
+    return irq.syscall(45, slot, fn_idx, 1)
+
+def sys_ovl_unload(slot: int = 0) -> int:
+    return irq.syscall(45, slot, 0, 2)
+
+def kreboot():
+    return irq.syscall(8, 1, 0, 0)
+
+def kshutdown():
+    return irq.syscall(8, 2, 0, 0)
+
+def ktask_step(slot):
+    return irq.syscall(9, slot, 0, 0)
+
+def sys_set_arg(arg_str: str):
+    mem.copy_str(KDATA_SEG, KOFF_ARGV_STR, cpu.ds(), mem.addr(arg_str), 240)
+    mem.copy_str(0x0000, 0x0500, KDATA_SEG, KOFF_ARGV_STR, 240)
+    return 1
+
+def sys_get_arg() -> str:
+    if mem.read8(KDATA_SEG, KOFF_ARGV_STR) == 0 and mem.read8(0x0000, 0x0500) != 0:
+        mem.copy_str(KDATA_SEG, KOFF_ARGV_STR, 0x0000, 0x0500, 240)
+    return mem.read_str(KDATA_SEG, KOFF_ARGV_STR, 240)
+
+def sys_get_cwd() -> str:
+    buf = mem.buffer(128)
+    mem.write8(cpu.ds(), buf, 0)
+    irq.syscall(43, buf, 126, 0)
+    if mem.read8(cpu.ds(), buf) == 0:
+        return "A:\\"
+    return mem.read_str(cpu.ds(), buf, 126)
+
+def sys_set_cwd(path_str: str):
+    rc = irq.syscall(42, mem.addr(path_str), 0, 0)
+    if rc == 0:
+        return 1
+    return 0
+
+def ktask_state(slot: int) -> int:
+    return irq.syscall(22, slot, 0, 0)
+
+def ktask_runs(slot: int) -> int:
+    return irq.syscall(22, slot, 1, 0)
+
+def ktask_pause(slot: int) -> int:
+    return irq.syscall(22, slot, 2, 0)
+
+def ktask_resume(slot: int) -> int:
+    return irq.syscall(22, slot, 3, 0)
+
+def klog_len() -> int:
+    return irq.syscall(23, 0, 0, 0)
+
+def klog_read() -> str:
+    buf = mem.buffer(512)
+    irq.syscall(23, buf, 496, 0)
+    return mem.read_str(cpu.ds(), buf, 496)
+
+def env_get(key: str) -> str:
+    buf = mem.buffer(96)
+    irq.syscall(24, mem.addr(key), buf, 0)
+    return mem.read_str(cpu.ds(), buf, 92)
+
+def env_set(key: str, val: str) -> int:
+    return irq.syscall(24, mem.addr(key), mem.addr(val), 1)
+
+def env_line(slot: int) -> str:
+    buf = mem.buffer(128)
+    irq.syscall(24, slot, buf, 2)
+    return mem.read_str(cpu.ds(), buf, 124)
+
+def env_unset(key: str) -> int:
+    return irq.syscall(24, mem.addr(key), 0, 3)
+
+def sys_uptime_sec() -> int:
+    t = irq.syscall(1, 0, 0, 0)
+    return cpu.shr(t, 1) // 9

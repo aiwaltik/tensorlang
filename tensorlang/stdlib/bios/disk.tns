@@ -1,0 +1,131 @@
+# ==============================================================================
+# TensorLang Standard Library - BIOS Disk Services (bios.disk)
+# Level-1 Hardware Abstraction Layer over BIOS Interrupt 13h
+# Pure TensorLang implementation using cpu and irq primitives.
+# ==============================================================================
+
+import cpu
+import irq
+
+# Сбрасывает дисковый контроллер для указанного накопителя через BIOS (INT 13h, AH=00h).
+# Параметры:
+#   - drive: int = 0: Номер диска BIOS (0x00 — флоппи A:, 0x80 — первый жёсткий диск HDD).
+# Возвращает: int — 0 при успехе, 1 при ошибке (CF=1).
+# Пример:
+#   bios.reset_disk(0x00)
+def reset_disk(drive=0):
+    ax = irq.int86(0x13, 0x0000, 0, 0, drive)
+    return cpu.hi(ax)
+
+# Возвращает код статуса последней дисковой операции BIOS (INT 13h, AH=01h).
+# Параметры:
+#   - drive: int = 0: Номер диска BIOS (0x00 или 0x80).
+# Возвращает: int — байт статуса в AH (0 — ошибок нет).
+# Пример:
+#   st = bios.disk_status(0x00)
+def disk_status(drive=0):
+    ax = irq.int86(0x13, 0x0100, 0, 0, drive)
+    return cpu.hi(ax)
+
+# Читает секторы с диска по геометрии CHS (Головка-Цилиндр-Сектор) в память ES:BX (seg:off) через INT 13h, AH=02h.
+# Параметры:
+#   - drive: int: Номер диска (0x00 — флоппи, 0x80 — HDD).
+#   - head: int: Номер головки (0..1 для флоппи).
+#   - cyl: int: Номер цилиндра/дорожки (0..79 для флоппи).
+#   - sector: int: Номер сектора (нумерация с 1 до 18!).
+#   - count: int: Количество читаемых секторов (по 512 байт).
+#   - seg: int: Сегмент буфера назначения (ES).
+#   - off: int: Смещение буфера назначения (BX).
+# Возвращает: int — 0 при успехе, иначе код ошибки BIOS из AH.
+# Пример:
+#   err = bios.read_chs(0x00, 0, 0, 2, 16, 0x2000, 0x0000)
+def read_chs(drive, head, cyl, sector, count, seg, off):
+    cx = cpu.hl(cpu.lo(cyl), (sector & 0x3F) | cpu.shl(cpu.hi(cyl) & 3, 6))
+    dx = cpu.hl(head, drive)
+    ax = irq.int86x(0x13, cpu.hl(0x02, count), off, cx, dx, seg, 0)
+    return cpu.hi(ax)
+
+# Читает секторы с диска по координатам (drive, cyl, head, sector, count, seg, off) через BIOS INT 13h, AH=02h.
+# Параметры:
+#   - drive: int: Номер диска BIOS (0x00 — флоппи A:, 0x80 — первый HDD).
+#   - cyl: int: Номер цилиндра/дорожки (начиная с 0).
+#   - head: int: Номер головки чтения (начиная с 0).
+#   - sector: int: Номер начального сектора на дорожке (нумерация в BIOS начинается с 1!).
+#   - count: int: Количество читаемых секторов (по 512 байт).
+#   - seg: int: Целевой сегмент памяти ES (например, 0x0000 или 0x1000).
+#   - off: int: Целевое смещение в памяти BX (например, 0x7E00 или 0x0000).
+# Возвращает: int — 0 при успешном чтении, иначе код ошибки BIOS (AH).
+# Пример:
+#   bios.read_sectors(0, 0, 0, 2, 4, 0x0000, 0x7E00)
+def read_sectors(drive, cyl, head, sector, count, seg, off):
+    ax = irq.int86x(0x13, cpu.hl(0x02, count), off, cpu.hl(cyl, sector), cpu.hl(head, drive), seg, 0)
+    return cpu.hi(ax)
+
+# Записывает секторы на диск по геометрии CHS из памяти ES:BX (seg:off) через INT 13h, AH=03h.
+# Параметры:
+#   - drive: int: Номер диска (0x00 — флоппи, 0x80 — HDD).
+#   - head: int: Номер головки.
+#   - cyl: int: Номер цилиндра/дорожки.
+#   - sector: int: Номер сектора (начиная с 1).
+#   - count: int: Количество записываемых секторов.
+#   - seg: int: Сегмент буфера источника (ES).
+#   - off: int: Смещение буфера источника (BX).
+# Возвращает: int — 0 при успехе, иначе код ошибки BIOS из AH.
+# Пример:
+#   err = bios.write_chs(0x00, 0, 0, 2, 1, 0x2000, 0x0000)
+def write_chs(drive, head, cyl, sector, count, seg, off):
+    cx = cpu.hl(cpu.lo(cyl), (sector & 0x3F) | cpu.shl(cpu.hi(cyl) & 3, 6))
+    dx = cpu.hl(head, drive)
+    ax = irq.int86x(0x13, cpu.hl(0x03, count), off, cx, dx, seg, 0)
+    return cpu.hi(ax)
+
+# Записывает секторы на диск по координатам (drive, cyl, head, sector, count, seg, off) через BIOS INT 13h, AH=03h.
+# Параметры:
+#   - drive: int: Номер диска BIOS (0x00 — флоппи, 0x80 — HDD).
+#   - cyl: int: Номер цилиндра/дорожки (начиная с 0).
+#   - head: int: Номер головки (начиная с 0).
+#   - sector: int: Номер начального сектора (начиная с 1).
+#   - count: int: Количество записываемых секторов.
+#   - seg: int: Сегмент буфера источника (ES).
+#   - off: int: Смещение буфера источника (BX).
+# Возвращает: int — 0 при успехе, иначе код ошибки BIOS (AH).
+# Пример:
+#   bios.write_sectors(0, 0, 0, 2, 1, 0x1000, 0x0000)
+def write_sectors(drive, cyl, head, sector, count, seg, off):
+    ax = irq.int86x(0x13, cpu.hl(0x03, count), off, cpu.hl(cyl, sector), cpu.hl(head, drive), seg, 0)
+    return cpu.hi(ax)
+
+# Читает секторы с дискеты 1.44 МБ по линейному номеру сектора LBA (начиная с 0) в буфер seg:off.
+# Автоматически переводит LBA в координаты CHS (18 секторов на дорожку, 2 головки).
+# Параметры:
+#   - lba: int: Линейный номер начального сектора (0 — загрузочный сектор, 1 — второй сектор диска и т.д.).
+#   - count: int: Количество секторов для чтения.
+#   - seg: int: Сегмент памяти назначения.
+#   - off: int: Смещение памяти назначения.
+#   - drive: int = 0: Номер диска BIOS (по умолчанию 0x00).
+# Возвращает: int — 0 при успехе, иначе код ошибки BIOS.
+# Пример:
+#   err = bios.read_lba144(1, 16, 0x2000, 0x0000)
+def read_lba144(lba, count, seg, off, drive=0):
+    sector = cpu.umod(lba, 18) + 1
+    tmp = cpu.udiv(lba, 18)
+    head = cpu.umod(tmp, 2)
+    cyl = cpu.udiv(tmp, 2)
+    return read_chs(drive, head, cyl, sector, count, seg, off)
+
+# Записывает секторы на дискету 1.44 МБ по линейному номеру сектора LBA (начиная с 0) из буфера seg:off.
+# Параметры:
+#   - lba: int: Линейный номер начального сектора (0..2879).
+#   - count: int: Количество секторов для записи.
+#   - seg: int: Сегмент памяти источника.
+#   - off: int: Смещение памяти источника.
+#   - drive: int = 0: Номер диска BIOS (по умолчанию 0x00).
+# Возвращает: int — 0 при успехе, иначе код ошибки BIOS.
+# Пример:
+#   err = bios.write_lba144(10, 1, 0x2000, 0x0500)
+def write_lba144(lba, count, seg, off, drive=0):
+    sector = cpu.umod(lba, 18) + 1
+    tmp = cpu.udiv(lba, 18)
+    head = cpu.umod(tmp, 2)
+    cyl = cpu.udiv(tmp, 2)
+    return write_chs(drive, head, cyl, sector, count, seg, off)

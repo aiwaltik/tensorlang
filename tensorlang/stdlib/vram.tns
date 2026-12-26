@@ -1,0 +1,257 @@
+# ==============================================================================
+# TensorLang Standard Library - Direct VRAM Text Mode & VGA Mode 13h Driver
+# Module: vram.tns
+# Supports CGA/VGA 80x25 Text Mode (0xB800) and VGA 320x200x256 Mode 13h (0xA000)
+# ==============================================================================
+
+import cpu
+import mem
+
+VRAM_TEXT_SEG = 0xB800
+VRAM_GFX_SEG = 0xA000
+
+# Быстро очищает текстовый экран 80x25 (сегмент 0xB800) пробелами с заданным атрибутом цвета (REP STOSW).
+# Параметры:
+#   - attr: int = 0x07: Байт атрибута цвета фона и текста (например, 0x07 — серый на чёрном, 0x1F — белый на синем).
+# Пример:
+#   vram.text_clear(0x1F)
+def text_clear(attr=0x07):
+    mem.fill16(0xB800, 0, cpu.hl(attr, 32), 2000)
+
+# Записывает один символ ch с атрибутом цвета attr напрямую в видеопамять 0xB800 по координатам (row, col).
+# Параметры:
+#   - row: int: Номер строки экрана (0..24).
+#   - col: int: Номер колонки экрана (0..79).
+#   - ch: int: ASCII-код символа (0..255).
+#   - attr: int = 0x07: Байт атрибута цвета.
+# Пример:
+#   vram.text_putc(0, 0, 65, 0x0E)
+def text_putc(row, col, ch, attr=0x07):
+    mem.write16(0xB800, (row * 80 + col) * 2, cpu.hl(attr, ch))
+
+# Выводит нуль-терминированную строку s напрямую в видеопамять 0xB800, начиная с позиции (row, col).
+# Параметры:
+#   - row: int: Строка экрана (0..24).
+#   - col: int: Начальная колонка экрана (0..79).
+#   - s: str: Строка для отображения.
+#   - attr: int = 0x07: Байт атрибута цвета (фон и текст).
+# Пример:
+#   vram.text_puts(2, 4, "Direct VRAM Driver", 0x1E)
+def text_puts(row, col, s, attr=0x07):
+    ptr = mem.addr(s)
+    seg = cpu.ds()
+    i = 0
+    while True:
+        b = mem.read8(seg, ptr + i)
+        if b == 0:
+            break
+        text_putc(row, col + i, b, attr)
+        i = i + 1
+
+# Заполняет всю строку row (80 колонок) в текстовом буфере 0xB800 символом ch и атрибутом attr.
+# Параметры:
+#   - row: int: Номер строки (0..24).
+#   - ch: int: ASCII-код символа заполнения (например, 32 для пробела).
+#   - attr: int = 0x07: Байт атрибута цвета.
+# Пример:
+#   vram.text_fill_row(0, 32, 0x30)
+def text_fill_row(row, ch, attr=0x07):
+    mem.fill16(0xB800, row * 160, cpu.hl(attr, ch), 80)
+
+# Отрисовывает текстовую рамку из символов '+', '-', '|' от (r1, c1) до (r2, c2) в видеопамяти 0xB800.
+# Параметры:
+#   - r1: int: Верхняя строка рамки (0..24).
+#   - c1: int: Левая колонка рамки (0..79).
+#   - r2: int: Нижняя строка рамки (0..24).
+#   - c2: int: Правая колонка рамки (0..79).
+#   - attr: int = 0x07: Байт атрибута цвета рамки.
+# Пример:
+#   vram.text_box(2, 2, 20, 77, 0x1F)
+def text_box(r1, c1, r2, c2, attr=0x07):
+    c = c1 + 1
+    while c < c2:
+        text_putc(r1, c, 45, attr)
+        text_putc(r2, c, 45, attr)
+        c = c + 1
+    r = r1 + 1
+    while r < r2:
+        text_putc(r, c1, 124, attr)
+        text_putc(r, c2, 124, attr)
+        r = r + 1
+    text_putc(r1, c1, 43, attr)
+    text_putc(r1, c2, 43, attr)
+    text_putc(r2, c1, 43, attr)
+    text_putc(r2, c2, 43, attr)
+
+# Очищает графический фреймбуфер VGA Mode 13h (320x200, 64000 байт в сегменте 0xA000) заданным цветом.
+# Параметры:
+#   - color: int = 0: Индекс цвета палитры VGA (0..255).
+# Пример:
+#   vram.gfx_clear(1)
+def gfx_clear(color=0):
+    mem.fill(0xA000, 0, color, 64000)
+
+# Записывает один пиксель с цветом color по координатам (x, y) напрямую в видеопамять Mode 13h (0xA000).
+# Параметры:
+#   - x: int: Координата X (0..319).
+#   - y: int: Координата Y (0..199).
+#   - color: int: Индекс цвета палитры VGA (0..255).
+# Пример:
+#   vram.gfx_putpixel(160, 100, 14)
+def gfx_putpixel(x, y, color):
+    mem.write8(0xA000, y * 320 + x, color)
+
+# Читает индекс цвета пикселя по координатам (x, y) из фреймбуфера Mode 13h (0xA000).
+# Параметры:
+#   - x: int: Координата X (0..319).
+#   - y: int: Координата Y (0..199).
+# Возвращает: int — индекс цвета пикселя (0..255).
+# Пример:
+#   c = vram.gfx_getpixel(160, 100)
+def gfx_getpixel(x, y):
+    return mem.read8(0xA000, y * 320 + x)
+
+# Рисует горизонтальную линию шириной w пикселей из точки (x, y) в режиме VGA Mode 13h (0xA000).
+# Параметры:
+#   - x: int: Начальная координата X (0..319).
+#   - y: int: Координата Y (0..199).
+#   - w: int: Длина линии в пикселях.
+#   - color: int: Индекс цвета (0..255).
+# Пример:
+#   vram.gfx_hline(10, 50, 300, 15)
+def gfx_hline(x, y, w, color):
+    mem.fill(0xA000, y * 320 + x, color, w)
+
+# Рисует закрашенный прямоугольник размером (w, h) в точке (x, y) в режиме VGA Mode 13h (0xA000).
+# Параметры:
+#   - x: int: Координата X левого верхнего угла.
+#   - y: int: Координата Y левого верхнего угла.
+#   - w: int: Ширина прямоугольника в пикселях.
+#   - h: int: Высота прямоугольника в пикселях.
+#   - color: int: Индекс цвета заливки (0..255).
+# Пример:
+#   vram.gfx_rect(20, 20, 100, 60, 9)
+def gfx_rect(x, y, w, h, color):
+    ry = 0
+    while ry < h:
+        mem.fill(0xA000, (y + ry) * 320 + x, color, w)
+        ry = ry + 1
+
+# Программирует регистр палитры VGA DAC (порты 0x3C8/0x3C9) для индекса idx 6-битными компонентами RGB (0..63).
+# Параметры:
+#   - idx: int: Индекс цвета в палитре (0..255).
+#   - r: int: Интенсивность красного канала (0..63).
+#   - g: int: Интенсивность зелёного канала (0..63).
+#   - b: int: Интенсивность синего канала (0..63).
+# Пример:
+#   vram.gfx_set_palette(1, 0, 15, 45)
+def gfx_set_palette(idx, r, g, b):
+    cpu.outb(0x3C8, idx)
+    cpu.outb(0x3C9, r)
+    cpu.outb(0x3C9, g)
+    cpu.outb(0x3C9, b)
+
+# Ожидает начала обратного вертикального хода луча развёртки VGA (VSync, порт 0x3DA бит 3) для плавной анимации.
+# Пример:
+#   vram.gfx_vsync()
+def gfx_vsync():
+    while (cpu.inb(0x3DA) & 8) != 0:
+        cpu.pause()
+    while (cpu.inb(0x3DA) & 8) == 0:
+        cpu.pause()
+
+# Заполняет произвольный 64 КБ сегмент буфера 320x200 цветом color (REP STOSW, 32000 слов).
+def gfx_fill_seg(dst_seg, color):
+    word_val = cpu.hl(color, color)
+    mem.fill16(dst_seg, 0, word_val, 32000)
+
+# Копирует полный кадр 320x200 (32000 слов) из src_seg в dst_seg (REP MOVSW).
+def gfx_copy_seg(dst_seg, src_seg):
+    mem.copy16(dst_seg, 0, src_seg, 0, 32000)
+
+# Отрисовывает горизонтальный отрезок (span) в сегменте seg (320x200) с отсечением по экрану.
+def gfx_draw_span(seg, y, x0, x1, color):
+    if y < 0 or y >= 200:
+        return
+    ax0 = x0
+    ax1 = x1
+    if ax0 > ax1:
+        t = ax0
+        ax0 = ax1
+        ax1 = t
+    if ax1 < 0 or ax0 >= 320:
+        return
+    if ax0 < 0:
+        ax0 = 0
+    if ax1 > 319:
+        ax1 = 319
+    mem.fill(seg, y * 320 + ax0, color, ax1 - ax0 + 1)
+
+# Отрисовывает вертикальный отрезок (column) в сегменте seg (320x200) с отсечением по экрану (для raycaster).
+def gfx_draw_column(seg, x, y0, y1, color):
+    if x < 0 or x >= 320:
+        return
+    ay0 = y0
+    ay1 = y1
+    if ay0 > ay1:
+        t = ay0
+        ay0 = ay1
+        ay1 = t
+    if ay1 < 0 or ay0 >= 200:
+        return
+    if ay0 < 0:
+        ay0 = 0
+    if ay1 > 199:
+        ay1 = 199
+    off = ay0 * 320 + x
+    y = ay0
+    while y <= ay1:
+        mem.write8(seg, off, color)
+        off = off + 320
+        y = y + 1
+
+# Растеризует плоский закрашенный треугольник (flat-shaded) в сегменте seg через scanline spans.
+def gfx_fill_triangle(seg, x0, y0, x1, y1, x2, y2, color):
+    ax = x0
+    ay = y0
+    bx = x1
+    by = y1
+    cx = x2
+    cy = y2
+    # Сортировка вершин по Y: ay <= by <= cy
+    if ay > by:
+        tx = ax
+        ty = ay
+        ax = bx
+        ay = by
+        bx = tx
+        by = ty
+    if by > cy:
+        tx = bx
+        ty = by
+        bx = cx
+        by = cy
+        cx = tx
+        cy = ty
+    if ay > by:
+        tx = ax
+        ty = ay
+        ax = bx
+        ay = by
+        bx = tx
+        by = ty
+    if ay == cy:
+        return
+    total_h = cy - ay
+    y = ay
+    while y <= cy:
+        if y >= 0 and y < 200:
+            x_long = ax + ((cx - ax) * (y - ay)) // total_h
+            if y < by and by != ay:
+                x_short = ax + ((bx - ax) * (y - ay)) // (by - ay)
+            elif cy != by:
+                x_short = bx + ((cx - bx) * (y - by)) // (cy - by)
+            else:
+                x_short = bx
+            gfx_draw_span(seg, y, x_long, x_short, color)
+        y = y + 1

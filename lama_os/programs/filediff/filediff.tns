@@ -1,0 +1,241 @@
+# ==============================================================================
+# LamaOS v5.0 - Line-by-Line File Diff Comparator (filediff.tns)
+# Uses VFS FDs (open + read_far + close) and an allocated MCB segment.
+# ==============================================================================
+import color
+import cpu
+import mem
+from api.sys_api import sys_get_arg, sys_mcb_alloc_named, sys_mcb_free
+from api.fs_api import fs_open, fs_read_far, fs_close, fs_is_dir
+
+MAX_LINES = 160
+HALF_BUF = 8190
+
+def index_lines(seg: int, base_off: int, byte_len: int, tbl_off: int) -> int:
+    # Populates tbl_off with [line_off:u16, line_len:u16] entries
+    ds = cpu.ds()
+    if byte_len == 0:
+        return 0
+    cnt = 0
+    start = 0
+    i = 0
+    while i < byte_len and cnt < MAX_LINES:
+        b = mem.read8(seg, base_off + i)
+        if b == 10:
+            llen = i - start
+            if llen > 0 and mem.read8(seg, base_off + start + llen - 1) == 13:
+                llen = llen - 1
+            mem.write16(ds, tbl_off + cnt * 4, base_off + start)
+            mem.write16(ds, tbl_off + cnt * 4 + 2, llen)
+            cnt = cnt + 1
+            start = i + 1
+        i = i + 1
+    if start < byte_len and cnt < MAX_LINES:
+        llen = byte_len - start
+        if llen > 0 and mem.read8(seg, base_off + start + llen - 1) == 13:
+            llen = llen - 1
+        mem.write16(ds, tbl_off + cnt * 4, base_off + start)
+        mem.write16(ds, tbl_off + cnt * 4 + 2, llen)
+        cnt = cnt + 1
+    return cnt
+
+def lines_eq(seg: int, tbl1: int, i1: int, tbl2: int, i2: int) -> int:
+    ds = cpu.ds()
+    l1 = mem.read16(ds, tbl1 + i1 * 4 + 2)
+    l2 = mem.read16(ds, tbl2 + i2 * 4 + 2)
+    if l1 != l2:
+        return 0
+    if l1 == 0:
+        return 1
+    o1 = mem.read16(ds, tbl1 + i1 * 4)
+    o2 = mem.read16(ds, tbl2 + i2 * 4)
+    return mem.compare(seg, o1, seg, o2, l1)
+
+def read_line_preview(seg: int, tbl: int, idx: int, scratch: int) -> str:
+    ds = cpu.ds()
+    off = mem.read16(ds, tbl + idx * 4)
+    llen = mem.read16(ds, tbl + idx * 4 + 2)
+    if llen > 66:
+        llen = 66
+    j = 0
+    while j < llen:
+        ch = mem.read8(seg, off + j)
+        if ch == 9:
+            ch = 32
+        elif ch < 32 or ch == 127 or ch > 254:
+            ch = 46
+        mem.write8(ds, scratch + j, ch)
+        j = j + 1
+    mem.write8(ds, scratch + llen, 0)
+    return mem.read_str(ds, scratch, 68)
+
+def split_two_args(raw: str, is_second: int) -> str:
+    s = raw.strip()
+    n = len(s)
+    sp = -1
+    i = 0
+    while i < n:
+        if s[i] == " " or s[i] == "\t":
+            sp = i
+            break
+        i = i + 1
+    if sp == -1:
+        if is_second == 0:
+            return s
+        return ""
+    if is_second == 0:
+        return s[:sp].strip()
+    return s[sp + 1:].strip()
+
+def main():
+    color.set(color.WHITE)
+    mem.write8(0x0000, 0x04F0, 0x0F)
+    mem.write8(0x0000, 0x04F1, 1)
+    raw_arg = sys_get_arg().strip()
+    f1 = split_two_args(raw_arg, 0)
+    f2 = split_two_args(raw_arg, 1)
+
+    print(f"{color.LIGHT_CYAN}=== LamaOS v5.0 FileDiff ==={color.WHITE}")
+    if len(f1) == 0:
+        f1 = input("File A: ").strip()
+    if len(f1) == 0:
+        return
+    if len(f2) == 0:
+        f2 = input("File B: ").strip()
+    if len(f2) == 0:
+        return
+
+    if fs_is_dir(f1) == 1 or fs_is_dir(f2) == 1:
+        print(f"{color.LIGHT_RED}filediff: cannot diff directory entries{color.WHITE}")
+        return
+
+    seg = sys_mcb_alloc_named(1024, "DIFFBUF")
+    if seg == 0:
+        print(f"{color.LIGHT_RED}filediff: MCB allocation failed (need 16 KB){color.WHITE}")
+        return
+
+    fd1 = fs_open(f1, 0)
+    if fd1 == 0xFFFF:
+        sys_mcb_free(seg)
+        print(f"{color.LIGHT_RED}filediff: cannot open '{f1}'{color.WHITE}")
+        return
+    n1_bytes = fs_read_far(fd1, seg, 0, HALF_BUF)
+    fs_close(fd1)
+    if n1_bytes == 0xFFFF:
+        sys_mcb_free(seg)
+        print(f"{color.LIGHT_RED}filediff: read error on '{f1}'{color.WHITE}")
+        return
+
+    fd2 = fs_open(f2, 0)
+    if fd2 == 0xFFFF:
+        sys_mcb_free(seg)
+        print(f"{color.LIGHT_RED}filediff: cannot open '{f2}'{color.WHITE}")
+        return
+    n2_bytes = fs_read_far(fd2, seg, 8192, HALF_BUF)
+    fs_close(fd2)
+    if n2_bytes == 0xFFFF:
+        sys_mcb_free(seg)
+        print(f"{color.LIGHT_RED}filediff: read error on '{f2}'{color.WHITE}")
+        return
+
+    tbl1 = mem.buffer(648)
+    tbl2 = mem.buffer(648)
+    scratch = mem.buffer(72)
+
+    cnt1 = index_lines(seg, 0, n1_bytes, tbl1)
+    cnt2 = index_lines(seg, 8192, n2_bytes, tbl2)
+
+    print(f"{color.YELLOW}--- A:{color.WHITE} {f1} ({n1_bytes} B, {cnt1} lines)")
+    print(f"{color.LIGHT_CYAN}+++ B:{color.WHITE} {f2} ({n2_bytes} B, {cnt2} lines)")
+
+    i1 = 0
+    i2 = 0
+    same_cnt = 0
+    add_cnt = 0
+    del_cnt = 0
+    shown = 0
+
+    while i1 < cnt1 or i2 < cnt2:
+        if i1 < cnt1 and i2 < cnt2 and lines_eq(seg, tbl1, i1, tbl2, i2) == 1:
+            same_cnt = same_cnt + 1
+            if shown < 28:
+                txt = read_line_preview(seg, tbl1, i1, scratch)
+                print(f"{color.WHITE}  = | {txt}")
+                shown = shown + 1
+            i1 = i1 + 1
+            i2 = i2 + 1
+        elif i1 >= cnt1:
+            add_cnt = add_cnt + 1
+            if shown < 28:
+                txt = read_line_preview(seg, tbl2, i2, scratch)
+                print(f"{color.LIGHT_GREEN}  + | {txt}{color.WHITE}")
+                shown = shown + 1
+            i2 = i2 + 1
+        elif i2 >= cnt2:
+            del_cnt = del_cnt + 1
+            if shown < 28:
+                txt = read_line_preview(seg, tbl1, i1, scratch)
+                print(f"{color.LIGHT_RED}  - | {txt}{color.WHITE}")
+                shown = shown + 1
+            i1 = i1 + 1
+        else:
+            # Look ahead up to 4 lines in B for A[i1], or in A for B[i2]
+            match_b = -1
+            k = 1
+            while k <= 4 and (i2 + k) < cnt2:
+                if lines_eq(seg, tbl1, i1, tbl2, i2 + k) == 1:
+                    match_b = k
+                    break
+                k = k + 1
+
+            match_a = -1
+            k = 1
+            while k <= 4 and (i1 + k) < cnt1:
+                if lines_eq(seg, tbl1, i1 + k, tbl2, i2) == 1:
+                    match_a = k
+                    break
+                k = k + 1
+
+            if match_b != -1 and (match_a == -1 or match_b <= match_a):
+                s = 0
+                while s < match_b:
+                    add_cnt = add_cnt + 1
+                    if shown < 28:
+                        txt = read_line_preview(seg, tbl2, i2, scratch)
+                        print(f"{color.LIGHT_GREEN}  + | {txt}{color.WHITE}")
+                        shown = shown + 1
+                    i2 = i2 + 1
+                    s = s + 1
+            elif match_a != -1:
+                s = 0
+                while s < match_a:
+                    del_cnt = del_cnt + 1
+                    if shown < 28:
+                        txt = read_line_preview(seg, tbl1, i1, scratch)
+                        print(f"{color.LIGHT_RED}  - | {txt}{color.WHITE}")
+                        shown = shown + 1
+                    i1 = i1 + 1
+                    s = s + 1
+            else:
+                del_cnt = del_cnt + 1
+                if shown < 28:
+                    txt = read_line_preview(seg, tbl1, i1, scratch)
+                    print(f"{color.LIGHT_RED}  - | {txt}{color.WHITE}")
+                    shown = shown + 1
+                add_cnt = add_cnt + 1
+                if shown < 28:
+                    txt = read_line_preview(seg, tbl2, i2, scratch)
+                    print(f"{color.LIGHT_GREEN}  + | {txt}{color.WHITE}")
+                    shown = shown + 1
+                i1 = i1 + 1
+                i2 = i2 + 1
+
+    sys_mcb_free(seg)
+
+    print(f"{color.CYAN}------------------------------------------------------------{color.WHITE}")
+    if add_cnt == 0 and del_cnt == 0:
+        print(f"{color.LIGHT_GREEN}Files are identical ({same_cnt} matching lines).{color.WHITE}")
+    else:
+        print(f"Summary: {color.WHITE}={same_cnt} equal, {color.LIGHT_GREEN}+{add_cnt} added{color.WHITE}, {color.LIGHT_RED}-{del_cnt} removed{color.WHITE}")
+
+main()

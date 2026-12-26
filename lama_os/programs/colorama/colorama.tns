@@ -1,0 +1,32 @@
+# ==============================================================================
+# LamaOS v5.0 - 16-Color VGA Text & CP866 Shade Showcase (colorama.tns)
+# ==============================================================================
+import color
+import mem
+
+def main():
+    color.set(color.WHITE)
+    mem.write8(0x0000, 0x04F0, 0x0F)
+    mem.write8(0x0000, 0x04F1, 1)
+
+    shades = "░▒▓██▓▒░"
+    print(f"{color.LIGHT_CYAN}=== LamaOS v5.0 VGA 16-Color Palette & CP866 Swatches ==={color.WHITE}")
+    print(f"  {color.WHITE} 0  {color.LIGHT_CYAN}0x00{color.WHITE}  {color.CYAN}[{color.WHITE}        {color.CYAN}]{color.WHITE}  BLACK")
+    print(f"  {color.WHITE} 1  {color.LIGHT_CYAN}0x01{color.WHITE}   {color.BLUE}{shades}{color.WHITE}   BLUE")
+    print(f"  {color.WHITE} 2  {color.LIGHT_CYAN}0x02{color.WHITE}   {color.GREEN}{shades}{color.WHITE}   GREEN")
+    print(f"  {color.WHITE} 3  {color.LIGHT_CYAN}0x03{color.WHITE}   {color.CYAN}{shades}{color.WHITE}   CYAN")
+    print(f"  {color.WHITE} 4  {color.LIGHT_CYAN}0x04{color.WHITE}   {color.RED}{shades}{color.WHITE}   RED")
+    print(f"  {color.WHITE} 5  {color.LIGHT_CYAN}0x05{color.WHITE}   {color.MAGENTA}{shades}{color.WHITE}   MAGENTA")
+    print(f"  {color.WHITE} 6  {color.LIGHT_CYAN}0x06{color.WHITE}   {color.BROWN}{shades}{color.WHITE}   BROWN")
+    print(f"  {color.WHITE} 7  {color.LIGHT_CYAN}0x07{color.WHITE}   {color.LIGHT_GRAY}{shades}{color.WHITE}   LIGHT_GRAY")
+    print(f"  {color.WHITE} 8  {color.LIGHT_CYAN}0x08{color.WHITE}   {color.DARK_GRAY}{shades}{color.WHITE}   DARK_GRAY")
+    print(f"  {color.WHITE} 9  {color.LIGHT_CYAN}0x09{color.WHITE}   {color.LIGHT_BLUE}{shades}{color.WHITE}   LIGHT_BLUE")
+    print(f"  {color.WHITE}10  {color.LIGHT_CYAN}0x0A{color.WHITE}   {color.LIGHT_GREEN}{shades}{color.WHITE}   LIGHT_GREEN")
+    print(f"  {color.WHITE}11  {color.LIGHT_CYAN}0x0B{color.WHITE}   {color.LIGHT_CYAN}{shades}{color.WHITE}   LIGHT_CYAN")
+    print(f"  {color.WHITE}12  {color.LIGHT_CYAN}0x0C{color.WHITE}   {color.LIGHT_RED}{shades}{color.WHITE}   LIGHT_RED")
+    print(f"  {color.WHITE}13  {color.LIGHT_CYAN}0x0D{color.WHITE}   {color.LIGHT_MAGENTA}{shades}{color.WHITE}   LIGHT_MAGENTA")
+    print(f"  {color.WHITE}14  {color.LIGHT_CYAN}0x0E{color.WHITE}   {color.YELLOW}{shades}{color.WHITE}   YELLOW")
+    print(f"  {color.WHITE}15  {color.LIGHT_CYAN}0x0F{color.WHITE}   {color.WHITE}{shades}{color.WHITE}   WHITE")
+    print(f"  {color.BLUE}\xDB\xDB{color.GREEN}\xDB\xDB{color.CYAN}\xDB\xDB{color.RED}\xDB\xDB{color.MAGENTA}\xDB\xDB{color.BROWN}\xDB\xDB{color.LIGHT_GRAY}\xDB\xDB{color.DARK_GRAY}\xDB\xDB{color.LIGHT_BLUE}\xDB\xDB{color.LIGHT_GREEN}\xDB\xDB{color.LIGHT_CYAN}\xDB\xDB{color.LIGHT_RED}\xDB\xDB{color.LIGHT_MAGENTA}\xDB\xDB{color.YELLOW}\xDB\xDB{color.WHITE}\xDB\xDB")
+
+main()

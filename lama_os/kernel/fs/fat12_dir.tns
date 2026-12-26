@@ -1,0 +1,452 @@
+# ==============================================================================
+# LamaOS Kernel v5.0 - Hierarchical FAT12 Directory Manager (fat12_dir.tns)
+# Supports both Root Directory (dir_cl == 0, fixed 14 sectors LBA 19..32) and
+# cluster-chained Subdirectories (dir_cl >= 2, 1 sector/cluster at LBA 33+cl-2)
+# with automatic cluster expansion when all 16 slots/cluster are occupied.
+# Uses dedicated KOFF_DMA_DIR (0x0800:0x1800) so file I/O never clobbers dirs.
+# ==============================================================================
+
+import cpu
+import mem
+import drivers
+from .fat12_bpb import *
+
+SCR_FOUND_CLUSTER = 0x2800
+SCR_FOUND_SIZE_LO = 0x2802
+SCR_FOUND_SIZE_HI = 0x2804
+SCR_FOUND_ATTR = 0x2806
+SCR_FOUND_LBA = 0x2808
+SCR_FOUND_EOFF = 0x280A
+SCR_FOUND_MTIME = 0x280C
+SCR_FOUND_MDATE = 0x280E
+SCR_PARENT_CL = 0x2810
+
+SCR_LAST_ATTR = 0x2820
+SCR_LAST_SIZE_LO = 0x2822
+SCR_LAST_SIZE_HI = 0x2824
+SCR_LAST_CLUSTER = 0x2826
+
+SCR_NAME83_A = 0x2830
+SCR_NAME83_B = 0x2840
+SCR_COMP_BUF = 0x2850
+SCR_LEAF_BUF = 0x2870
+SCR_LEAF2_BUF = 0x2890
+SCR_TMP_NAME = 0x28B0
+SCR_PATH_COPY = 0x28D0
+SCR_CWD_BUILD = 0x2950
+
+DOS_DEFAULT_DATE = 0x5C21
+
+@mem.struct
+class DirEntry:
+    attr: u8 = 11
+    mtime: u16 = 22
+    mdate: u16 = 24
+    cluster: u16 = 26
+    size: u16 = 28
+    size_hi: u16 = 30
+
+def dir_last_cluster():
+    return mem.read16(KDATA_SEG, SCR_FOUND_CLUSTER)
+
+def dir_last_size():
+    return mem.read16(KDATA_SEG, SCR_FOUND_SIZE_LO)
+
+def dir_last_size_hi():
+    return mem.read16(KDATA_SEG, SCR_FOUND_SIZE_HI)
+
+def dir_last_attr():
+    return mem.read16(KDATA_SEG, SCR_FOUND_ATTR)
+
+def dir_last_lba():
+    return mem.read16(KDATA_SEG, SCR_FOUND_LBA)
+
+def dir_last_eoff():
+    return mem.read16(KDATA_SEG, SCR_FOUND_EOFF)
+
+def _dir_store_found(lba, e_off):
+    mem.write16(KDATA_SEG, SCR_FOUND_CLUSTER, DirEntry.get_cluster(KDATA_SEG, e_off))
+    mem.write16(KDATA_SEG, SCR_FOUND_SIZE_LO, DirEntry.get_size(KDATA_SEG, e_off))
+    mem.write16(KDATA_SEG, SCR_FOUND_SIZE_HI, DirEntry.get_size_hi(KDATA_SEG, e_off))
+    mem.write16(KDATA_SEG, SCR_FOUND_ATTR, DirEntry.get_attr(KDATA_SEG, e_off))
+    mem.write16(KDATA_SEG, SCR_FOUND_LBA, lba)
+    mem.write16(KDATA_SEG, SCR_FOUND_EOFF, e_off)
+    mem.write16(KDATA_SEG, SCR_FOUND_MTIME, DirEntry.get_mtime(KDATA_SEG, e_off))
+    mem.write16(KDATA_SEG, SCR_FOUND_MDATE, DirEntry.get_mdate(KDATA_SEG, e_off))
+
+def dir_set_pseudo_dir(cluster_id):
+    mem.write16(KDATA_SEG, SCR_FOUND_CLUSTER, cluster_id)
+    mem.write16(KDATA_SEG, SCR_FOUND_SIZE_LO, 0)
+    mem.write16(KDATA_SEG, SCR_FOUND_SIZE_HI, 0)
+    mem.write16(KDATA_SEG, SCR_FOUND_ATTR, 0x10)
+    mem.write16(KDATA_SEG, SCR_FOUND_LBA, 0)
+    mem.write16(KDATA_SEG, SCR_FOUND_EOFF, 0xFFFF)
+    mem.write16(KDATA_SEG, SCR_FOUND_MTIME, 0)
+    mem.write16(KDATA_SEG, SCR_FOUND_MDATE, DOS_DEFAULT_DATE)
+
+def dir_get_parent_cluster(dir_cl):
+    if dir_cl < FAT12_MIN_CL or dir_cl > FAT12_MAX_CL:
+        return 0
+    lba = DATA_LBA + (dir_cl - 2)
+    if drivers.disk_read_lba(lba, 1, KDATA_SEG, KOFF_DMA_DIR) != 0:
+        return 0
+    idx = 0
+    while idx < 16:
+        e_off = KOFF_DMA_DIR + idx * 32
+        fb = mem.read8(KDATA_SEG, e_off)
+        if fb == 0:
+            return 0
+        if fb == 46 and mem.read8(KDATA_SEG, e_off + 1) == 46 and mem.read8(KDATA_SEG, e_off + 2) == 32:
+            pcl = mem.read16(KDATA_SEG, e_off + 26)
+            if pcl < FAT12_MIN_CL or pcl > FAT12_MAX_CL:
+                return 0
+            return pcl
+        idx = idx + 1
+    return 0
+
+def dir_find_raw11_in(dir_cl, raw_seg, raw_off):
+    if dir_cl == 0:
+        sec = 0
+        while sec < ROOT_SECTORS:
+            lba = ROOT_LBA + sec
+            if drivers.disk_read_lba(lba, 1, KDATA_SEG, KOFF_DMA_DIR) != 0:
+                return 0xFFFF
+            idx = 0
+            while idx < 16:
+                e_off = KOFF_DMA_DIR + idx * 32
+                fb = mem.read8(KDATA_SEG, e_off)
+                if fb == 0:
+                    return 0xFFFF
+                attr = mem.read8(KDATA_SEG, e_off + 11)
+                if fb != 0xE5 and fb != 46 and attr != 0x0F and (attr & 0x08) == 0:
+                    if mem.compare(KDATA_SEG, e_off, raw_seg, raw_off, 11) == 1:
+                        _dir_store_found(lba, e_off)
+                        return sec * 16 + idx
+                idx = idx + 1
+            sec = sec + 1
+        return 0xFFFF
+
+    fat12_ensure_loaded()
+    cl = dir_cl
+    sec_idx = 0
+    guard = 0
+    while cl >= FAT12_MIN_CL and cl <= FAT12_MAX_CL and guard < 2880:
+        lba = DATA_LBA + (cl - 2)
+        if drivers.disk_read_lba(lba, 1, KDATA_SEG, KOFF_DMA_DIR) != 0:
+            return 0xFFFF
+        idx = 0
+        while idx < 16:
+            e_off = KOFF_DMA_DIR + idx * 32
+            fb = mem.read8(KDATA_SEG, e_off)
+            if fb == 0:
+                return 0xFFFF
+            attr = mem.read8(KDATA_SEG, e_off + 11)
+            if fb != 0xE5 and fb != 46 and attr != 0x0F and (attr & 0x08) == 0:
+                if mem.compare(KDATA_SEG, e_off, raw_seg, raw_off, 11) == 1:
+                    _dir_store_found(lba, e_off)
+                    return sec_idx * 16 + idx
+            idx = idx + 1
+        cl = fat12_get_next(cl)
+        sec_idx = sec_idx + 1
+        guard = guard + 1
+    return 0xFFFF
+
+def dir_find_in(dir_cl, name_seg, name_off):
+    ok = mem.format_83(KDATA_SEG, SCR_NAME83_A, name_seg, name_off)
+    if ok == 0:
+        return 0xFFFF
+    return dir_find_raw11_in(dir_cl, KDATA_SEG, SCR_NAME83_A)
+
+def dir_alloc_slot_in(dir_cl):
+    if dir_cl == 0:
+        sec = 0
+        while sec < ROOT_SECTORS:
+            lba = ROOT_LBA + sec
+            if drivers.disk_read_lba(lba, 1, KDATA_SEG, KOFF_DMA_DIR) != 0:
+                return 1
+            idx = 0
+            while idx < 16:
+                e_off = KOFF_DMA_DIR + idx * 32
+                fb = mem.read8(KDATA_SEG, e_off)
+                if fb == 0 or fb == 0xE5:
+                    mem.write16(KDATA_SEG, SCR_FOUND_LBA, lba)
+                    mem.write16(KDATA_SEG, SCR_FOUND_EOFF, e_off)
+                    return 0
+                idx = idx + 1
+            sec = sec + 1
+        return 1
+
+    fat12_ensure_loaded()
+    cl = dir_cl
+    last_cl = dir_cl
+    guard = 0
+    while cl >= FAT12_MIN_CL and cl <= FAT12_MAX_CL and guard < 2880:
+        last_cl = cl
+        lba = DATA_LBA + (cl - 2)
+        if drivers.disk_read_lba(lba, 1, KDATA_SEG, KOFF_DMA_DIR) != 0:
+            return 1
+        idx = 0
+        while idx < 16:
+            e_off = KOFF_DMA_DIR + idx * 32
+            fb = mem.read8(KDATA_SEG, e_off)
+            if fb == 0 or fb == 0xE5:
+                mem.write16(KDATA_SEG, SCR_FOUND_LBA, lba)
+                mem.write16(KDATA_SEG, SCR_FOUND_EOFF, e_off)
+                return 0
+            idx = idx + 1
+        cl = fat12_get_next(cl)
+        guard = guard + 1
+
+    # Subdirectory auto-expansion: all 16 slots/cluster occupied -> link a new zeroed cluster
+    if last_cl < FAT12_MIN_CL or last_cl > FAT12_MAX_CL:
+        return 1
+    new_cl = fat12_alloc_cluster()
+    if new_cl == 0xFFFF:
+        return 1
+    new_lba = DATA_LBA + (new_cl - 2)
+    mem.fill(KDATA_SEG, KOFF_DMA_DIR, 0, 512)
+    if drivers.disk_write_lba(new_lba, 1, KDATA_SEG, KOFF_DMA_DIR) != 0:
+        fat12_set_next(new_cl, 0)
+        return 1
+    fat12_set_next(last_cl, new_cl)
+    fat12_set_next(new_cl, FAT12_EOF)
+    fat12_flush_fat()
+    mem.write16(KDATA_SEG, SCR_FOUND_LBA, new_lba)
+    mem.write16(KDATA_SEG, SCR_FOUND_EOFF, KOFF_DMA_DIR)
+    return 0
+
+def dir_upsert_in(dir_cl, name_seg, name_off, first_cluster, size_lo, size_hi=0, attr=0x20):
+    pos = dir_find_in(dir_cl, name_seg, name_off)
+    if pos != 0xFFFF:
+        cur_attr = mem.read16(KDATA_SEG, SCR_FOUND_ATTR)
+        if (cur_attr & 0x10) != (attr & 0x10):
+            return 1
+        lba = mem.read16(KDATA_SEG, SCR_FOUND_LBA)
+        e_off = mem.read16(KDATA_SEG, SCR_FOUND_EOFF)
+        DirEntry.set_cluster(KDATA_SEG, e_off, first_cluster)
+        DirEntry.set_size(KDATA_SEG, e_off, size_lo)
+        DirEntry.set_size_hi(KDATA_SEG, e_off, size_hi)
+        return drivers.disk_write_lba(lba, 1, KDATA_SEG, KOFF_DMA_DIR)
+
+    ok = mem.format_83(KDATA_SEG, SCR_NAME83_B, name_seg, name_off)
+    if ok == 0:
+        return 1
+    if dir_alloc_slot_in(dir_cl) != 0:
+        return 1
+    lba = mem.read16(KDATA_SEG, SCR_FOUND_LBA)
+    e_off = mem.read16(KDATA_SEG, SCR_FOUND_EOFF)
+    mem.fill(KDATA_SEG, e_off, 0, 32)
+    mem.copy(KDATA_SEG, e_off, KDATA_SEG, SCR_NAME83_B, 11)
+    mem.write8(KDATA_SEG, e_off + 11, attr)
+    mem.write16(KDATA_SEG, e_off + 16, DOS_DEFAULT_DATE)
+    mem.write16(KDATA_SEG, e_off + 18, DOS_DEFAULT_DATE)
+    mem.write16(KDATA_SEG, e_off + 24, DOS_DEFAULT_DATE)
+    mem.write16(KDATA_SEG, e_off + 26, first_cluster)
+    mem.write16(KDATA_SEG, e_off + 28, size_lo)
+    mem.write16(KDATA_SEG, e_off + 30, size_hi)
+    return drivers.disk_write_lba(lba, 1, KDATA_SEG, KOFF_DMA_DIR)
+
+def dir_count_entries(dir_cl):
+    cnt = 0
+    if dir_cl == 0:
+        sec = 0
+        while sec < ROOT_SECTORS:
+            lba = ROOT_LBA + sec
+            if drivers.disk_read_lba(lba, 1, KDATA_SEG, KOFF_DMA_DIR) != 0:
+                return cnt
+            idx = 0
+            while idx < 16:
+                e_off = KOFF_DMA_DIR + idx * 32
+                fb = mem.read8(KDATA_SEG, e_off)
+                if fb == 0:
+                    return cnt
+                attr = mem.read8(KDATA_SEG, e_off + 11)
+                if fb != 0xE5 and fb != 46 and attr != 0x0F and (attr & 0x08) == 0:
+                    cnt = cnt + 1
+                idx = idx + 1
+            sec = sec + 1
+        return cnt
+
+    fat12_ensure_loaded()
+    cl = dir_cl
+    guard = 0
+    while cl >= FAT12_MIN_CL and cl <= FAT12_MAX_CL and guard < 2880:
+        lba = DATA_LBA + (cl - 2)
+        if drivers.disk_read_lba(lba, 1, KDATA_SEG, KOFF_DMA_DIR) != 0:
+            return cnt
+        idx = 0
+        while idx < 16:
+            e_off = KOFF_DMA_DIR + idx * 32
+            fb = mem.read8(KDATA_SEG, e_off)
+            if fb == 0:
+                return cnt
+            attr = mem.read8(KDATA_SEG, e_off + 11)
+            if fb != 0xE5 and fb != 46 and attr != 0x0F and (attr & 0x08) == 0:
+                cnt = cnt + 1
+            idx = idx + 1
+        cl = fat12_get_next(cl)
+        guard = guard + 1
+    return cnt
+
+def _dir_clear_last_entry(dst_seg, dst_off):
+    if dst_seg != 0 or dst_off != 0:
+        mem.write8(dst_seg, dst_off, 0)
+    mem.write16(KDATA_SEG, SCR_LAST_ATTR, 0)
+    mem.write16(KDATA_SEG, SCR_LAST_SIZE_LO, 0)
+    mem.write16(KDATA_SEG, SCR_LAST_SIZE_HI, 0)
+    mem.write16(KDATA_SEG, SCR_LAST_CLUSTER, 0)
+    return 0
+
+def _dir_emit_enum_entry(e_off, attr, dst_seg, dst_off):
+    if dst_seg != 0 or dst_off != 0:
+        mem.unformat_83(dst_seg, dst_off, KDATA_SEG, e_off)
+    sz = mem.read16(KDATA_SEG, e_off + 28)
+    sz_hi = mem.read16(KDATA_SEG, e_off + 30)
+    cl_e = mem.read16(KDATA_SEG, e_off + 26)
+    mem.write16(KDATA_SEG, SCR_LAST_ATTR, attr)
+    mem.write16(KDATA_SEG, SCR_LAST_SIZE_LO, sz)
+    mem.write16(KDATA_SEG, SCR_LAST_SIZE_HI, sz_hi)
+    mem.write16(KDATA_SEG, SCR_LAST_CLUSTER, cl_e)
+    return sz
+
+def dir_get_entry_in(dir_cl, target_idx, dst_seg, dst_off):
+    cnt = 0
+    if dir_cl == 0:
+        sec = 0
+        while sec < ROOT_SECTORS:
+            lba = ROOT_LBA + sec
+            if drivers.disk_read_lba(lba, 1, KDATA_SEG, KOFF_DMA_DIR) != 0:
+                return _dir_clear_last_entry(dst_seg, dst_off)
+            idx = 0
+            while idx < 16:
+                e_off = KOFF_DMA_DIR + idx * 32
+                fb = mem.read8(KDATA_SEG, e_off)
+                if fb == 0:
+                    return _dir_clear_last_entry(dst_seg, dst_off)
+                attr = mem.read8(KDATA_SEG, e_off + 11)
+                if fb != 0xE5 and fb != 46 and attr != 0x0F and (attr & 0x08) == 0:
+                    if cnt == target_idx:
+                        return _dir_emit_enum_entry(e_off, attr, dst_seg, dst_off)
+                    cnt = cnt + 1
+                idx = idx + 1
+            sec = sec + 1
+        return _dir_clear_last_entry(dst_seg, dst_off)
+
+    fat12_ensure_loaded()
+    cl = dir_cl
+    guard = 0
+    while cl >= FAT12_MIN_CL and cl <= FAT12_MAX_CL and guard < 2880:
+        lba = DATA_LBA + (cl - 2)
+        if drivers.disk_read_lba(lba, 1, KDATA_SEG, KOFF_DMA_DIR) != 0:
+            return _dir_clear_last_entry(dst_seg, dst_off)
+        idx = 0
+        while idx < 16:
+            e_off = KOFF_DMA_DIR + idx * 32
+            fb = mem.read8(KDATA_SEG, e_off)
+            if fb == 0:
+                return _dir_clear_last_entry(dst_seg, dst_off)
+            attr = mem.read8(KDATA_SEG, e_off + 11)
+            if fb != 0xE5 and fb != 46 and attr != 0x0F and (attr & 0x08) == 0:
+                if cnt == target_idx:
+                    return _dir_emit_enum_entry(e_off, attr, dst_seg, dst_off)
+                cnt = cnt + 1
+            idx = idx + 1
+        cl = fat12_get_next(cl)
+        guard = guard + 1
+    return _dir_clear_last_entry(dst_seg, dst_off)
+
+def dir_is_empty_subdir(dir_cl):
+    if dir_cl < FAT12_MIN_CL or dir_cl > FAT12_MAX_CL:
+        return 0
+    fat12_ensure_loaded()
+    cl = dir_cl
+    guard = 0
+    while cl >= FAT12_MIN_CL and cl <= FAT12_MAX_CL and guard < 2880:
+        lba = DATA_LBA + (cl - 2)
+        if drivers.disk_read_lba(lba, 1, KDATA_SEG, KOFF_DMA_DIR) != 0:
+            return 0
+        idx = 0
+        while idx < 16:
+            e_off = KOFF_DMA_DIR + idx * 32
+            fb = mem.read8(KDATA_SEG, e_off)
+            if fb == 0:
+                return 1
+            attr = mem.read8(KDATA_SEG, e_off + 11)
+            if fb != 0xE5 and fb != 46 and attr != 0x0F and (attr & 0x08) == 0:
+                return 0
+            idx = idx + 1
+        cl = fat12_get_next(cl)
+        guard = guard + 1
+    return 1
+
+def dir_find_child_name_by_cluster(parent_cl, child_cl, dst_seg, dst_off):
+    if parent_cl == 0:
+        sec = 0
+        while sec < ROOT_SECTORS:
+            lba = ROOT_LBA + sec
+            if drivers.disk_read_lba(lba, 1, KDATA_SEG, KOFF_DMA_DIR) != 0:
+                return 0
+            idx = 0
+            while idx < 16:
+                e_off = KOFF_DMA_DIR + idx * 32
+                fb = mem.read8(KDATA_SEG, e_off)
+                if fb == 0:
+                    return 0
+                attr = mem.read8(KDATA_SEG, e_off + 11)
+                if fb != 0xE5 and fb != 46 and attr != 0x0F and (attr & 0x10) != 0:
+                    if mem.read16(KDATA_SEG, e_off + 26) == child_cl:
+                        mem.unformat_83(dst_seg, dst_off, KDATA_SEG, e_off)
+                        return 1
+                idx = idx + 1
+            sec = sec + 1
+        return 0
+
+    fat12_ensure_loaded()
+    cl = parent_cl
+    guard = 0
+    while cl >= FAT12_MIN_CL and cl <= FAT12_MAX_CL and guard < 2880:
+        lba = DATA_LBA + (cl - 2)
+        if drivers.disk_read_lba(lba, 1, KDATA_SEG, KOFF_DMA_DIR) != 0:
+            return 0
+        idx = 0
+        while idx < 16:
+            e_off = KOFF_DMA_DIR + idx * 32
+            fb = mem.read8(KDATA_SEG, e_off)
+            if fb == 0:
+                return 0
+            attr = mem.read8(KDATA_SEG, e_off + 11)
+            if fb != 0xE5 and fb != 46 and attr != 0x0F and (attr & 0x10) != 0:
+                if mem.read16(KDATA_SEG, e_off + 26) == child_cl:
+                    mem.unformat_83(dst_seg, dst_off, KDATA_SEG, e_off)
+                    return 1
+            idx = idx + 1
+        cl = fat12_get_next(cl)
+        guard = guard + 1
+    return 0
+
+# CWD-relative compatibility wrappers
+def dir_find(name_seg, name_off):
+    return dir_find_in(mem.read16(KDATA_SEG, KCB_CWD_CLUSTER), name_seg, name_off)
+
+def dir_count_files():
+    return dir_count_entries(mem.read16(KDATA_SEG, KCB_CWD_CLUSTER))
+
+def dir_upsert(name_seg, name_off, first_cluster, file_size):
+    return dir_upsert_in(mem.read16(KDATA_SEG, KCB_CWD_CLUSTER), name_seg, name_off, first_cluster, file_size, 0, 0x20)
+
+def dir_mark_deleted(name_seg, name_off):
+    cwd_cl = mem.read16(KDATA_SEG, KCB_CWD_CLUSTER)
+    pos = dir_find_in(cwd_cl, name_seg, name_off)
+    if pos == 0xFFFF:
+        return 0xFFFF
+    if (mem.read16(KDATA_SEG, SCR_FOUND_ATTR) & 0x10) != 0:
+        return 0xFFFF
+    old_cl = mem.read16(KDATA_SEG, SCR_FOUND_CLUSTER)
+    lba = mem.read16(KDATA_SEG, SCR_FOUND_LBA)
+    e_off = mem.read16(KDATA_SEG, SCR_FOUND_EOFF)
+    mem.write8(KDATA_SEG, e_off, 0xE5)
+    drivers.disk_write_lba(lba, 1, KDATA_SEG, KOFF_DMA_DIR)
+    return old_cl
+
+def dir_get_entry(target_idx, dst_seg, dst_off):
+    return dir_get_entry_in(mem.read16(KDATA_SEG, KCB_CWD_CLUSTER), target_idx, dst_seg, dst_off)

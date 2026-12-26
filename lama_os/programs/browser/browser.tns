@@ -1,0 +1,1239 @@
+# ==============================================================================
+# LamaOS v5.0 - LamaWeb Hypertext (.TML / HTML) & HTTP/1.0 Browser (BROWSER.BIN)
+# Allocates 16 KB MCB far buffer (sys_mcb_alloc(1024)) for document source.
+# Supports VFS local paths (/DOC/WELCOME.TML) & SYSNET HTTP/1.0 (api.net_api),
+# clickable <a href="..."> bounding boxes, Tab/Enter links, Back stack & scroll.
+# ==============================================================================
+
+import vga
+import color
+import keyb
+import cpu
+import mem
+import irq
+import mouse
+from api.sys_api import sys_get_arg, sys_set_arg, sys_mcb_alloc, sys_mcb_free
+from api.fs_api import (
+    fs_exists,
+    fs_open,
+    fs_read_far,
+    fs_close,
+    fs_mkdir,
+    fs_is_dir,
+)
+from api.net_api import (
+    net_sysnet_ready,
+    net_is_up,
+    net_http_get_buf,
+    net_http_get_file,
+    net_tcp_connect,
+    net_tcp_send,
+    net_tcp_recv,
+    net_tcp_close,
+)
+from api.ui_api import ui_scrollbar, ui_hit_rect, ui_hit_close
+from api.gfx_primitives import clear_screen_color, fill_rect, draw_Beveled_Box, draw_Button, draw_Window
+
+PAGE_CAP = 16380
+VIEW_X = 10
+VIEW_Y = 38
+VIEW_W = 291
+VIEW_H = 134
+VIS_DOC_H = 128
+TEXT_X = 14
+MAX_COLS = 34
+
+MAX_LINKS = 32
+LINK_URL_STRIDE = 80
+MAX_BOXES = 64
+# Box entry (10 B): x(u16), y(u16), w(u16), h(u16), link_id(u16)
+MAX_HIST = 8
+HIST_STRIDE = 80
+
+bg_col = color.CYAN
+win_col = color.LIGHT_GRAY
+acc_col = color.BLUE
+
+page_seg = 0
+page_len = 0
+page_is_plain = 0
+scroll_y = 0
+total_doc_h = 128
+
+url_focus = 0
+cur_url_buf = mem.buffer(96)
+inp_url_buf = mem.buffer(96)
+inp_url_len = 0
+
+link_targets = mem.buffer(2560)   # 32 * 80 B
+link_doc_y = mem.buffer(64)       # 32 * u16 virtual Y of link
+link_cnt = 0
+sel_link = -1
+
+vis_boxes = mem.buffer(640)       # 64 * 10 B
+vis_box_cnt = 0
+
+hist_stack = mem.buffer(640)      # 8 * 80 B
+hist_top = 0
+
+http_rx_buf = mem.buffer(2048)    # .bss transfer buffer for net_http_get_buf
+tcp_chunk = mem.buffer(512)
+tag_buf = mem.buffer(128)
+word_buf = mem.buffer(48)
+resolved_buf = mem.buffer(96)
+local_path_buf = mem.buffer(80)
+host_tmp = mem.buffer(64)
+path_tmp = mem.buffer(80)
+num_buf = mem.buffer(12)
+
+status_msg = "200 OK - /DOC/WELCOME.TML"
+
+def _vec82_ok() -> int:
+    if mem.read16(0, 0x82 * 4 + 2) != 0 and net_sysnet_ready() == 1:
+        return 1
+    return 0
+
+def _to_lower(c: int) -> int:
+    if c >= 65 and c <= 90:
+        return c + 32
+    return c
+
+def _to_upper(c: int) -> int:
+    if c >= 97 and c <= 122:
+        return c - 32
+    return c
+
+def _u16_str(val: int) -> str:
+    ds = cpu.ds()
+    v = val & 0xFFFF
+    if v == 0:
+        return "0"
+    tmp = mem.buffer(8)
+    n = 0
+    while v != 0 and n < 6:
+        rem = cpu.umod(v, 10)
+        mem.write8(ds, tmp + n, 48 + rem)
+        v = cpu.udiv(v, 10)
+        n = n + 1
+    i = 0
+    while i < n:
+        mem.write8(ds, num_buf + i, mem.read8(ds, tmp + (n - 1 - i)))
+        i = i + 1
+    mem.write8(ds, num_buf + n, 0)
+    return mem.read_str(ds, num_buf, 10)
+
+def _starts_ci_ds(buf_off: int, prefix: str) -> int:
+    ds = cpu.ds()
+    p_off = mem.addr(prefix)
+    i = 0
+    while i < 32:
+        cp = _to_lower(mem.read8(ds, p_off + i))
+        if cp == 0:
+            return 1
+        cb = _to_lower(mem.read8(ds, buf_off + i))
+        if cb != cp:
+            return 0
+        i = i + 1
+    return 1
+
+def _ends_ci_ds(buf_off: int, ext: str) -> int:
+    ds = cpu.ds()
+    blen = mem.str_len(ds, buf_off, 92)
+    elen = len(ext)
+    if blen < elen:
+        return 0
+    i = 0
+    while i < elen:
+        if _to_upper(mem.read8(ds, buf_off + (blen - elen + i))) != _to_upper(ord(ext[i])):
+            return 0
+        i = i + 1
+    return 1
+
+# ==============================================================================
+# URL Normalization, Relative Link Resolution & VFS / HTTP Page Loader
+# ==============================================================================
+
+def _set_inp_from_cur():
+    global inp_url_len
+    ds = cpu.ds()
+    inp_url_len = mem.copy_str(ds, inp_url_buf, ds, cur_url_buf, 90)
+
+def _resolve_href(href_off: int, dst_off: int):
+    # Resolves href_off against cur_url_buf into dst_off
+    ds = cpu.ds()
+    if _starts_ci_ds(href_off, "http://") == 1 or _starts_ci_ds(href_off, "file:") == 1:
+        mem.copy_str(ds, dst_off, ds, href_off, 90)
+        return
+
+    c0 = mem.read8(ds, href_off)
+    if _starts_ci_ds(cur_url_buf, "http://") == 1:
+        # Extract origin "http://host[:port]" from cur_url_buf
+        i = 7
+        while i < 72:
+            ch = mem.read8(ds, cur_url_buf + i)
+            if ch == 0 or ch == 47:
+                break
+            i = i + 1
+        if c0 == 47:
+            # Origin-relative: e.g. "/repo/docs.tml" -> "http://10.0.2.2:3000/repo/docs.tml"
+            mem.copy(ds, dst_off, ds, cur_url_buf, i)
+            mem.copy_str(ds, dst_off + i, ds, href_off, 90 - i)
+            return
+        # Directory-relative on HTTP
+        last_sl = i
+        j = i
+        while j < 84:
+            ch = mem.read8(ds, cur_url_buf + j)
+            if ch == 0:
+                break
+            if ch == 47:
+                last_sl = j
+            j = j + 1
+        if mem.read8(ds, cur_url_buf + i) == 0:
+            mem.copy(ds, dst_off, ds, cur_url_buf, i)
+            mem.write8(ds, dst_off + i, 47)
+            mem.copy_str(ds, dst_off + i + 1, ds, href_off, 88 - i)
+        else:
+            mem.copy(ds, dst_off, ds, cur_url_buf, last_sl + 1)
+            mem.copy_str(ds, dst_off + last_sl + 1, ds, href_off, 88 - last_sl)
+        return
+
+    # Local path resolution
+    if c0 == 47 or (mem.read8(ds, href_off + 1) == 58):
+        mem.copy_str(ds, dst_off, ds, href_off, 90)
+        return
+    # Prepend "/DOC/" by default for bare local filenames
+    pos = mem.write_str(ds, dst_off, "/DOC/")
+    mem.copy_str(ds, dst_off + pos, ds, href_off, 80)
+
+def _is_plain_ext_ds(buf_off: int) -> int:
+    if _ends_ci_ds(buf_off, ".TXT") == 1 or _ends_ci_ds(buf_off, ".CFG") == 1 or _ends_ci_ds(buf_off, ".SH") == 1:
+        return 1
+    if _ends_ci_ds(buf_off, ".LOG") == 1 or _ends_ci_ds(buf_off, ".INI") == 1 or _ends_ci_ds(buf_off, ".MD") == 1:
+        return 1
+    if _ends_ci_ds(buf_off, ".TNS") == 1 or _ends_ci_ds(buf_off, ".ASM") == 1:
+        return 1
+    return 0
+
+def _write_page_str(s: str):
+    global page_len, page_is_plain
+    ds = cpu.ds()
+    page_is_plain = 0
+    n = mem.copy_str(page_seg, 0, ds, mem.addr(s), PAGE_CAP)
+    page_len = n
+
+def _load_vfs_file(raw_off: int) -> int:
+    global page_len, page_is_plain, status_msg
+    ds = cpu.ds()
+    p_off = raw_off
+    if _starts_ci_ds(raw_off, "file://") == 1:
+        p_off = raw_off + 7
+        # Handle file:///DOC/... vs file://A:/DOC/...
+        if mem.read8(ds, p_off) == 47 and mem.read8(ds, p_off + 2) == 58:
+            p_off = p_off + 1
+    elif _starts_ci_ds(raw_off, "file:") == 1:
+        p_off = raw_off + 5
+
+    mem.copy_str(ds, local_path_buf, ds, p_off, 76)
+    p_str = mem.read_str(ds, local_path_buf, 76)
+
+    fd = fs_open(p_str, 0)
+    if fd == 0xFFFF and mem.read8(ds, local_path_buf) != 47:
+        alt = "/DOC/" + p_str
+        fd = fs_open(alt, 0)
+        if fd != 0xFFFF:
+            p_str = alt
+    if fd == 0xFFFF:
+        # Try A:\DOC\<basename>
+        slen = len(p_str)
+        ls = -1
+        k = 0
+        while k < slen:
+            ch = ord(p_str[k])
+            if ch == 47 or ch == 92 or ch == 58:
+                ls = k
+            k = k + 1
+        bn = p_str[ls + 1:]
+        if len(bn) > 0:
+            alt2 = "/DOC/" + bn
+            fd = fs_open(alt2, 0)
+            if fd != 0xFFFF:
+                p_str = alt2
+
+    if fd == 0xFFFF:
+        _write_page_str("<h1>404 File Not Found</h1><hr><p>Could not open local document.</p><p><a href=\"/DOC/WELCOME.TML\">Back to Welcome Page</a></p>")
+        status_msg = f"404 Missing: {p_str}"
+        return 0
+
+    page_is_plain = _is_plain_ext_ds(local_path_buf)
+    mem.fill(page_seg, 0, 0, 64)
+    got = fs_read_far(fd, page_seg, 0, PAGE_CAP)
+    fs_close(fd)
+    if got == 0xFFFF:
+        got = 0
+    mem.write8(page_seg, got, 0)
+    page_len = got
+    status_msg = f"Local VFS: {p_str} ({_u16_str(got)} B)"
+    return 1
+
+def _offline_loopback_path(http_off: int) -> int:
+    # Maps http://127.0.0.1[:port]/... or http://localhost[:port]/... -> local_path_buf
+    ds = cpu.ds()
+    if _starts_ci_ds(http_off, "http://127.0.0.1") == 0 and _starts_ci_ds(http_off, "http://localhost") == 0 and _starts_ci_ds(http_off, "http://lama.local") == 0:
+        return 0
+    i = 7
+    while i < 64:
+        c = mem.read8(ds, http_off + i)
+        if c == 0 or c == 47:
+            break
+        i = i + 1
+    if mem.read8(ds, http_off + i) == 0 or (mem.read8(ds, http_off + i) == 47 and mem.read8(ds, http_off + i + 1) == 0):
+        mem.write_str(ds, local_path_buf, "/DOC/WELCOME.TML")
+        return 1
+    # Check if path already starts with /DOC/
+    if _starts_ci_ds(http_off + i, "/doc/") == 1:
+        mem.copy_str(ds, local_path_buf, ds, http_off + i, 76)
+        return 1
+    pos = mem.write_str(ds, local_path_buf, "/DOC")
+    mem.copy_str(ds, local_path_buf + pos, ds, http_off + i, 70)
+    return 1
+
+def _stream_large_http_far(url_off: int) -> int:
+    # Streams >4 KB HTTP/1.0 response up to 16 KB directly into page_seg via SYSNET TCP
+    global page_len
+    ds = cpu.ds()
+    i = 7
+    hi = 0
+    port = 80
+    while hi < 56:
+        c = mem.read8(ds, url_off + i)
+        if c == 0 or c == 47 or c == 58:
+            break
+        mem.write8(ds, host_tmp + hi, c)
+        hi = hi + 1
+        i = i + 1
+    mem.write8(ds, host_tmp + hi, 0)
+    if mem.read8(ds, url_off + i) == 58:
+        i = i + 1
+        p_val = 0
+        while 1:
+            d = mem.read8(ds, url_off + i)
+            if d < 48 or d > 57:
+                break
+            p_val = p_val * 10 + (d - 48)
+            i = i + 1
+        if p_val > 0:
+            port = p_val
+    if mem.read8(ds, url_off + i) == 47:
+        mem.copy_str(ds, path_tmp, ds, url_off + i, 74)
+    else:
+        mem.write_str(ds, path_tmp, "/")
+
+    host_s = mem.read_str(ds, host_tmp, 56)
+    sock = net_tcp_connect(host_s, port)
+    if sock == 0xFFFF:
+        return 0
+
+    req_s = "GET " + mem.read_str(ds, path_tmp, 74) + " HTTP/1.0\r\nHost: " + host_s + "\r\nConnection: close\r\n\r\n"
+    rlen = mem.write_str(ds, tcp_chunk, req_s)
+    if net_tcp_send(sock, tcp_chunk, rlen) == 0:
+        net_tcp_close(sock)
+        return 0
+
+    in_body = 0
+    h_state = 0
+    written = 0
+    while written < PAGE_CAP:
+        got = net_tcp_recv(sock, tcp_chunk, 512)
+        if got == 0:
+            break
+        b_start = 0
+        if in_body == 0:
+            ci = 0
+            while ci < got:
+                b = mem.read8(ds, tcp_chunk + ci)
+                if h_state == 0:
+                    if b == 13:
+                        h_state = 1
+                    elif b == 10:
+                        h_state = 2
+                elif h_state == 1:
+                    if b == 10:
+                        h_state = 2
+                    elif b != 13:
+                        h_state = 0
+                elif h_state == 2:
+                    if b == 13:
+                        h_state = 3
+                    elif b == 10:
+                        in_body = 1
+                        b_start = ci + 1
+                        break
+                    else:
+                        h_state = 0
+                elif h_state == 3:
+                    if b == 10:
+                        in_body = 1
+                        b_start = ci + 1
+                        break
+                    else:
+                        h_state = 0
+                ci = ci + 1
+        if in_body == 1:
+            blen = got - b_start
+            if blen > 0:
+                rem = PAGE_CAP - written
+                if blen > rem:
+                    blen = rem
+                mem.copy(page_seg, written, ds, tcp_chunk + b_start, blen)
+                written = written + blen
+    net_tcp_close(sock)
+    mem.write8(page_seg, written, 0)
+    page_len = written
+    return written
+
+def _load_http_url(url_off: int) -> int:
+    global page_len, page_is_plain, status_msg
+    ds = cpu.ds()
+    url_s = mem.read_str(ds, url_off, 90)
+
+    # Direct .LPK package download support over HTTP!
+    if _ends_ci_ds(url_off, ".LPK") == 1 and _vec82_ok() == 1:
+        if fs_is_dir("/HOME") == 0:
+            fs_mkdir("/HOME")
+        slen = len(url_s)
+        ls = -1
+        k = 0
+        while k < slen:
+            if ord(url_s[k]) == 47:
+                ls = k
+            k = k + 1
+        bn = url_s[ls + 1:]
+        if len(bn) == 0:
+            bn = "PKG.LPK"
+        dst_f = "/HOME/" + bn
+        code_dl = net_http_get_file(url_s, dst_f)
+        if code_dl == 200:
+            _write_page_str("<h1>Package Downloaded</h1><hr><p>Saved verified package archive to <b>" + dst_f + "</b>.</p><p>Run <b>PKG.BIN</b> to verify CRC16-CCITT and install.</p><p><a href=\"/DOC/WELCOME.TML\">Return Home</a></p>")
+            status_msg = f"200 Saved {dst_f}"
+            return 1
+
+    if _vec82_ok() == 1:
+        mem.write8(ds, http_rx_buf, 0)
+        code = net_http_get_buf(url_s, http_rx_buf, 2046)
+        if code > 0:
+            n = mem.copy_str(page_seg, 0, ds, http_rx_buf, 2046)
+            page_len = n
+            if n >= 2040:
+                # Response exceeds 2 KB transfer window: stream full up to 16 KB into page_seg!
+                _stream_large_http_far(url_off)
+            if code >= 200 and code < 300 and _is_plain_ext_ds(url_off) == 1:
+                page_is_plain = 1
+            else:
+                page_is_plain = 0
+            status_msg = f"HTTP {code} OK ({_u16_str(page_len)} B)"
+            return 1
+
+    # Automatic offline loopback fallback for http://127.0.0.1/... or http://localhost/...
+    if _offline_loopback_path(url_off) == 1:
+        return _load_vfs_file(local_path_buf)
+
+    _write_page_str("<h1>Network Unreachable</h1><hr><p>Could not connect to HTTP host. Verify <b>SYSNET.BIN</b> is loaded and NE2000 link is UP, or browse local hypertext docs:</p><ul><li><a href=\"/DOC/WELCOME.TML\">/DOC/WELCOME.TML</a></li><li><a href=\"/DOC/GUIDE.TML\">/DOC/GUIDE.TML</a></li></ul>")
+    status_msg = f"Offline: {url_s}"
+    return 0
+
+def navigate_url(target_str: str, push_hist: int):
+    global scroll_y, sel_link, hist_top, url_focus
+    ds = cpu.ds()
+    if len(target_str) == 0:
+        return
+
+    mem.write_str(ds, tag_buf, target_str)
+    _resolve_href(tag_buf, resolved_buf)
+
+    if push_hist == 1 and mem.read8(ds, cur_url_buf) != 0:
+        if hist_top < MAX_HIST:
+            mem.copy_str(ds, hist_stack + hist_top * HIST_STRIDE, ds, cur_url_buf, 78)
+            hist_top = hist_top + 1
+        else:
+            # Shift stack down by 1
+            hi = 0
+            while hi < (MAX_HIST - 1):
+                mem.copy(ds, hist_stack + hi * HIST_STRIDE, ds, hist_stack + (hi + 1) * HIST_STRIDE, HIST_STRIDE)
+                hi = hi + 1
+            mem.copy_str(ds, hist_stack + (MAX_HIST - 1) * HIST_STRIDE, ds, cur_url_buf, 78)
+
+    mem.copy_str(ds, cur_url_buf, ds, resolved_buf, 90)
+    _set_inp_from_cur()
+    url_focus = 0
+    scroll_y = 0
+    sel_link = -1
+
+    if _starts_ci_ds(cur_url_buf, "http://") == 1:
+        _load_http_url(cur_url_buf)
+    else:
+        _load_vfs_file(cur_url_buf)
+
+    # Run dry layout pass to populate link_cnt and total_doc_h
+    _render_document(0)
+    if link_cnt > 0:
+        sel_link = 0
+
+def navigate_back():
+    global hist_top, status_msg
+    ds = cpu.ds()
+    if hist_top <= 0:
+        status_msg = "History stack at start"
+        return
+    hist_top = hist_top - 1
+    prev_u = mem.read_str(ds, hist_stack + hist_top * HIST_STRIDE, 78)
+    navigate_url(prev_u, 0)
+
+# ==============================================================================
+# Real .TML / HTML Parser, Word-Wrapper & Interactive Link Box Renderer
+# ==============================================================================
+
+def _register_link(href_src_off: int, doc_y: int) -> int:
+    global link_cnt
+    ds = cpu.ds()
+    if link_cnt >= MAX_LINKS:
+        return -1
+    lid = link_cnt
+    mem.copy_str(ds, link_targets + lid * LINK_URL_STRIDE, ds, href_src_off, 78)
+    mem.write16(ds, link_doc_y + lid * 2, doc_y)
+    link_cnt = link_cnt + 1
+    return lid
+
+def _add_vis_box(bx: int, by: int, bw: int, bh: int, lid: int):
+    global vis_box_cnt
+    if vis_box_cnt >= MAX_BOXES or lid < 0:
+        return
+    ds = cpu.ds()
+    off = vis_boxes + vis_box_cnt * 10
+    mem.write16(ds, off, bx)
+    mem.write16(ds, off + 2, by)
+    mem.write16(ds, off + 4, bw)
+    mem.write16(ds, off + 6, bh)
+    mem.write16(ds, off + 8, lid)
+    vis_box_cnt = vis_box_cnt + 1
+
+def _decode_entity(pos: int) -> int:
+    # Reads entity at page_seg:pos ('&'); returns (decoded_char | (consumed_len << 8))
+    c1 = _to_lower(mem.read8(page_seg, pos + 1))
+    c2 = _to_lower(mem.read8(page_seg, pos + 2))
+    c3 = _to_lower(mem.read8(page_seg, pos + 3))
+    c4 = _to_lower(mem.read8(page_seg, pos + 4))
+    c5 = _to_lower(mem.read8(page_seg, pos + 5))
+    if c1 == 108 and c2 == 116 and c3 == 59:
+        # &lt;
+        return 60 | cpu.shl(4, 8)
+    if c1 == 103 and c2 == 116 and c3 == 59:
+        # &gt;
+        return 62 | cpu.shl(4, 8)
+    if c1 == 97 and c2 == 109 and c3 == 112 and c4 == 59:
+        # &amp;
+        return 38 | cpu.shl(5, 8)
+    if c1 == 110 and c2 == 98 and c3 == 115 and c4 == 112 and c5 == 59:
+        # &nbsp;
+        return 32 | cpu.shl(6, 8)
+    if c1 == 113 and c2 == 117 and c3 == 111 and c4 == 116 and c5 == 59:
+        # &quot;
+        return 34 | cpu.shl(6, 8)
+    if c1 == 97 and c2 == 112 and c3 == 111 and c4 == 115 and c5 == 59:
+        # &apos;
+        return 39 | cpu.shl(6, 8)
+    return 38 | cpu.shl(1, 8)
+
+def _tag_is(s_str: str) -> int:
+    ds = cpu.ds()
+    p_off = mem.addr(s_str)
+    i = 0
+    while i < 16:
+        cp = mem.read8(ds, p_off + i)
+        ct = mem.read8(ds, tag_buf + i)
+        if cp == 0:
+            if ct == 0 or ct == 32 or ct == 9 or ct == 10 or ct == 13 or ct == 47:
+                return 1
+            return 0
+        if _to_lower(ct) != cp:
+            return 0
+        i = i + 1
+    return 0
+
+def _extract_attr_href(dst_off: int) -> int:
+    ds = cpu.ds()
+    mem.write8(ds, dst_off, 0)
+    n = mem.str_len(ds, tag_buf, 124)
+    i = 1
+    while (i + 5) <= n:
+        if _to_lower(mem.read8(ds, tag_buf + i)) == 104 and _to_lower(mem.read8(ds, tag_buf + i + 1)) == 114 and _to_lower(mem.read8(ds, tag_buf + i + 2)) == 101 and _to_lower(mem.read8(ds, tag_buf + i + 3)) == 102:
+            j = i + 4
+            while j < n and mem.read8(ds, tag_buf + j) == 32:
+                j = j + 1
+            if mem.read8(ds, tag_buf + j) == 61:
+                j = j + 1
+                while j < n and mem.read8(ds, tag_buf + j) == 32:
+                    j = j + 1
+                quote = 0
+                cq = mem.read8(ds, tag_buf + j)
+                if cq == 34 or cq == 39:
+                    quote = cq
+                    j = j + 1
+                oi = 0
+                while j < n and oi < 76:
+                    ch = mem.read8(ds, tag_buf + j)
+                    if quote != 0:
+                        if ch == quote:
+                            break
+                    else:
+                        if ch == 32 or ch == 62 or ch == 9:
+                            break
+                    mem.write8(ds, dst_off + oi, ch)
+                    oi = oi + 1
+                    j = j + 1
+                mem.write8(ds, dst_off + oi, 0)
+                return oi
+        i = i + 1
+    return 0
+
+def _render_document(do_draw: int):
+    global link_cnt, vis_box_cnt, total_doc_h
+    ds = cpu.ds()
+    link_cnt = 0
+    vis_box_cnt = 0
+
+    doc_y = 2
+    col = 0
+    left_cols = 0
+
+    in_h1 = 0
+    in_h2 = 0
+    in_bold = 0
+    in_code = 0
+    in_pre = 0
+    in_skip = 0
+    cur_link = -1
+
+    pos = 0
+    if page_is_plain == 1:
+        # Plain-text (.TXT / .CFG / .SH / .TNS) renderer: preserves line breaks,
+        # literal '<' / '&', and all CP866 bytes (128..255) without HTML stripping.
+        while cpu.ult(pos, page_len):
+            b = mem.read8(page_seg, pos)
+            if b == 0:
+                break
+            if b == 13:
+                pos = pos + 1
+            elif b == 10:
+                doc_y = doc_y + 10
+                col = 0
+                pos = pos + 1
+            elif b == 9:
+                step = 4 - (col & 3)
+                if (col + step) >= MAX_COLS:
+                    doc_y = doc_y + 10
+                    col = 0
+                else:
+                    col = col + step
+                pos = pos + 1
+            elif b == 32:
+                if col < MAX_COLS:
+                    col = col + 1
+                else:
+                    doc_y = doc_y + 10
+                    col = 0
+                pos = pos + 1
+            elif b < 32 or b == 127:
+                pos = pos + 1
+            else:
+                wi = 0
+                while cpu.ult(pos, page_len) and wi < MAX_COLS:
+                    cb = mem.read8(page_seg, pos)
+                    if cb <= 32 or cb == 127:
+                        break
+                    mem.write8(ds, word_buf + wi, cb)
+                    wi = wi + 1
+                    pos = pos + 1
+                mem.write8(ds, word_buf + wi, 0)
+                if wi > 0:
+                    if (col + wi) > MAX_COLS and col > 0:
+                        doc_y = doc_y + 10
+                        col = 0
+                    if do_draw == 1:
+                        vx = TEXT_X + col * 8
+                        vy = VIEW_Y + 3 + (doc_y - scroll_y)
+                        if vy >= (VIEW_Y + 2) and (vy + 9) <= (VIEW_Y + VIEW_H - 1):
+                            vga.draw_text(vx, vy, mem.read_str(ds, word_buf, 34), color.WHITE)
+                    col = col + wi
+    else:
+        while cpu.ult(pos, page_len):
+            b = mem.read8(page_seg, pos)
+            if b == 0:
+                break
+
+            # 1. HTML / TML Tag `<...>`
+            if b == 60:
+                pos = pos + 1
+                ti = 0
+                while cpu.ult(pos, page_len) and mem.read8(page_seg, pos) != 62:
+                    if ti < 124:
+                        mem.write8(ds, tag_buf + ti, mem.read8(page_seg, pos))
+                        ti = ti + 1
+                    pos = pos + 1
+                mem.write8(ds, tag_buf + ti, 0)
+                if cpu.ult(pos, page_len) and mem.read8(page_seg, pos) == 62:
+                    pos = pos + 1
+
+                if _tag_is("style") == 1 or _tag_is("script") == 1 or _tag_is("title") == 1:
+                    in_skip = 1
+                elif _tag_is("/style") == 1 or _tag_is("/script") == 1 or _tag_is("/title") == 1:
+                    in_skip = 0
+                elif in_skip == 1:
+                    in_skip = 1
+                elif _tag_is("h1") == 1:
+                    if col > 0:
+                        doc_y = doc_y + 11
+                        col = 0
+                    in_h1 = 1
+                    left_cols = 1
+                    col = 1
+                    if do_draw == 1:
+                        vy = VIEW_Y + 3 + (doc_y - scroll_y)
+                        if vy >= (VIEW_Y + 2) and (vy + 10) <= (VIEW_Y + VIEW_H - 1):
+                            fill_rect(VIEW_X + 3, vy - 1, VIEW_W - 6, 11, acc_col)
+                elif _tag_is("/h1") == 1:
+                    in_h1 = 0
+                    left_cols = 0
+                    doc_y = doc_y + 15
+                    col = 0
+                elif _tag_is("h2") == 1:
+                    if col > 0:
+                        doc_y = doc_y + 11
+                    doc_y = doc_y + 2
+                    in_h2 = 1
+                    left_cols = 0
+                    col = 0
+                elif _tag_is("/h2") == 1:
+                    if do_draw == 1:
+                        vy = VIEW_Y + 3 + (doc_y - scroll_y) + 9
+                        if vy >= (VIEW_Y + 1) and vy <= (VIEW_Y + VIEW_H - 2):
+                            vga.hline(TEXT_X, vy, 272, color.BLUE)
+                    in_h2 = 0
+                    doc_y = doc_y + 13
+                    col = 0
+                elif _tag_is("p") == 1:
+                    if col > 0:
+                        doc_y = doc_y + 11
+                        col = 0
+                elif _tag_is("/p") == 1:
+                    if col > 0:
+                        doc_y = doc_y + 13
+                        col = 0
+                    else:
+                        doc_y = doc_y + 4
+                elif _tag_is("br") == 1:
+                    doc_y = doc_y + 10
+                    col = left_cols
+                elif _tag_is("hr") == 1:
+                    if col > 0:
+                        doc_y = doc_y + 11
+                        col = 0
+                    if do_draw == 1:
+                        vy = VIEW_Y + 3 + (doc_y - scroll_y) + 3
+                        if vy >= (VIEW_Y + 1) and (vy + 1) <= (VIEW_Y + VIEW_H - 2):
+                            vga.hline(TEXT_X, vy, 272, color.DARK_GRAY)
+                            vga.hline(TEXT_X, vy + 1, 272, color.BLUE)
+                    doc_y = doc_y + 8
+                elif _tag_is("ul") == 1:
+                    if col > 0:
+                        doc_y = doc_y + 11
+                        col = 0
+                elif _tag_is("/ul") == 1:
+                    left_cols = 0
+                    if col > 0:
+                        doc_y = doc_y + 11
+                        col = 0
+                    doc_y = doc_y + 2
+                elif _tag_is("li") == 1:
+                    if col > left_cols:
+                        doc_y = doc_y + 10
+                    left_cols = 2
+                    col = 2
+                    if do_draw == 1:
+                        vy = VIEW_Y + 3 + (doc_y - scroll_y)
+                        if vy >= (VIEW_Y + 2) and (vy + 8) <= (VIEW_Y + VIEW_H - 1):
+                            fill_rect(TEXT_X + 4, vy + 2, 4, 4, color.LIGHT_CYAN)
+                elif _tag_is("/li") == 1:
+                    if col > left_cols:
+                        doc_y = doc_y + 10
+                    left_cols = 0
+                    col = 0
+                elif _tag_is("b") == 1 or _tag_is("strong") == 1:
+                    in_bold = 1
+                elif _tag_is("/b") == 1 or _tag_is("/strong") == 1:
+                    in_bold = 0
+                elif _tag_is("code") == 1:
+                    in_code = 1
+                elif _tag_is("/code") == 1:
+                    in_code = 0
+                elif _tag_is("pre") == 1:
+                    if col > 0:
+                        doc_y = doc_y + 11
+                    in_pre = 1
+                    left_cols = 1
+                    col = 1
+                    # Skip immediate leading newline after <pre>
+                    if mem.read8(page_seg, pos) == 13:
+                        pos = pos + 1
+                    if mem.read8(page_seg, pos) == 10:
+                        pos = pos + 1
+                elif _tag_is("/pre") == 1:
+                    in_pre = 0
+                    left_cols = 0
+                    if col > 1:
+                        doc_y = doc_y + 11
+                    col = 0
+                    doc_y = doc_y + 3
+                elif _tag_is("a") == 1:
+                    href_tmp = mem.buffer(80)
+                    if _extract_attr_href(href_tmp) > 0:
+                        cur_link = _register_link(href_tmp, doc_y)
+                    else:
+                        cur_link = -1
+                elif _tag_is("/a") == 1:
+                    cur_link = -1
+
+            elif in_skip == 1:
+                pos = pos + 1
+
+            # 2. Preformatted text mode `<pre>...</pre>`
+            elif in_pre == 1:
+                if b == 13:
+                    pos = pos + 1
+                elif b == 10:
+                    doc_y = doc_y + 10
+                    col = 1
+                    pos = pos + 1
+                else:
+                    if col >= MAX_COLS:
+                        doc_y = doc_y + 10
+                        col = 1
+                    max_pre = MAX_COLS - col
+                    wi = 0
+                    while cpu.ult(pos, page_len) and wi < max_pre:
+                        cb = mem.read8(page_seg, pos)
+                        if cb == 0 or cb == 60 or cb == 10 or cb == 13:
+                            break
+                        if cb == 38:
+                            pk = _decode_entity(pos)
+                            cb = pk & 0xFF
+                            pos = pos + (cpu.shr(pk, 8) & 0xFF)
+                        else:
+                            pos = pos + 1
+                        if cb < 32 or cb == 127:
+                            cb = 32
+                        mem.write8(ds, word_buf + wi, cb)
+                        wi = wi + 1
+                    mem.write8(ds, word_buf + wi, 0)
+                    if wi > 0 and do_draw == 1:
+                        vy = VIEW_Y + 3 + (doc_y - scroll_y)
+                        if vy >= (VIEW_Y + 2) and (vy + 9) <= (VIEW_Y + VIEW_H - 1):
+                            if col == 1:
+                                fill_rect(TEXT_X + 2, vy - 1, 276, 10, color.DARK_GRAY)
+                            vga.draw_text(TEXT_X + col * 8, vy, mem.read_str(ds, word_buf, 34), color.LIGHT_GREEN)
+                    col = col + wi
+
+            # 3. Normal flow whitespace & control bytes (CP866 128..255 preserved!)
+            elif b <= 32 or b == 127:
+                if col > left_cols and col < MAX_COLS:
+                    col = col + 1
+                while cpu.ult(pos, page_len):
+                    nb = mem.read8(page_seg, pos)
+                    if nb != 0 and (nb <= 32 or nb == 127):
+                        pos = pos + 1
+                    else:
+                        break
+
+            # 4. Normal flow word token (ASCII 33..126 + CP866 128..255)
+            else:
+                max_w = MAX_COLS - left_cols
+                if max_w < 8:
+                    max_w = 8
+                wi = 0
+                while cpu.ult(pos, page_len) and wi < max_w:
+                    cb = mem.read8(page_seg, pos)
+                    if cb == 0 or cb == 60 or cb <= 32 or cb == 127:
+                        break
+                    if cb == 38:
+                        pk = _decode_entity(pos)
+                        cb = pk & 0xFF
+                        pos = pos + (cpu.shr(pk, 8) & 0xFF)
+                    else:
+                        pos = pos + 1
+                    mem.write8(ds, word_buf + wi, cb)
+                    wi = wi + 1
+                mem.write8(ds, word_buf + wi, 0)
+
+                if wi > 0:
+                    if (col + wi) > MAX_COLS and col > left_cols:
+                        doc_y = doc_y + 10
+                        col = left_cols
+                        if in_h1 == 1 and do_draw == 1:
+                            vy_h1 = VIEW_Y + 3 + (doc_y - scroll_y)
+                            if vy_h1 >= (VIEW_Y + 2) and (vy_h1 + 10) <= (VIEW_Y + VIEW_H - 1):
+                                fill_rect(VIEW_X + 3, vy_h1 - 1, VIEW_W - 6, 11, acc_col)
+
+                    if do_draw == 1:
+                        vx = TEXT_X + col * 8
+                        vy = VIEW_Y + 3 + (doc_y - scroll_y)
+                        if vy >= (VIEW_Y + 2) and (vy + 9) <= (VIEW_Y + VIEW_H - 1):
+                            fg = color.WHITE
+                            if in_h1 == 1:
+                                fg = color.YELLOW
+                            elif in_h2 == 1:
+                                fg = color.LIGHT_CYAN
+                            elif cur_link >= 0:
+                                if cur_link == sel_link:
+                                    fill_rect(vx - 1, vy - 1, wi * 8 + 2, 10, color.BLUE)
+                                    fg = color.YELLOW
+                                else:
+                                    fg = color.LIGHT_CYAN
+                            elif in_code == 1:
+                                fg = color.LIGHT_GREEN
+                            elif in_bold == 1:
+                                fg = color.YELLOW
+
+                            w_str = mem.read_str(ds, word_buf, 34)
+                            vga.draw_text(vx, vy, w_str, fg)
+                            if cur_link >= 0:
+                                ul_col = color.LIGHT_CYAN
+                                if cur_link == sel_link:
+                                    ul_col = color.YELLOW
+                                vga.hline(vx, vy + 8, wi * 8, ul_col)
+                                _add_vis_box(vx - 1, vy - 1, wi * 8 + 2, 10, cur_link)
+
+                    col = col + wi
+
+    if col > 0:
+        doc_y = doc_y + 12
+    total_doc_h = doc_y + 4
+    if total_doc_h < VIS_DOC_H:
+        total_doc_h = VIS_DOC_H
+
+# ==============================================================================
+# UI Drawing & Event Loop
+# ==============================================================================
+
+def _clamp_scroll():
+    global scroll_y
+    max_s = total_doc_h - VIS_DOC_H
+    if max_s < 0:
+        max_s = 0
+    if scroll_y < 0:
+        scroll_y = 0
+    if scroll_y > max_s:
+        scroll_y = max_s
+
+def _ensure_sel_link_visible():
+    global scroll_y
+    if sel_link < 0 or sel_link >= link_cnt:
+        return
+    ly = mem.read16(cpu.ds(), link_doc_y + sel_link * 2)
+    if ly < scroll_y:
+        scroll_y = ly - 2
+    elif (ly + 12) > (scroll_y + VIS_DOC_H):
+        scroll_y = (ly + 12) - VIS_DOC_H
+    _clamp_scroll()
+
+def draw_browser_ui():
+    ds = cpu.ds()
+    vga.use_buffer()
+    clear_screen_color(bg_col)
+    draw_Window(4, 4, 312, 192, win_col, acc_col, "LamaWeb v5.0 - Hypertext Browser", 1)
+
+    # Navigation & Editable URL Bar (y=21..35, clear of titlebar [X] y<=20)
+    draw_Button(10, 21, 22, 15, win_col, "<", 0)
+    draw_Button(34, 21, 22, 15, win_col, "H", 0)
+
+    if url_focus == 1:
+        draw_Beveled_Box(58, 21, 222, 15, color.WHITE, 1)
+        mem.write8(ds, inp_url_buf + inp_url_len, 0)
+        u_off = 0
+        if inp_url_len > 25:
+            u_off = inp_url_len - 25
+        u_vis = mem.read_str(ds, inp_url_buf + u_off, 25)
+        vga.draw_text(62, 24, f"{u_vis}_", color.BLACK)
+    else:
+        draw_Beveled_Box(58, 21, 222, 15, color.BLACK, 1)
+        u_vis = mem.read_str(ds, cur_url_buf, 26)
+        vga.draw_text(62, 24, u_vis, color.LIGHT_CYAN)
+
+    draw_Button(282, 21, 28, 15, win_col, "Go", 0)
+
+    # Hypertext Viewport + Scrollbar (y=38..171)
+    draw_Beveled_Box(VIEW_X, VIEW_Y, VIEW_W, VIEW_H, color.BLACK, 1)
+    _render_document(1)
+    ui_scrollbar(302, VIEW_Y, VIEW_H, scroll_y, VIS_DOC_H, total_doc_h, win_col, acc_col)
+
+    # Bottom Status Bar + Exit Button
+    draw_Beveled_Box(10, 174, 242, 16, color.BLACK, 1)
+    st_txt = status_msg
+    if sel_link >= 0 and sel_link < link_cnt and url_focus == 0:
+        lt = mem.read_str(ds, link_targets + sel_link * LINK_URL_STRIDE, 21)
+        st_txt = f"[{sel_link + 1}/{link_cnt}] {lt}"
+    if len(st_txt) > 29:
+        st_txt = st_txt[:29]
+    vga.draw_text(14, 178, st_txt, color.LIGHT_GREEN)
+    draw_Button(254, 174, 56, 16, win_col, "Esc:Ex", 0)
+
+def _wait_mouse_up():
+    while mouse.click() == 1:
+        mouse.update()
+
+def _activate_link(lid: int):
+    ds = cpu.ds()
+    if lid < 0 or lid >= link_cnt:
+        return
+    t_str = mem.read_str(ds, link_targets + lid * LINK_URL_STRIDE, 78)
+    navigate_url(t_str, 1)
+
+def _parse_csv_col(buf_off: int, idx: int, def_v: int) -> int:
+    ds = cpu.ds()
+    cur = 0
+    val = 0
+    has = 0
+    i = 0
+    while i < 20:
+        c = mem.read8(ds, buf_off + i)
+        if c == 0 or c == 10 or c == 13 or c == 44:
+            if cur == idx:
+                if has == 1 and val <= 255:
+                    return val
+                return def_v
+            if c != 44:
+                return def_v
+            cur = cur + 1
+            val = 0
+            has = 0
+        elif c >= 48 and c <= 57 and cur == idx:
+            val = val * 10 + (c - 48)
+            has = 1
+        i = i + 1
+    return def_v
+
+def _load_theme_cols():
+    global bg_col, win_col, acc_col
+    if mem.read16(0, 0x81 * 4 + 2) != 0 and mem.read16(0x0800, 0x0000) == 0x4C4B and mem.read16(0x0800, 0x001E) == 1:
+        pk = irq.int86(0x81, 4, 0, 0, 0)
+        if pk != 0xFFFF:
+            bg_col = pk & 0xFF
+            win_col = cpu.shr(pk, 8) & 0xFF
+            acc_col = irq.bx() & 0xFF
+            return
+    tbuf = mem.buffer(24)
+    n = irq.syscall(12, mem.addr("/ETC/SYS.CFG"), tbuf, 20)
+    if n == 0 or n == 0xFFFF:
+        n = irq.syscall(12, mem.addr("SYS.CFG"), tbuf, 20)
+    if n >= 5 and n != 0xFFFF:
+        mem.write8(cpu.ds(), tbuf + n, 0)
+        bg_col = _parse_csv_col(tbuf, 0, color.CYAN)
+        win_col = _parse_csv_col(tbuf, 1, color.LIGHT_GRAY)
+        acc_col = _parse_csv_col(tbuf, 2, color.BLUE)
+
+def main():
+    global page_seg, scroll_y, url_focus, inp_url_len, sel_link
+
+    page_seg = sys_mcb_alloc(1024)
+    if page_seg == 0 or page_seg == 0xFFFF:
+        color.set(color.WHITE)
+        print("browser: insufficient MCB memory for 16 KB page buffer")
+        return
+
+    _load_theme_cols()
+
+    init_arg = sys_get_arg().strip()
+    sys_set_arg("")
+    if len(init_arg) == 0:
+        init_arg = "/DOC/WELCOME.TML"
+
+    mem.write8(cpu.ds(), cur_url_buf, 0)
+    navigate_url(init_arg, 0)
+
+    vga.init(0x13)
+    mouse.init()
+    mouse.update()
+    old_click = mouse.click()
+
+    draw_browser_ui()
+    mouse.draw(mouse.x(), mouse.y())
+
+    running = 1
+    while running == 1:
+        mouse.update()
+        mx = mouse.x()
+        my = mouse.y()
+        dz = mouse.scroll()
+        cur_click = mouse.click()
+        just_clicked = 0
+        if cur_click == 1 and old_click == 0:
+            just_clicked = 1
+        old_click = cur_click
+
+        need_draw = 0
+        if dz < 0:
+            scroll_y = scroll_y - 16
+            _clamp_scroll()
+            need_draw = 1
+        elif dz > 0:
+            scroll_y = scroll_y + 16
+            _clamp_scroll()
+            need_draw = 1
+
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            sc = cpu.shr(k, 8) & 0xFF
+            need_draw = 1
+
+            if url_focus == 1:
+                if ka == 27 or sc == 1 or ka == 9:
+                    url_focus = 0
+                    _set_inp_from_cur()
+                elif ka == 13:
+                    mem.write8(cpu.ds(), inp_url_buf + inp_url_len, 0)
+                    new_u = mem.read_str(cpu.ds(), inp_url_buf, 90)
+                    url_focus = 0
+                    navigate_url(new_u, 1)
+                elif ka == 8:
+                    if inp_url_len > 0:
+                        inp_url_len = inp_url_len - 1
+                        mem.write8(cpu.ds(), inp_url_buf + inp_url_len, 0)
+                elif ka == 21:
+                    # Ctrl+U clears URL bar
+                    inp_url_len = 0
+                    mem.write8(cpu.ds(), inp_url_buf, 0)
+                elif (ka >= 32 and ka <= 126) or ka >= 128:
+                    if inp_url_len < 88:
+                        mem.write8(cpu.ds(), inp_url_buf + inp_url_len, ka)
+                        inp_url_len = inp_url_len + 1
+                        mem.write8(cpu.ds(), inp_url_buf + inp_url_len, 0)
+                else:
+                    need_draw = 0
+            else:
+                if ka == 27 or sc == 1 or ka == ord("q") or ka == ord("Q"):
+                    running = 0
+                    need_draw = 0
+                elif sc == 72:
+                    scroll_y = scroll_y - 12
+                    _clamp_scroll()
+                elif sc == 80:
+                    scroll_y = scroll_y + 12
+                    _clamp_scroll()
+                elif sc == 73:
+                    scroll_y = scroll_y - 90
+                    _clamp_scroll()
+                elif sc == 81:
+                    scroll_y = scroll_y + 90
+                    _clamp_scroll()
+                elif sc == 71:
+                    scroll_y = 0
+                elif sc == 79:
+                    scroll_y = total_doc_h
+                    _clamp_scroll()
+                elif ka == 9:
+                    if link_cnt > 0:
+                        sel_link = (sel_link + 1) % link_cnt
+                        _ensure_sel_link_visible()
+                elif ka == 13:
+                    if sel_link >= 0 and sel_link < link_cnt:
+                        _activate_link(sel_link)
+                elif ka == 8 or ka == ord("b") or ka == ord("B"):
+                    navigate_back()
+                elif (ka == 0 and sc == 64) or ka == ord("l") or ka == ord("L") or ka == 47:
+                    # F6, 'L', or '/' focuses URL bar
+                    url_focus = 1
+                    _set_inp_from_cur()
+                elif (ka == 0 and sc == 63) or ka == ord("r") or ka == ord("R"):
+                    # F5 or 'R' reloads current URL
+                    cur_s = mem.read_str(cpu.ds(), cur_url_buf, 90)
+                    navigate_url(cur_s, 0)
+                elif ka == ord("h") or ka == ord("H"):
+                    navigate_url("/DOC/WELCOME.TML", 1)
+                else:
+                    need_draw = 0
+
+        if just_clicked == 1 and running == 1:
+            if ui_hit_close(mx, my, 4, 4, 312) == 1 or ui_hit_rect(mx, my, 254, 174, 56, 16) == 1:
+                _wait_mouse_up()
+                running = 0
+            elif ui_hit_rect(mx, my, 10, 21, 22, 15) == 1:
+                navigate_back()
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+            elif ui_hit_rect(mx, my, 34, 21, 22, 15) == 1:
+                navigate_url("/DOC/WELCOME.TML", 1)
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+            elif ui_hit_rect(mx, my, 58, 21, 222, 15) == 1:
+                url_focus = 1
+                _set_inp_from_cur()
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+            elif ui_hit_rect(mx, my, 282, 21, 28, 15) == 1:
+                if url_focus == 1:
+                    mem.write8(cpu.ds(), inp_url_buf + inp_url_len, 0)
+                    go_u = mem.read_str(cpu.ds(), inp_url_buf, 90)
+                    url_focus = 0
+                    navigate_url(go_u, 1)
+                else:
+                    cur_s = mem.read_str(cpu.ds(), cur_url_buf, 90)
+                    navigate_url(cur_s, 0)
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+            elif ui_hit_rect(mx, my, 301, VIEW_Y, 9, VIEW_H) == 1:
+                if my < (VIEW_Y + VIEW_H // 2):
+                    scroll_y = scroll_y - 60
+                else:
+                    scroll_y = scroll_y + 60
+                _clamp_scroll()
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+            elif ui_hit_rect(mx, my, VIEW_X, VIEW_Y, VIEW_W, VIEW_H) == 1:
+                url_focus = 0
+                ds = cpu.ds()
+                hit_lid = -1
+                bi = 0
+                while bi < vis_box_cnt:
+                    boff = vis_boxes + bi * 10
+                    bx = mem.read16(ds, boff)
+                    by = mem.read16(ds, boff + 2)
+                    bw = mem.read16(ds, boff + 4)
+                    bh = mem.read16(ds, boff + 6)
+                    if ui_hit_rect(mx, my, bx, by, bw, bh) == 1:
+                        hit_lid = mem.read16(ds, boff + 8)
+                        break
+                    bi = bi + 1
+                if hit_lid >= 0:
+                    sel_link = hit_lid
+                    _activate_link(hit_lid)
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+
+        if need_draw == 1 and running == 1:
+            draw_browser_ui()
+            mouse.draw(mouse.x(), mouse.y())
+
+        cpu.idle()
+
+    mouse.shutdown()
+    vga.reset()
+    sys_mcb_free(page_seg)
+    page_seg = 0
+
+main()

@@ -1,0 +1,25 @@
+/* LamaCalc v3.0 Coordinate-Free CSS Grid & TCSS v3.0 Stylesheet */
+
+:root {
+    --bg: CYAN;
+    --win-bg: LIGHT_GRAY;
+    --accent: BLUE;
+}
+
+Window {
+    width: 192px;
+    height: 184px;
+    title: "LamaCalc v3.0";
+}
+
+grid, Grid, .calc-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 4px;
+    padding: 6px;
+}
+
+button, Button {
+    padding: 4px;
+    height: 20px;
+}

@@ -1,0 +1,1272 @@
+import cpu
+import irq
+import mem
+import vga
+import color
+from .fs_api import fs_exists, fs_size, fs_read_str, fs_write_str
+from .gfx_api import gfx_desktop_icon
+from .wm_api import *
+from .layout_api import *
+from .gfx_primitives import clear_screen_color, draw_Shadow_Box, draw_Beveled_Box, draw_Header_Bar, draw_Button, draw_Window, rect, fill_rect, circle, grid, button_frame, update_mouse
+
+def _sysui_is_ready() -> int:
+    if mem.read16(0x0800, 0x0000) == 0x4C4B and mem.read16(0x0800, 0x001E) == 1:
+        return 1
+    return 0
+
+def _parse_csv_u8(raw: str, field_idx: int, fallback_val: int) -> int:
+    n = len(raw)
+    cur_field = 0
+    val = 0
+    has_digit = 0
+    i = 0
+    while i < n:
+        ch = ord(raw[i])
+        if ch == 44:
+            if cur_field == field_idx:
+                if has_digit == 1:
+                    if val > 255:
+                        val = 255
+                    return val
+                return fallback_val
+            cur_field = cur_field + 1
+            val = 0
+            has_digit = 0
+        elif ch >= 48 and ch <= 57:
+            if cur_field == field_idx:
+                val = val * 10 + (ch - 48)
+                has_digit = 1
+        i = i + 1
+    if cur_field == field_idx and has_digit == 1:
+        if val > 255:
+            val = 255
+        return val
+    return fallback_val
+
+def ui_invalidate_theme_cache():
+    if _sysui_is_ready() == 1:
+        irq.int86(0x81, 4, 0xFFFF, 0, 1)
+    return 1
+
+@dataclass
+class Rect:
+    x: int = 0
+    y: int = 0
+    w: int = 0
+    h: int = 0
+
+    def contains(self, px, py):
+        return self.x <= px and px <= self.x + self.w and self.y <= py and py <= self.y + self.h
+
+class ThemeConfig:
+    def __init__(self, bg_col=3, win_col=7, acc_col=1):
+        self.bg_col = bg_col
+        self.win_col = win_col
+        self.acc_col = acc_col
+        self.load()
+
+    def load(self):
+        if _sysui_is_ready() == 1:
+            packed = irq.int86(0x81, 4, 0, 0, 0)
+            if packed != 0xFFFF:
+                self.bg_col = packed & 0x0F
+                self.win_col = cpu.shr(packed, 8) & 0x0F
+                self.acc_col = irq.bx() & 0x0F
+                if self.win_col == color.BLACK:
+                    self.win_col = color.LIGHT_GRAY
+                if self.acc_col == self.win_col:
+                    if self.win_col != color.BLUE:
+                        self.acc_col = color.BLUE
+                    else:
+                        self.acc_col = color.BLACK
+                return
+        try:
+            raw = ""
+            if fs_exists("A:\\ETC\\SYS.CFG") == 1 and fs_size("A:\\ETC\\SYS.CFG") > 0:
+                raw = fs_read_str("A:\\ETC\\SYS.CFG")
+            elif fs_exists("SYS.CFG") == 1 and fs_size("SYS.CFG") > 0:
+                raw = fs_read_str("SYS.CFG")
+            if len(raw) >= 5:
+                self.bg_col = _parse_csv_u8(raw, 0, color.CYAN) & 0x0F
+                self.win_col = _parse_csv_u8(raw, 1, color.LIGHT_GRAY) & 0x0F
+                self.acc_col = _parse_csv_u8(raw, 2, color.BLUE) & 0x0F
+        except Exception:
+            self.bg_col = color.CYAN
+            self.win_col = color.LIGHT_GRAY
+            self.acc_col = color.BLUE
+
+        if self.win_col == color.BLACK:
+            self.win_col = color.LIGHT_GRAY
+        if self.acc_col == self.win_col:
+            if self.win_col != color.BLUE:
+                self.acc_col = color.BLUE
+            else:
+                self.acc_col = color.BLACK
+
+        if _sysui_is_ready() == 1:
+            w1 = (self.bg_col & 0xFF) | cpu.shl(self.win_col & 0xFF, 8)
+            w2 = self.acc_col & 0xFF
+            if w1 != 0xFFFF:
+                irq.int86(0x81, 4, w1, w2, 1)
+
+    def save(self):
+        ui_save_theme(self.bg_col, self.win_col, self.acc_col)
+
+    @property
+    def bg_color(self):
+        return self.bg_col
+
+    @property
+    def win_color(self):
+        return self.win_col
+
+    @property
+    def accent_color(self):
+        return self.acc_col
+
+def load_theme():
+    return ThemeConfig(color.CYAN, color.LIGHT_GRAY, color.BLUE)
+
+def ui_load_theme():
+    return load_theme()
+
+def ui_save_theme(bg_col, win_col, acc_col):
+    cfg_str = str(bg_col) + "," + str(win_col) + "," + str(acc_col)
+    ui_invalidate_theme_cache()
+    if fs_exists("A:\\ETC\\SYS.CFG") == 1:
+        fs_write_str("A:\\ETC\\SYS.CFG", cfg_str)
+    fs_write_str("SYS.CFG", cfg_str)
+    if _sysui_is_ready() == 1:
+        w1 = (bg_col & 0xFF) | cpu.shl(win_col & 0xFF, 8)
+        w2 = acc_col & 0xFF
+        if w1 != 0xFFFF:
+            irq.int86(0x81, 4, w1, w2, 1)
+    return 1
+
+def ui_window(x, y, w, h, win_col, acc_col, title, has_close):
+    draw_Window(x, y, w, h, win_col, acc_col, title, has_close)
+
+def ui_button(x, y, w, h, win_col, label, pressed):
+    draw_Button(x, y, w, h, win_col, label, pressed)
+
+def ui_bevel_box(x, y, w, h, col, sunken):
+    draw_Beveled_Box(x, y, w, h, col, sunken)
+
+def ui_progress_bar(x, y, w, h, val, max_val, bar_col):
+    draw_Beveled_Box(x, y, w, h, color.WHITE, 1)
+    if max_val > 0 and val > 0 and w > 4:
+        inner_max = w - 4
+        val_v = val
+        max_v = max_val
+        if val_v >= max_v:
+            fill_w = inner_max
+        else:
+            while max_v > 100 or val_v > 100:
+                val_v = cpu.shr(val_v, 1)
+                max_v = cpu.shr(max_v, 1)
+            if max_v <= 0:
+                fill_w = inner_max
+            else:
+                fill_w = (val_v * inner_max) // max_v
+        if fill_w > inner_max:
+            fill_w = inner_max
+        if fill_w > 0:
+            fill_rect(x + 2, y + 2, fill_w, h - 4, bar_col)
+
+def ui_scrollbar(x, y, h, top_idx, visible_count, total_count, win_col, acc_col):
+    draw_Beveled_Box(x, y, 8, h, color.LIGHT_GRAY, 1)
+    if total_count <= visible_count or total_count <= 0 or h <= 14:
+        draw_Beveled_Box(x + 1, y + 1, 6, h - 2, win_col, 0)
+    else:
+        track_h = h - 4
+        vis_v = visible_count
+        tot_v = total_count
+        while tot_v > 100 or vis_v > 100:
+            vis_v = cpu.shr(vis_v, 1)
+            tot_v = cpu.shr(tot_v, 1)
+        if tot_v <= 0:
+            thumb_h = track_h
+        else:
+            thumb_h = (vis_v * track_h) // tot_v
+        if thumb_h < 10:
+            thumb_h = 10
+        if thumb_h > track_h:
+            thumb_h = track_h
+        max_scroll = total_count - visible_count
+        top_v = top_idx
+        if top_v < 0:
+            top_v = 0
+        if top_v > max_scroll:
+            top_v = max_scroll
+        ms_v = max_scroll
+        while ms_v > 100 or top_v > 100:
+            top_v = cpu.shr(top_v, 1)
+            ms_v = cpu.shr(ms_v, 1)
+        if ms_v <= 0:
+            off_y = track_h - thumb_h
+        else:
+            off_y = (top_v * (track_h - thumb_h)) // ms_v
+        thumb_y = y + 2 + off_y
+        draw_Beveled_Box(x + 1, thumb_y, 6, thumb_h, acc_col, 0)
+
+def ui_dialog_box(title, line1, line2, win_col, acc_col):
+    draw_Window(50, 56, 220, 88, win_col, acc_col, title, 0)
+    l1 = line1
+    if len(l1) > 25:
+        l1 = l1[:25]
+    l2 = line2
+    if len(l2) > 25:
+        l2 = l2[:25]
+    vga.draw_text(60, 80, l1, color.BLACK)
+    vga.draw_text(60, 94, l2, color.BLUE)
+    draw_Button(112, 116, 96, 18, win_col, "OK [Enter]", 0)
+
+def ui_hit_rect(mx, my, x, y, w, h):
+    if x <= mx and mx <= x + w and y <= my and my <= y + h:
+        return 1
+    return 0
+
+def ui_hit_close(mx, my, win_x, win_y, win_w):
+    if (win_x + win_w - 14) <= mx and mx <= (win_x + win_w - 4) and (win_y + 3) <= my and my <= (win_y + 13):
+        return 1
+    return 0
+
+class Window:
+    def __init__(self, title="Window", w=260, h=164, win_col=7, acc_col=1, has_close=1):
+        self.x = (320 - w) // 2
+        self.y = (182 - h) // 2
+        self.w = w
+        self.h = h
+        self.title = title
+        self.win_col = win_col
+        self.acc_col = acc_col
+        self.has_close = has_close
+        self.pad_px = 6
+        self.gap_px = 4
+        self.cur_x = self.x + 6
+        self.cur_y = self.y + 18
+        self.mar_t = 0
+        self.mar_b = 0
+        self.mar_l = 0
+        self.mar_r = 0
+        self.flex_grow = 0
+        self.col_span = 1
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+
+    def bounds(self, x, y, w, h):
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+        self.cur_x = x + self.pad_px
+        self.cur_y = y + 12 + self.pad_px
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def layout(self, x, y, w, h):
+        return self.bounds(x, y, w, h)
+
+    def pos(self, x, y):
+        self.x = x
+        self.y = y
+        self.cur_x = x + self.pad_px
+        self.cur_y = y + 12 + self.pad_px
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def translate(self, dx, dy):
+        self.x = self.x + dx
+        self.y = self.y + dy
+        self.cur_x = self.cur_x + dx
+        self.cur_y = self.cur_y + dy
+        return self
+
+    def size(self, w, h):
+        self.w = w
+        self.h = h
+        self.x = (320 - w) // 2
+        self.y = (182 - h) // 2
+        self.cur_x = self.x + self.pad_px
+        self.cur_y = self.y + 12 + self.pad_px
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def padding(self, p):
+        self.pad_px = p
+        self.cur_x = self.x + p
+        self.cur_y = self.y + 12 + p
+        return self
+
+    def padding_vh(self, v, h):
+        self.pad_px = h
+        self.cur_x = self.x + h
+        self.cur_y = self.y + 12 + v
+        return self
+
+    def margin(self, m):
+        self.mar_t = m
+        self.mar_b = m
+        self.mar_l = m
+        self.mar_r = m
+        return self
+
+    def gap(self, g):
+        self.gap_px = g
+        return self
+
+    def grow(self, weight=1):
+        self.flex_grow = weight
+        return self
+
+    def span(self, cols=1):
+        self.col_span = cols
+        return self
+
+    def align(self, a=0):
+        return self
+
+    def bg(self, col):
+        self.win_col = col
+        return self
+
+    def accent(self, col):
+        self.acc_col = col
+        return self
+
+    def cls(self, name=""):
+        return self
+
+    def add(self, widget):
+        widget.x = self.cur_x + widget.mar_l
+        widget.y = self.cur_y + widget.mar_t
+        widget.cur_x = widget.x + widget.pad_px
+        widget.cur_y = widget.y + widget.pad_px
+        widget._ox = self._ox
+        widget._oy = self._oy
+        self.cur_y = self.cur_y + widget.h + widget.mar_t + widget.mar_b + self.gap_px
+        return self
+
+    def draw(self):
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        rw = self.w
+        rh = self.h
+        if wm_is_active() == 1:
+            if wm_is_maximized() == 1:
+                rw = wm_get_w()
+                rh = wm_get_h()
+            if wm_is_minimized() == 1:
+                rh = 16
+        draw_Window(rx, ry, rw, rh, self.win_col, self.acc_col, self.title, self.has_close)
+
+    def hit_close(self, mx, my):
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        rw = self.w
+        if wm_is_active() == 1 and wm_is_maximized() == 1:
+            rw = wm_get_w()
+        return ui_hit_close(mx, my, rx, ry, rw)
+
+    def contains(self, mx, my):
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        rw = self.w
+        rh = self.h
+        if wm_is_active() == 1:
+            if wm_is_maximized() == 1:
+                rw = wm_get_w()
+                rh = wm_get_h()
+            if wm_is_minimized() == 1:
+                rh = 16
+        return ui_hit_rect(mx, my, rx, ry, rw, rh)
+
+class FlexBox:
+    def __init__(self, dir_mode=0, gap_px=4, pad_px=4):
+        self.x = 0
+        self.y = 0
+        self.w = 320
+        self.h = 182
+        self.dir_mode = dir_mode
+        self.gap_px = gap_px
+        self.pad_px = pad_px
+        self.justify_mode = 0
+        self.align_mode = 0
+        self.cur_x = pad_px
+        self.cur_y = pad_px
+        self.mar_t = 0
+        self.mar_b = 0
+        self.mar_l = 0
+        self.mar_r = 0
+        self.flex_grow = 0
+        self.col_span = 1
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+
+    def bounds(self, x, y, w, h):
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+        self.cur_x = x + self.pad_px
+        self.cur_y = y + self.pad_px
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def layout(self, x, y, w, h):
+        return self.bounds(x, y, w, h)
+
+    def pos(self, x, y):
+        self.x = x
+        self.y = y
+        self.cur_x = x + self.pad_px
+        self.cur_y = y + self.pad_px
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def translate(self, dx, dy):
+        self.x = self.x + dx
+        self.y = self.y + dy
+        self.cur_x = self.cur_x + dx
+        self.cur_y = self.cur_y + dy
+        return self
+
+    def size(self, w, h):
+        self.w = w
+        self.h = h
+        return self
+
+    def direction(self, d):
+        self.dir_mode = d
+        return self
+
+    def padding(self, p):
+        self.pad_px = p
+        self.cur_x = self.x + p
+        self.cur_y = self.y + p
+        return self
+
+    def padding_vh(self, v, h):
+        self.pad_px = h
+        self.cur_x = self.x + h
+        self.cur_y = self.y + v
+        return self
+
+    def margin(self, m):
+        self.mar_t = m
+        self.mar_b = m
+        self.mar_l = m
+        self.mar_r = m
+        return self
+
+    def gap(self, g):
+        self.gap_px = g
+        return self
+
+    def grow(self, weight=1):
+        self.flex_grow = weight
+        return self
+
+    def span(self, cols=1):
+        self.col_span = cols
+        return self
+
+    def justify(self, j=0):
+        self.justify_mode = j
+        return self
+
+    def align(self, a=0):
+        self.align_mode = a
+        return self
+
+    def align_items(self, a=0):
+        self.align_mode = a
+        return self
+
+    def add(self, widget):
+        if self.cur_x <= self.pad_px and self.x > 0:
+            self.cur_x = self.x + self.pad_px
+        if self.cur_y <= self.pad_px and self.y > 0:
+            self.cur_y = self.y + self.pad_px
+        if self.dir_mode == 0:
+            widget.x = self.cur_x + widget.mar_l
+            if self.align_mode == 1:
+                widget.y = self.y + ((self.h - widget.h) // 2)
+            elif self.align_mode == 2:
+                widget.y = self.y + self.h - self.pad_px - widget.h - widget.mar_b
+            elif self.align_mode == 3:
+                widget.y = self.y + self.pad_px + widget.mar_t
+                widget.h = self.h - (self.pad_px * 2) - widget.mar_t - widget.mar_b
+            else:
+                widget.y = self.cur_y + widget.mar_t
+            widget.cur_x = widget.x + widget.pad_px
+            widget.cur_y = widget.y + widget.pad_px
+            self.cur_x = self.cur_x + widget.w + widget.mar_l + widget.mar_r + self.gap_px
+        else:
+            if self.align_mode == 1:
+                widget.x = self.x + ((self.w - widget.w) // 2)
+            elif self.align_mode == 2:
+                widget.x = self.x + self.w - self.pad_px - widget.w - widget.mar_r
+            elif self.align_mode == 3:
+                widget.x = self.x + self.pad_px + widget.mar_l
+                widget.w = self.w - (self.pad_px * 2) - widget.mar_l - widget.mar_r
+            else:
+                widget.x = self.cur_x + widget.mar_l
+            widget.y = self.cur_y + widget.mar_t
+            widget.cur_x = widget.x + widget.pad_px
+            widget.cur_y = widget.y + widget.pad_px
+            self.cur_y = self.cur_y + widget.h + widget.mar_t + widget.mar_b + self.gap_px
+        widget._ox = self._ox
+        widget._oy = self._oy
+        return self
+
+    def draw(self):
+        return 1
+
+class Grid:
+    def __init__(self, cols=4, rows=4, gap_px=4, pad_px=4):
+        self.x = 0
+        self.y = 0
+        self.w = 320
+        self.h = 182
+        self.cols = cols
+        self.rows = rows
+        self.gap_px = gap_px
+        self.pad_px = pad_px
+        self.idx = 0
+        self.cur_x = pad_px
+        self.cur_y = pad_px
+        self.mar_t = 0
+        self.mar_b = 0
+        self.mar_l = 0
+        self.mar_r = 0
+        self.flex_grow = 0
+        self.col_span = 1
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+
+    def bounds(self, x, y, w, h):
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+        self.cur_x = x + self.pad_px
+        self.cur_y = y + self.pad_px
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def layout(self, x, y, w, h):
+        return self.bounds(x, y, w, h)
+
+    def pos(self, x, y):
+        self.x = x
+        self.y = y
+        self.cur_x = x + self.pad_px
+        self.cur_y = y + self.pad_px
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def translate(self, dx, dy):
+        self.x = self.x + dx
+        self.y = self.y + dy
+        self.cur_x = self.cur_x + dx
+        self.cur_y = self.cur_y + dy
+        return self
+
+    def size(self, w, h):
+        self.w = w
+        self.h = h
+        return self
+
+    def padding(self, p):
+        self.pad_px = p
+        return self
+
+    def margin(self, m):
+        self.mar_t = m
+        self.mar_b = m
+        self.mar_l = m
+        self.mar_r = m
+        return self
+
+    def gap(self, g):
+        self.gap_px = g
+        return self
+
+    def grow(self, weight=1):
+        self.flex_grow = weight
+        return self
+
+    def span(self, cols=1):
+        self.col_span = cols
+        return self
+
+    def align(self, a=0):
+        return self
+
+    def add(self, widget):
+        col = self.idx % self.cols
+        row = self.idx // self.cols
+        self.idx = self.idx + 1
+        cell_w = (self.w - self.pad_px * 2 - (self.cols - 1) * self.gap_px) // self.cols
+        cell_h = (self.h - self.pad_px * 2 - (self.rows - 1) * self.gap_px) // self.rows
+        widget.x = self.x + self.pad_px + col * (cell_w + self.gap_px) + widget.mar_l
+        widget.y = self.y + self.pad_px + row * (cell_h + self.gap_px) + widget.mar_t
+        widget.w = cell_w - widget.mar_l - widget.mar_r
+        widget.h = cell_h - widget.mar_t - widget.mar_b
+        widget.cur_x = widget.x + widget.pad_px
+        widget.cur_y = widget.y + widget.pad_px
+        widget._ox = self._ox
+        widget._oy = self._oy
+        return self
+
+    def place(self, col, row, col_span, row_span, widget):
+        cell_w = (self.w - self.pad_px * 2 - (self.cols - 1) * self.gap_px) // self.cols
+        cell_h = (self.h - self.pad_px * 2 - (self.rows - 1) * self.gap_px) // self.rows
+        widget.x = self.x + self.pad_px + col * (cell_w + self.gap_px) + widget.mar_l
+        widget.y = self.y + self.pad_px + row * (cell_h + self.gap_px) + widget.mar_t
+        widget.w = col_span * cell_w + (col_span - 1) * self.gap_px - widget.mar_l - widget.mar_r
+        widget.h = row_span * cell_h + (row_span - 1) * self.gap_px - widget.mar_t - widget.mar_b
+        widget.cur_x = widget.x + widget.pad_px
+        widget.cur_y = widget.y + widget.pad_px
+        widget._ox = self._ox
+        widget._oy = self._oy
+        return self
+
+    def draw(self):
+        return 1
+
+class Button:
+    def __init__(self, label="OK", w=0, h=0, face_col=7):
+        self.x = 0
+        self.y = 0
+        if w == 0:
+            self.w = len(label) * 8 + 12
+        else:
+            self.w = w
+        if h == 0:
+            self.h = 14
+        else:
+            self.h = h
+        self.label = label
+        self.text = ""
+        self.win_col = face_col
+        self.fg_col = color.BLACK
+        self.pad_px = 4
+        self.cur_x = 0
+        self.cur_y = 0
+        self.mar_t = 0
+        self.mar_b = 0
+        self.mar_l = 0
+        self.mar_r = 0
+        self.hotkey_ch = 0
+        self.flex_grow = 0
+        self.col_span = 1
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+
+    def padding(self, p):
+        self.pad_px = p
+        self.w = len(self.label) * 8 + p * 2
+        self.h = 8 + p * 2
+        return self
+
+    def padding_vh(self, v, h):
+        self.pad_px = h
+        self.w = len(self.label) * 8 + h * 2
+        self.h = 8 + v * 2
+        return self
+
+    def margin(self, m):
+        self.mar_t = m
+        self.mar_b = m
+        self.mar_l = m
+        self.mar_r = m
+        return self
+
+    def size(self, w, h):
+        self.w = w
+        self.h = h
+        return self
+
+    def pos(self, x, y):
+        self.x = x
+        self.y = y
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def translate(self, dx, dy):
+        self.x = self.x + dx
+        self.y = self.y + dy
+        return self
+
+    def bg(self, col):
+        self.win_col = col
+        return self
+
+    def fg(self, col):
+        self.fg_col = col
+        return self
+
+    def cls(self, name=""):
+        return self
+
+    def grow(self, weight=1):
+        self.flex_grow = weight
+        return self
+
+    def span(self, cols=1):
+        self.col_span = cols
+        return self
+
+    def hotkey(self, ch_str=""):
+        if len(ch_str) > 0:
+            self.hotkey_ch = ord(ch_str[0])
+        return self
+
+    def tooltip(self, text_str=""):
+        self.text = text_str
+        return self
+
+    def hovered(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        h = ui_widget_hovered(rx, ry, self.w, self.h)
+        if h == 1 and len(self.text) > 0:
+            ui_set_tooltip(self.text)
+        return h
+
+    def pressed(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_pressed(rx, ry, self.w, self.h)
+
+    def clicked(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_clicked(rx, ry, self.w, self.h, self.hotkey_ch)
+
+    def draw(self, pressed=0):
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        draw_Button(rx, ry, self.w, self.h, self.win_col, self.label, pressed)
+
+    def hit(self, mx, my):
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_hit_rect(mx, my, rx, ry, self.w, self.h)
+
+class Panel:
+    def __init__(self, w=120, h=40, bg_col=15, sunken=1):
+        self.x = 0
+        self.y = 0
+        self.w = w
+        self.h = h
+        self.bg_col = bg_col
+        self.sunken = sunken
+        self.pad_px = 4
+        self.gap_px = 4
+        self.cur_x = 4
+        self.cur_y = 4
+        self.mar_t = 0
+        self.mar_b = 0
+        self.mar_l = 0
+        self.mar_r = 0
+        self.hotkey_ch = 0
+        self.flex_grow = 0
+        self.col_span = 1
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+
+    def bounds(self, x, y, w, h):
+        self.x = x
+        self.y = y
+        self.w = w
+        self.h = h
+        self.cur_x = x + self.pad_px
+        self.cur_y = y + self.pad_px
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def layout(self, x, y, w, h):
+        return self.bounds(x, y, w, h)
+
+    def padding(self, p):
+        self.pad_px = p
+        self.cur_x = self.x + p
+        self.cur_y = self.y + p
+        return self
+
+    def padding_vh(self, v, h):
+        self.pad_px = h
+        self.cur_x = self.x + h
+        self.cur_y = self.y + v
+        return self
+
+    def gap(self, g):
+        self.gap_px = g
+        return self
+
+    def margin(self, m):
+        self.mar_t = m
+        self.mar_b = m
+        self.mar_l = m
+        self.mar_r = m
+        return self
+
+    def size(self, w, h):
+        self.w = w
+        self.h = h
+        return self
+
+    def pos(self, x, y):
+        self.x = x
+        self.y = y
+        self.cur_x = x + self.pad_px
+        self.cur_y = y + self.pad_px
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def translate(self, dx, dy):
+        self.x = self.x + dx
+        self.y = self.y + dy
+        self.cur_x = self.cur_x + dx
+        self.cur_y = self.cur_y + dy
+        return self
+
+    def bg(self, col):
+        self.bg_col = col
+        return self
+
+    def fg(self, col):
+        return self
+
+    def cls(self, name=""):
+        return self
+
+    def grow(self, weight=1):
+        self.flex_grow = weight
+        return self
+
+    def span(self, cols=1):
+        self.col_span = cols
+        return self
+
+    def align(self, a=0):
+        return self
+
+    def hotkey(self, ch_str=""):
+        if len(ch_str) > 0:
+            self.hotkey_ch = ord(ch_str[0])
+        return self
+
+    def tooltip(self, text_str=""):
+        return self
+
+    def add(self, widget):
+        if self.cur_x <= self.pad_px and self.x > 0:
+            self.cur_x = self.x + self.pad_px
+        if self.cur_y <= self.pad_px and self.y > 0:
+            self.cur_y = self.y + self.pad_px
+        widget.x = self.cur_x + widget.mar_l
+        widget.y = self.cur_y + widget.mar_t
+        widget.cur_x = widget.x + widget.pad_px
+        widget.cur_y = widget.y + widget.pad_px
+        widget._ox = self._ox
+        widget._oy = self._oy
+        self.cur_y = self.cur_y + widget.h + widget.mar_t + widget.mar_b + self.gap_px
+        return self
+
+    def hovered(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_hovered(rx, ry, self.w, self.h)
+
+    def pressed(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_pressed(rx, ry, self.w, self.h)
+
+    def clicked(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_clicked(rx, ry, self.w, self.h, self.hotkey_ch)
+
+    def draw(self):
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        draw_Beveled_Box(rx, ry, self.w, self.h, self.bg_col, self.sunken)
+
+    def contains(self, mx, my):
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_hit_rect(mx, my, rx, ry, self.w, self.h)
+
+class Label:
+    def __init__(self, text="", fg_col=0):
+        self.x = 0
+        self.y = 0
+        self.w = len(text) * 8
+        self.h = 10
+        self.text = text
+        self.fg_col = fg_col
+        self.pad_px = 0
+        self.cur_x = 0
+        self.cur_y = 0
+        self.mar_t = 0
+        self.mar_b = 0
+        self.mar_l = 0
+        self.mar_r = 0
+        self.hotkey_ch = 0
+        self.flex_grow = 0
+        self.col_span = 1
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+
+    def padding(self, p):
+        self.pad_px = p
+        return self
+
+    def padding_vh(self, v, h):
+        self.pad_px = h
+        return self
+
+    def margin(self, m):
+        self.mar_t = m
+        self.mar_b = m
+        self.mar_l = m
+        self.mar_r = m
+        return self
+
+    def size(self, w, h):
+        self.w = w
+        self.h = h
+        return self
+
+    def pos(self, x, y):
+        self.x = x
+        self.y = y
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def translate(self, dx, dy):
+        self.x = self.x + dx
+        self.y = self.y + dy
+        return self
+
+    def bg(self, col):
+        return self
+
+    def fg(self, col):
+        self.fg_col = col
+        return self
+
+    def cls(self, name=""):
+        return self
+
+    def grow(self, weight=1):
+        self.flex_grow = weight
+        return self
+
+    def span(self, cols=1):
+        self.col_span = cols
+        return self
+
+    def hotkey(self, ch_str=""):
+        if len(ch_str) > 0:
+            self.hotkey_ch = ord(ch_str[0])
+        return self
+
+    def tooltip(self, text_str=""):
+        return self
+
+    def hovered(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_hovered(rx, ry, self.w, self.h)
+
+    def pressed(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_pressed(rx, ry, self.w, self.h)
+
+    def clicked(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_clicked(rx, ry, self.w, self.h, self.hotkey_ch)
+
+    def draw(self):
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        vga.draw_text(rx + self.pad_px, ry + self.pad_px, self.text, self.fg_col)
+
+    def draw_text(self, txt=""):
+        self.text = txt
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        vga.draw_text(rx + self.pad_px, ry + self.pad_px, txt, self.fg_col)
+
+class ProgressBar:
+    def __init__(self, w=140, h=10, bar_col=1):
+        self.x = 0
+        self.y = 0
+        self.w = w
+        self.h = h
+        self.acc_col = bar_col
+        self.pad_px = 0
+        self.cur_x = 0
+        self.cur_y = 0
+        self.mar_t = 0
+        self.mar_b = 0
+        self.mar_l = 0
+        self.mar_r = 0
+        self.hotkey_ch = 0
+        self.flex_grow = 0
+        self.col_span = 1
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+
+    def padding(self, p):
+        self.pad_px = p
+        return self
+
+    def padding_vh(self, v, h):
+        self.pad_px = h
+        return self
+
+    def margin(self, m):
+        self.mar_t = m
+        self.mar_b = m
+        self.mar_l = m
+        self.mar_r = m
+        return self
+
+    def size(self, w, h):
+        self.w = w
+        self.h = h
+        return self
+
+    def pos(self, x, y):
+        self.x = x
+        self.y = y
+        self._ox = wm_get_off_x()
+        self._oy = wm_get_off_y()
+        return self
+
+    def translate(self, dx, dy):
+        self.x = self.x + dx
+        self.y = self.y + dy
+        return self
+
+    def bg(self, col):
+        self.acc_col = col
+        return self
+
+    def fg(self, col):
+        self.acc_col = col
+        return self
+
+    def cls(self, name=""):
+        return self
+
+    def grow(self, weight=1):
+        self.flex_grow = weight
+        return self
+
+    def span(self, cols=1):
+        self.col_span = cols
+        return self
+
+    def hotkey(self, ch_str=""):
+        if len(ch_str) > 0:
+            self.hotkey_ch = ord(ch_str[0])
+        return self
+
+    def tooltip(self, text_str=""):
+        return self
+
+    def hovered(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_hovered(rx, ry, self.w, self.h)
+
+    def pressed(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_pressed(rx, ry, self.w, self.h)
+
+    def clicked(self) -> int:
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        return ui_widget_clicked(rx, ry, self.w, self.h, self.hotkey_ch)
+
+    def draw(self, val, max_val):
+        if wm_is_minimized() == 1:
+            return 0
+        rx = self.x + (wm_get_off_x() - self._ox)
+        ry = self.y + (wm_get_off_y() - self._oy)
+        ui_progress_bar(rx, ry, self.w, self.h, val, max_val, self.acc_col)
+
+class Taskbar:
+    def __init__(self, y=182, h=18, bg_col=7):
+        self.x = 0
+        self.y = y
+        self.w = 320
+        self.h = h
+        self.bg_col = bg_col
+
+    def draw(self, start_pressed=0, status_text="Kernel v5.0", clock_text="00:00:00"):
+        st = status_text
+        if len(st) > 20:
+            st = st[:20]
+        ck = clock_text
+        if len(ck) > 8:
+            ck = ck[:8]
+        draw_Beveled_Box(0, self.y, 320, self.h, self.bg_col, 0)
+        draw_Button(2, self.y + 2, 60, self.h - 4, self.bg_col, "LamaOS", start_pressed)
+        draw_Beveled_Box(64, self.y + 2, 174, self.h - 4, self.bg_col, 1)
+        vga.draw_text(70, self.y + 5, st, color.BLACK)
+        draw_Beveled_Box(240, self.y + 2, 78, self.h - 4, self.bg_col, 1)
+        vga.draw_text(247, self.y + 5, ck, color.BLUE)
+
+    def repaint_clock(self, clock_text="00:00:00"):
+        ck = clock_text
+        if len(ck) > 8:
+            ck = ck[:8]
+        fill_rect(241, self.y + 3, 76, self.h - 6, self.bg_col)
+        vga.draw_text(247, self.y + 5, ck, color.BLUE)
+
+    def hit_start(self, mx, my):
+        return ui_hit_rect(mx, my, 2, self.y + 2, 60, self.h - 4)
+
+class DesktopIcon:
+    def __init__(self, icon_id=0, label="App", x=0, y=0):
+        self.x = x
+        self.y = y
+        self.w = 44
+        self.h = 38
+        self.icon_id = icon_id
+        self.label = label
+        self.text = ""
+        self.pad_px = 0
+        self.cur_x = 0
+        self.cur_y = 0
+        self.mar_t = 0
+        self.mar_b = 0
+        self.mar_l = 0
+        self.mar_r = 0
+        self.hotkey_ch = 0
+        self.flex_grow = 0
+        self.col_span = 1
+
+    def pos(self, x, y):
+        self.x = x
+        self.y = y
+        return self
+
+    def padding(self, p):
+        self.pad_px = p
+        return self
+
+    def padding_vh(self, v, h):
+        self.pad_px = h
+        return self
+
+    def margin(self, m):
+        self.mar_t = m
+        self.mar_b = m
+        self.mar_l = m
+        self.mar_r = m
+        return self
+
+    def size(self, w, h):
+        self.w = w
+        self.h = h
+        return self
+
+    def bg(self, col):
+        return self
+
+    def fg(self, col):
+        return self
+
+    def cls(self, name=""):
+        return self
+
+    def grow(self, weight=1):
+        self.flex_grow = weight
+        return self
+
+    def span(self, cols=1):
+        self.col_span = cols
+        return self
+
+    def hotkey(self, ch_str=""):
+        if len(ch_str) > 0:
+            self.hotkey_ch = ord(ch_str[0])
+        return self
+
+    def tooltip(self, text_str=""):
+        self.text = text_str
+        return self
+
+    def hovered(self) -> int:
+        h = ui_widget_hovered(self.x - 4, self.y, self.w, self.h)
+        if h == 1 and len(self.text) > 0:
+            ui_set_tooltip(self.text)
+        return h
+
+    def pressed(self) -> int:
+        return ui_widget_pressed(self.x - 4, self.y, self.w, self.h)
+
+    def clicked(self) -> int:
+        return ui_widget_clicked(self.x - 4, self.y, self.w, self.h, self.hotkey_ch)
+
+    def draw(self):
+        gfx_desktop_icon(self.x, self.y, self.icon_id, self.label)
+
+    def hit(self, mx, my):
+        return ui_hit_rect(mx, my, self.x - 4, self.y, self.w, self.h)

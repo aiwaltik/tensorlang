@@ -1,0 +1,33 @@
+import cpu
+import cmos
+
+
+def rtc_hours():
+    return cmos.hours()
+
+
+def rtc_minutes():
+    return cmos.minutes()
+
+
+def rtc_seconds():
+    return cmos.seconds()
+
+
+def rtc_packed_time():
+    return cpu.hl(cmos.hours(), cmos.minutes())
+
+
+def rtc_packed_date():
+    return cpu.hl(cmos.month(), cmos.day())
+
+
+def rtc_year():
+    y = cmos.year()
+    if y < 100:
+        return 2000 + y
+    return y
+
+
+def rtc_total_ram_kb():
+    return cmos.base_mem_kb() + cmos.ext_mem_kb()

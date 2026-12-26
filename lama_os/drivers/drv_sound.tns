@@ -1,0 +1,13 @@
+import speaker
+
+
+def sound_beep(freq, dur):
+    speaker.beep(freq, dur)
+
+
+def sound_ok():
+    speaker.beep(880, 1)
+
+
+def sound_error():
+    speaker.beep(220, 2)

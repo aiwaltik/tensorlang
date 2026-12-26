@@ -1,0 +1,27 @@
+# ==============================================================================
+# gameplay/barter.tns - Caravan trader barter logic
+# ==============================================================================
+from core.cfg import ITEM_STIM, ITEM_AMMO9
+from core.state import set_log, beep
+from gameplay.rpg import rpg_buy_item, rpg_sell_stimpak
+
+
+def handle_barter_action(idx: int):
+    if idx == 1:
+        if rpg_buy_item(ITEM_STIM, 1, 30) == 1:
+            set_log("КУПЛЕНО: СТИМПАК (-30 ЖЕТ.)")
+            beep(820, 2)
+        else:
+            set_log("НЕ ХВАТАЕТ ЖЕТОНОВ (НУЖНО 30)!")
+    elif idx == 2:
+        if rpg_buy_item(ITEM_AMMO9, 12, 20) == 1:
+            set_log("КУПЛЕНО: ПАТРОНЫ 9ММ x12 (-20 ЖЕТ.)")
+            beep(820, 2)
+        else:
+            set_log("НЕ ХВАТАЕТ ЖЕТОНОВ (НУЖНО 20)!")
+    elif idx == 3:
+        if rpg_sell_stimpak() == 1:
+            set_log("ПРОДАНО: СТИМПАК (+15 ЖЕТ.)")
+            beep(720, 2)
+        else:
+            set_log("НЕТ СТИМПАКОВ ДЛЯ ПРОДАЖИ!")

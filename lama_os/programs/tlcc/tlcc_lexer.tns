@@ -1,0 +1,383 @@
+# ==============================================================================
+# LamaOS TLCC v5.0 - Dict-Free Lexical & Structural Parser (tlcc_lexer.tns)
+# ==============================================================================
+import cpu
+
+g_assign_aug = 0
+g_cond_op = 0
+g_cond_lhs = ""
+g_cond_rhs = ""
+
+
+def get_assign_aug() -> int:
+    return g_assign_aug
+
+
+def get_cond_op() -> int:
+    return g_cond_op
+
+
+def get_cond_lhs() -> str:
+    return g_cond_lhs
+
+
+def get_cond_rhs() -> str:
+    return g_cond_rhs
+
+
+def is_ws(c: int) -> int:
+    if c == 32 or c == 9 or c == 13 or c == 10:
+        return 1
+    return 0
+
+
+def is_alpha(c: int) -> int:
+    if (65 <= c <= 90) or (97 <= c <= 122) or c == 95:
+        return 1
+    return 0
+
+
+def is_alnum(c: int) -> int:
+    if is_alpha(c) == 1 or (48 <= c <= 57):
+        return 1
+    return 0
+
+
+def trim_str(s: str) -> str:
+    n = len(s)
+    a = 0
+    while a < n and is_ws(ord(s[a])) == 1:
+        a = a + 1
+    b = n
+    while b > a and is_ws(ord(s[b - 1])) == 1:
+        b = b - 1
+    if a == 0 and b == n:
+        return s
+    if a >= b:
+        return ""
+    return s[a:b]
+
+
+def count_indent(raw_line: str) -> int:
+    n = len(raw_line)
+    col = 0
+    i = 0
+    while i < n:
+        c = ord(raw_line[i])
+        if c == 32:
+            col = col + 1
+        elif c == 9:
+            col = col + 4
+        else:
+            break
+        i = i + 1
+    return col
+
+
+def strip_comment(raw_line: str) -> str:
+    n = len(raw_line)
+    in_q = 0
+    i = 0
+    while i < n:
+        c = ord(raw_line[i])
+        if in_q != 0:
+            if c == 92 and i + 1 < n:
+                i = i + 2
+            else:
+                if c == in_q:
+                    in_q = 0
+                i = i + 1
+        else:
+            if c == 34 or c == 39:
+                in_q = c
+                i = i + 1
+            elif c == 35:
+                return trim_str(raw_line[:i])
+            else:
+                i = i + 1
+    return trim_str(raw_line)
+
+
+def find_top_comma(s: str, start_idx: int) -> int:
+    n = len(s)
+    in_q = 0
+    depth = 0
+    i = start_idx
+    while i < n:
+        c = ord(s[i])
+        if in_q != 0:
+            if c == 92 and i + 1 < n:
+                i = i + 2
+            else:
+                if c == in_q:
+                    in_q = 0
+                i = i + 1
+        else:
+            if c == 34 or c == 39:
+                in_q = c
+            elif c == 40 or c == 91:
+                depth = depth + 1
+            elif (c == 41 or c == 93) and depth > 0:
+                depth = depth - 1
+            elif c == 44 and depth == 0:
+                return i
+            i = i + 1
+    return -1
+
+
+def count_top_args(inner: str) -> int:
+    t = trim_str(inner)
+    if len(t) == 0:
+        return 0
+    cnt = 1
+    pos = 0
+    while 1:
+        c_pos = find_top_comma(t, pos)
+        if c_pos < 0:
+            return cnt
+        cnt = cnt + 1
+        pos = c_pos + 1
+
+
+def split_arg(inner: str, idx: int) -> str:
+    t = trim_str(inner)
+    if len(t) == 0:
+        return "0"
+    cur = 0
+    pos = 0
+    n = len(t)
+    while pos <= n:
+        c_pos = find_top_comma(t, pos)
+        if c_pos < 0:
+            c_pos = n
+        if cur == idx:
+            res = trim_str(t[pos:c_pos])
+            if len(res) == 0:
+                return "0"
+            return res
+        cur = cur + 1
+        pos = c_pos + 1
+    return "0"
+
+
+def is_pure_quoted_str(s: str) -> int:
+    t = trim_str(s)
+    n = len(t)
+    if n < 2:
+        return 0
+    q = ord(t[0])
+    if q != 34 and q != 39:
+        return 0
+    if ord(t[n - 1]) != q:
+        return 0
+    i = 1
+    while i < n - 1:
+        c = ord(t[i])
+        if c == 92 and i + 1 < n - 1:
+            i = i + 2
+        elif c == q:
+            return 0
+        else:
+            i = i + 1
+    return 1
+
+
+def extract_quoted_str(s: str) -> str:
+    t = trim_str(s)
+    n = len(t)
+    if n >= 2:
+        q = ord(t[0])
+        if (q == 34 or q == 39) and ord(t[n - 1]) == q:
+            return t[1:n - 1]
+    return t
+
+
+def extract_call_name(clean_line: str) -> str:
+    lp = clean_line.find("(")
+    if lp <= 0:
+        return ""
+    return trim_str(clean_line[:lp])
+
+
+def extract_call_inner(clean_line: str) -> str:
+    lp = clean_line.find("(")
+    rp = clean_line.rfind(")")
+    if lp >= 0 and rp > lp:
+        return trim_str(clean_line[lp + 1:rp])
+    return ""
+
+
+def strip_colon_header(clean_line: str, kw_len: int) -> str:
+    body = trim_str(clean_line[kw_len:])
+    if len(body) > 0 and ord(body[len(body) - 1]) == 58:
+        body = trim_str(body[:len(body) - 1])
+    return body
+
+
+def find_assign_eq(clean_line: str) -> int:
+    global g_assign_aug
+    g_assign_aug = 0
+    n = len(clean_line)
+    in_q = 0
+    depth = 0
+    i = 0
+    while i < n:
+        c = ord(clean_line[i])
+        if in_q != 0:
+            if c == 92 and i + 1 < n:
+                i = i + 2
+            else:
+                if c == in_q:
+                    in_q = 0
+                i = i + 1
+        else:
+            if c == 34 or c == 39:
+                in_q = c
+            elif c == 40 or c == 91:
+                depth = depth + 1
+            elif (c == 41 or c == 93) and depth > 0:
+                depth = depth - 1
+            elif c == 61 and depth == 0:
+                nxt = 0
+                if i + 1 < n:
+                    nxt = ord(clean_line[i + 1])
+                prv = 0
+                if i > 0:
+                    prv = ord(clean_line[i - 1])
+                if nxt == 61 or prv == 33 or prv == 60 or prv == 62:
+                    i = i + 1
+                else:
+                    if prv == 43:
+                        g_assign_aug = 1
+                        return i - 1
+                    if prv == 45:
+                        g_assign_aug = 2
+                        return i - 1
+                    if prv == 42:
+                        g_assign_aug = 3
+                        return i - 1
+                    if prv == 38:
+                        g_assign_aug = 4
+                        return i - 1
+                    if prv == 124:
+                        g_assign_aug = 5
+                        return i - 1
+                    if prv == 94:
+                        g_assign_aug = 6
+                        return i - 1
+                    return i
+            i = i + 1
+    return -1
+
+
+def parse_condition_parts(cond_raw: str):
+    global g_cond_op, g_cond_lhs, g_cond_rhs
+    s = trim_str(cond_raw)
+    n = len(s)
+    g_cond_op = 0
+    g_cond_lhs = s
+    g_cond_rhs = "0"
+    in_q = 0
+    depth = 0
+    i = 0
+    while i < n:
+        c = ord(s[i])
+        if in_q != 0:
+            if c == 92 and i + 1 < n:
+                i = i + 2
+            else:
+                if c == in_q:
+                    in_q = 0
+                i = i + 1
+        else:
+            if c == 34 or c == 39:
+                in_q = c
+                i = i + 1
+            elif c == 40 or c == 91:
+                depth = depth + 1
+                i = i + 1
+            elif (c == 41 or c == 93) and depth > 0:
+                depth = depth - 1
+                i = i + 1
+            elif depth == 0:
+                nxt = 0
+                if i + 1 < n:
+                    nxt = ord(s[i + 1])
+                if c == 61 and nxt == 61:
+                    g_cond_op = 1
+                    g_cond_lhs = trim_str(s[:i])
+                    g_cond_rhs = trim_str(s[i + 2:])
+                    return
+                if c == 33 and nxt == 61:
+                    g_cond_op = 2
+                    g_cond_lhs = trim_str(s[:i])
+                    g_cond_rhs = trim_str(s[i + 2:])
+                    return
+                if c == 60 and nxt == 61:
+                    g_cond_op = 4
+                    g_cond_lhs = trim_str(s[:i])
+                    g_cond_rhs = trim_str(s[i + 2:])
+                    return
+                if c == 62 and nxt == 61:
+                    g_cond_op = 6
+                    g_cond_lhs = trim_str(s[:i])
+                    g_cond_rhs = trim_str(s[i + 2:])
+                    return
+                if c == 60 and nxt != 60:
+                    g_cond_op = 3
+                    g_cond_lhs = trim_str(s[:i])
+                    g_cond_rhs = trim_str(s[i + 1:])
+                    return
+                if c == 62 and nxt != 62:
+                    g_cond_op = 5
+                    g_cond_lhs = trim_str(s[:i])
+                    g_cond_rhs = trim_str(s[i + 1:])
+                    return
+                i = i + 1
+            else:
+                i = i + 1
+
+
+def has_word_prefix(s: str, kw: str) -> int:
+    klen = len(kw)
+    if len(s) < klen:
+        return 0
+    i = 0
+    while i < klen:
+        if ord(s[i]) != ord(kw[i]):
+            return 0
+        i = i + 1
+    if len(s) == klen:
+        return 1
+    nxt = ord(s[klen])
+    if is_ws(nxt) == 1 or nxt == 40 or nxt == 58:
+        return 1
+    return 0
+
+
+def classify_stmt(clean_line: str) -> int:
+    if len(clean_line) == 0:
+        return 0
+    if clean_line == "pass" or has_word_prefix(clean_line, "import") == 1 or has_word_prefix(clean_line, "from") == 1:
+        return 0
+    if has_word_prefix(clean_line, "def") == 1:
+        return 1
+    if has_word_prefix(clean_line, "if") == 1:
+        return 2
+    if has_word_prefix(clean_line, "elif") == 1:
+        return 3
+    if has_word_prefix(clean_line, "else") == 1:
+        return 4
+    if has_word_prefix(clean_line, "while") == 1:
+        return 5
+    if clean_line == "ret" or has_word_prefix(clean_line, "return") == 1:
+        return 6
+    if clean_line == "break":
+        return 7
+    if clean_line == "continue":
+        return 8
+    if find_assign_eq(clean_line) > 0:
+        return 9
+    if clean_line.find("(") > 0 and ord(clean_line[len(clean_line) - 1]) == 41:
+        return 10
+    return 0

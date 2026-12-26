@@ -1,0 +1,109 @@
+# TensorLang Standard Library - Serial UART 16550 Driver (COM1)
+# Pure TensorLang hardware abstraction using cpu and mem modules
+
+import cpu
+import mem
+
+COM1 = 0x3F8
+
+# Инициализирует последовательный порт COM1 (UART 16550, базовый порт 0x3F8) в режиме 8N1 с буфером FIFO.
+# Параметры:
+#   - divisor: int = 1: Делитель частоты бод-генератора (1 — 115200 бод, 3 — 38400 бод, 12 — 9600 бод).
+# Пример:
+#   serial.init()
+def init(divisor=1):
+    cpu.outb(0x3F9, 0x00)
+    cpu.outb(0x3FB, 0x80)
+    cpu.outb(0x3F8, cpu.lo(divisor))
+    cpu.outb(0x3F9, cpu.hi(divisor))
+    cpu.outb(0x3FB, 0x03)
+    cpu.outb(0x3FA, 0xC7)
+    cpu.outb(0x3FC, 0x0B)
+
+# Проверяет, есть ли принятый байт в буфере приёмника UART COM1 (бит 0 регистра LSR 0x3FD).
+# Возвращает: int — 1, если байт готов к чтению, иначе 0.
+# Пример:
+#   if serial.can_read() != 0:
+#       b = serial.read_byte()
+def can_read():
+    return cpu.inb(0x3FD) & 1
+
+# Проверяет, свободен ли буфер передатчика UART COM1 (бит 5 регистра LSR 0x3FD).
+# Возвращает: int — ненулевое значение (0x20), если порт готов к отправке байта, иначе 0.
+# Пример:
+#   if serial.can_write() != 0:
+#       serial.write_byte(65)
+def can_write():
+    return cpu.inb(0x3FD) & 0x20
+
+# Блокирующее чтение одного байта из последовательного порта COM1 (0x3F8).
+# Возвращает: int — принятый байт (0..255).
+# Пример:
+#   b = serial.read_byte()
+def read_byte():
+    while (cpu.inb(0x3FD) & 1) == 0:
+        cpu.pause()
+    return cpu.inb(0x3F8)
+
+# Блокирующая отправка одного байта b в последовательный порт COM1 (0x3F8).
+# Параметры:
+#   - b: int: Отправляемый байт или ASCII-код символа (0..255).
+# Пример:
+#   serial.write_byte(65)
+def write_byte(b):
+    while (cpu.inb(0x3FD) & 0x20) == 0:
+        cpu.pause()
+    cpu.outb(0x3F8, b)
+
+# Отправляет нуль-терминированную строку s в порт COM1 (для вывода отладочных логов в терминал QEMU -serial stdio).
+# Параметры:
+#   - s: str: Строка для отправки в COM1.
+# Пример:
+#   serial.write_str("[SERIAL] Booting...")
+def write_str(s):
+    ptr = mem.addr(s)
+    seg = cpu.ds()
+    i = 0
+    while True:
+        b = mem.read8(seg, ptr + i)
+        if b == 0:
+            break
+        write_byte(b)
+        i = i + 1
+
+# Отправляет строку s в порт COM1 с автоматическим переводом строки CRLF (13, 10).
+# Параметры:
+#   - s: str: Строка лога для вывода.
+# Пример:
+#   serial.log_line("[KERNEL] Initialization complete")
+def log_line(s):
+    write_str(s)
+    write_byte(13)
+    write_byte(10)
+
+# Выводит 8-битное число val в порт COM1 в виде двух шестнадцатеричных цифр (00..FF).
+# Параметры:
+#   - val: int: 8-битное значение (0..255).
+# Пример:
+#   serial.write_hex8(0x5A)
+def write_hex8(val):
+    v = val & 0xFF
+    hi_nib = cpu.shr(v, 4) & 0x0F
+    if hi_nib < 10:
+        write_byte(48 + hi_nib)
+    else:
+        write_byte(55 + hi_nib)
+    lo_nib = v & 0x0F
+    if lo_nib < 10:
+        write_byte(48 + lo_nib)
+    else:
+        write_byte(55 + lo_nib)
+
+# Выводит 16-битное слово val в порт COM1 в виде четырёх шестнадцатеричных цифр (0000..FFFF).
+# Параметры:
+#   - val: int: 16-битное слово (например, сегмент или смещение).
+# Пример:
+#   serial.write_hex16(0x7C00)
+def write_hex16(val):
+    write_hex8(cpu.hi(val))
+    write_hex8(cpu.lo(val))

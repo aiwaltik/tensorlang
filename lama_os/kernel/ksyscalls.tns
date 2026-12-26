@@ -1,0 +1,300 @@
+# ==============================================================================
+# LamaOS Kernel v5.0 - Software Interrupt INT 0x80 Syscall Dispatcher (0..48)
+# ==============================================================================
+
+import cpu
+import mem
+import irq
+import bios
+import kmcb
+import kmemory
+import ktasks
+import kproc
+import kovl
+import drivers
+import fs
+import kenv
+import kipc
+from kcb import (
+    KDATA_SEG, KCB_VER, KCB_TICKS_LO, KCB_TICKS_HI, KCB_SYSCALLS,
+    KCB_DRV_MASK, KCB_NIC_STATUS, KCB_SOUND_MUTE, KCB_ACTIVE_PID,
+    KCB_CLIP_LEN, KCB_KLOG_LEN, KCB_ACTIVE_DESKTOP,
+    KOFF_TIMERS, KOFF_TOAST, KOFF_CLIP_BUF, KOFF_VDESKTOPS
+)
+
+@irq.handler(0x80)
+def syscall_isr(sys_num, arg1, arg2, arg3):
+    sc = mem.read16(KDATA_SEG, KCB_SYSCALLS) + 1
+    mem.write16(KDATA_SEG, KCB_SYSCALLS, sc)
+
+    c_ds = irq.caller_ds()
+    ret_val = 0xFFFF
+
+    if sys_num == 0:
+        ret_val = mem.read16(KDATA_SEG, KCB_VER)
+    elif sys_num == 1:
+        ret_val = mem.read16(KDATA_SEG, KCB_TICKS_LO)
+    elif sys_num == 2:
+        ret_val = sc
+    elif sys_num == 3:
+        ret_val = kmemory.kheap_alloc(arg1)
+    elif sys_num == 4:
+        ret_val = kmemory.kheap_free()
+    elif sys_num == 5:
+        ret_val = kmemory.kheap_used()
+    elif sys_num == 6:
+        ret_val = drivers.serial_log_far(c_ds, arg1)
+    elif sys_num == 7:
+        if mem.read16(KDATA_SEG, KCB_SOUND_MUTE) == 0:
+            drivers.sound_beep(arg1, arg2)
+        ret_val = 1
+    elif sys_num == 8:
+        if arg1 == 1:
+            bios.warm_reboot()
+        elif arg1 == 2:
+            bios.apm_shutdown()
+        ret_val = 0
+    elif sys_num == 9:
+        ret_val = ktasks.ktask_step_cooperative(arg1)
+    elif sys_num == 10:
+        ret_val = fs.kfs_exists(c_ds, arg1)
+    elif sys_num == 11:
+        ret_val = fs.kfs_size(c_ds, arg1)
+    elif sys_num == 12:
+        ret_val = fs.kfs_read(c_ds, arg1, c_ds, arg2, arg3)
+    elif sys_num == 13:
+        ret_val = fs.kfs_write(c_ds, arg1, c_ds, arg2, arg3)
+    elif sys_num == 14:
+        ret_val = fs.kfs_delete(c_ds, arg1)
+    elif sys_num == 15:
+        if arg2 == 0:
+            ret_val = fs.kfs_count()
+        elif arg3 == 1:
+            ret_val = fs.kfs_get_entry_attr(arg1, c_ds, arg2)
+        else:
+            ret_val = fs.kfs_get_entry(arg1, c_ds, arg2)
+    elif sys_num == 16:
+        clen = mem.copy_str(KDATA_SEG, KOFF_CLIP_BUF, c_ds, arg1, 500)
+        mem.write16(KDATA_SEG, KCB_CLIP_LEN, clen)
+        ret_val = clen
+    elif sys_num == 17:
+        if arg1 == 0:
+            ret_val = mem.read16(KDATA_SEG, KCB_CLIP_LEN)
+        else:
+            max_c = arg2
+            if max_c == 0 or max_c > 500:
+                max_c = 500
+            ret_val = mem.copy_str(c_ds, arg1, KDATA_SEG, KOFF_CLIP_BUF, max_c)
+    elif sys_num == 18:
+        if arg1 == 0:
+            ret_val = drivers.rtc_packed_time()
+        elif arg1 == 1:
+            ret_val = drivers.rtc_packed_date()
+        elif arg1 == 2:
+            ret_val = drivers.rtc_total_ram_kb()
+        elif arg1 == 3:
+            ret_val = drivers.rtc_year()
+        else:
+            ret_val = 0
+    elif sys_num == 19:
+        if arg1 == 1:
+            ret_val = mem.read16(KDATA_SEG, KCB_NIC_STATUS)
+        else:
+            ret_val = mem.read16(KDATA_SEG, KCB_DRV_MASK)
+    elif sys_num == 20:
+        ret_val = fs.kfs_load_seg(c_ds, arg1, arg2)
+    elif sys_num == 21:
+        ret_val = fs.kfs_rename(c_ds, arg1, c_ds, arg2)
+    elif sys_num == 22:
+        ret_val = ktasks.ktask_ctl(arg1, arg2)
+    elif sys_num == 23:
+        if arg1 == 0:
+            ret_val = mem.read16(KDATA_SEG, KCB_KLOG_LEN)
+        else:
+            ret_val = drivers.klog_read_far(c_ds, arg1, arg2)
+    elif sys_num == 24:
+        if arg3 == 0:
+            ret_val = kenv.kenv_get(c_ds, arg1, c_ds, arg2)
+        elif arg3 == 1:
+            ret_val = kenv.kenv_set(c_ds, arg1, c_ds, arg2)
+        elif arg3 == 3:
+            ret_val = kenv.kenv_unset(c_ds, arg1)
+        else:
+            ret_val = kenv.kenv_get_kv(arg1, c_ds, arg2)
+    elif sys_num == 25:
+        if arg3 == 0:
+            ret_val = kipc.kipc_send(arg1, c_ds, arg2)
+        elif arg3 == 1:
+            ret_val = kipc.kipc_recv(arg1, c_ds, arg2)
+        elif arg3 == 2:
+            ret_val = kipc.kipc_stat(arg1)
+        else:
+            ret_val = kipc.kipc_clear(arg1)
+    elif sys_num == 26:
+        if arg1 == 0:
+            ret_val = 0x1320
+        elif arg1 == 1:
+            ret_val = drivers.video_step_frame()
+        elif arg1 == 2:
+            ret_val = drivers.video_get_frames()
+        elif arg1 == 4:
+            ret_val = drivers.video_reload_font()
+        else:
+            ret_val = drivers.video_set_palette(arg2, arg3)
+    elif sys_num == 27:
+        if arg3 == 0:
+            if mem.read16(KDATA_SEG, KCB_SOUND_MUTE) == 0:
+                drivers.sound_beep(arg1, arg2)
+                ret_val = 1
+            else:
+                ret_val = 0
+        elif arg3 == 1:
+            mval = arg1 & 1
+            mem.write16(KDATA_SEG, KCB_SOUND_MUTE, mval)
+            ret_val = mval
+        else:
+            ret_val = mem.read16(KDATA_SEG, KCB_SOUND_MUTE)
+    elif sys_num == 28:
+        slot = arg1 & 7
+        base = KOFF_TIMERS + slot * 16
+        now = mem.read16(KDATA_SEG, KCB_TICKS_LO)
+        if arg3 == 0:
+            mem.write16(KDATA_SEG, base, 1)
+            mem.write16(KDATA_SEG, base + 2, arg2)
+            mem.write16(KDATA_SEG, base + 4, now + arg2)
+            ret_val = 1
+        elif arg3 == 1:
+            if mem.read16(KDATA_SEG, base) == 1 and cpu.uge(now - mem.read16(KDATA_SEG, base + 4), 0) and cpu.ult(now - mem.read16(KDATA_SEG, base + 4), 0x8000):
+                mem.write16(KDATA_SEG, base + 4, now + mem.read16(KDATA_SEG, base + 2))
+                ret_val = 1
+            else:
+                ret_val = 0
+        else:
+            mem.write16(KDATA_SEG, base, 0)
+            ret_val = 0
+    elif sys_num == 29:
+        slot = arg1 & 3
+        base = KOFF_VDESKTOPS + slot * 32
+        if arg3 == 0:
+            mem.write16(KDATA_SEG, base, 1)
+            mem.write16(KDATA_SEG, base + 2, arg2)
+            ret_val = slot
+        elif arg3 == 1:
+            mem.write16(KDATA_SEG, KCB_ACTIVE_DESKTOP, slot)
+            ret_val = slot
+        else:
+            ret_val = mem.read16(KDATA_SEG, base + 2)
+    elif sys_num == 30:
+        now = mem.read16(KDATA_SEG, KCB_TICKS_LO)
+        if arg3 == 0:
+            mem.write16(KDATA_SEG, KOFF_TOAST, 1)
+            mem.write16(KDATA_SEG, KOFF_TOAST + 2, now + 45)
+            mem.write16(KDATA_SEG, KOFF_TOAST + 4, arg2 & 3)
+            mem.copy_str(KDATA_SEG, KOFF_TOAST + 8, c_ds, arg1, 54)
+            ret_val = 1
+        elif arg3 == 1:
+            if mem.read16(KDATA_SEG, KOFF_TOAST) == 1:
+                exp = mem.read16(KDATA_SEG, KOFF_TOAST + 2)
+                if cpu.ult(now - exp, 0x8000) and now != exp:
+                    mem.write16(KDATA_SEG, KOFF_TOAST, 0)
+                    ret_val = 0
+                else:
+                    if arg1 != 0:
+                        mem.copy_str(c_ds, arg1, KDATA_SEG, KOFF_TOAST + 8, 54)
+                    ret_val = 1 + cpu.shl(mem.read16(KDATA_SEG, KOFF_TOAST + 4), 8)
+            else:
+                ret_val = 0
+        else:
+            mem.write16(KDATA_SEG, KOFF_TOAST, 0)
+            ret_val = 0
+
+    # ---- LamaOS v5.0 Extended Syscalls (31..48) ----
+    elif sys_num == 31:
+        owner = arg3
+        if owner == 0:
+            owner = mem.read16(KDATA_SEG, KCB_ACTIVE_PID)
+            if owner == 0:
+                owner = 1
+        nseg = c_ds
+        if arg2 == 0:
+            nseg = 0
+        ret_val = kmcb.mcb_alloc(arg1, owner, nseg, arg2)
+    elif sys_num == 32:
+        ret_val = kmcb.mcb_free(arg1)
+    elif sys_num == 33:
+        ret_val = kproc.kproc_exec(c_ds, arg1, c_ds, arg2)
+    elif sys_num == 34:
+        lo = mem.read16(KDATA_SEG, KCB_TICKS_LO)
+        hi = mem.read16(KDATA_SEG, KCB_TICKS_HI)
+        if arg1 != 0:
+            mem.write16(c_ds, arg1, lo)
+            mem.write16(c_ds, arg1 + 2, hi)
+        irq.set_return_regs(lo, hi, 0, 0)
+        return 0
+    elif sys_num == 35:
+        pid = mem.read16(KDATA_SEG, KCB_ACTIVE_PID)
+        ret_val = fs.vfs_open(c_ds, arg1, arg2, pid)
+    elif sys_num == 36:
+        if arg3 == 0xFFFF:
+            fseg = mem.read16(c_ds, arg2)
+            foff = mem.read16(c_ds, arg2 + 2)
+            fcnt = mem.read16(c_ds, arg2 + 4)
+            ret_val = fs.vfs_read(arg1, fseg, foff, fcnt)
+        else:
+            ret_val = fs.vfs_read(arg1, c_ds, arg2, arg3)
+    elif sys_num == 37:
+        if arg3 == 0xFFFF:
+            fseg = mem.read16(c_ds, arg2)
+            foff = mem.read16(c_ds, arg2 + 2)
+            fcnt = mem.read16(c_ds, arg2 + 4)
+            ret_val = fs.vfs_write(arg1, fseg, foff, fcnt)
+        else:
+            ret_val = fs.vfs_write(arg1, c_ds, arg2, arg3)
+    elif sys_num == 38:
+        whence = cpu.shr(arg3, 12) & 3
+        pos_hi = arg3 & 0x0FFF
+        ret_val = fs.vfs_seek(arg1, arg2, pos_hi, whence)
+    elif sys_num == 39:
+        ret_val = fs.vfs_close(arg1)
+    elif sys_num == 40:
+        ret_val = fs.kfs_mkdir(c_ds, arg1)
+    elif sys_num == 41:
+        ret_val = fs.kfs_rmdir(c_ds, arg1)
+    elif sys_num == 42:
+        ret_val = fs.kfs_chdir(c_ds, arg1)
+    elif sys_num == 43:
+        ret_val = fs.kfs_getcwd(c_ds, arg1, arg2)
+    elif sys_num == 44:
+        if arg3 == 1:
+            ret_val = fs.kfs_is_dir(c_ds, arg1)
+        elif arg3 == 2:
+            ret_val = fs.kfs_free_kb()
+        else:
+            ret_val = fs.kfs_stat(c_ds, arg1, c_ds, arg2)
+    elif sys_num == 45:
+        if arg3 == 0:
+            ret_val = kovl.kovl_load(c_ds, arg1, arg2)
+        elif arg3 == 1:
+            ret_val = kovl.kovl_call(arg1, arg2, 0, 0)
+        else:
+            ret_val = kovl.kovl_unload(arg1)
+    elif sys_num == 46:
+        if arg3 == 0:
+            ret_val = kmcb.mcb_enum_slot(arg1, c_ds, arg2)
+        elif arg3 == 1:
+            ret_val = kmcb.mcb_free_paragraphs()
+        elif arg3 == 2:
+            ret_val = kmcb.mcb_used_paragraphs()
+        else:
+            ret_val = kproc.kproc_enum_slot(arg1, c_ds, arg2)
+    elif sys_num == 47:
+        ret_val = kmemory.kheap_free_block(arg1)
+    elif sys_num == 48:
+        ret_val = kproc.kproc_abort_descendants(arg1)
+
+    irq.set_return_regs(ret_val)
+
+def init_syscalls():
+    mem.write8(KDATA_SEG, KOFF_CLIP_BUF, 0)
+    mem.write16(KDATA_SEG, KCB_CLIP_LEN, 0)
+    irq.install(0x80, syscall_isr)

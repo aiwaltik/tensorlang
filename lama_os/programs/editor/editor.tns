@@ -1,0 +1,653 @@
+# ==============================================================================
+# LamaEdit v5.0 - Graphical/Text Code & Document Editor (editor.tns)
+# Features:
+#   - 48 KB / 32 KB MCB Far-Segment Gap-Buffer + VFS FD Streaming Load/Save
+#   - Line numbers, horizontal & vertical scrolling, scrollbar, mouse & wheel
+#   - FilePickerDialog (Open), Save (Ctrl+S), SaveFileDialog (Save As), New
+#   - Copy Line (Ctrl+C), Cut Line (Ctrl+X/D), Paste (Ctrl+V) via Kernel Clip
+#   - Find (Ctrl+F / F3) via InputBoxDialog, live Ln/Col + Byte count + Dirty *
+#   - Honors sys_get_arg() startup path & exits cleanly via retf
+# ==============================================================================
+
+import os
+import cpu
+import mem
+import vga
+import color
+import keyb
+import mouse
+from library import fill_rect, button_frame
+from api.sys_api import sys_get_arg
+from api.fs_api import fs_getcwd, fs_chdir
+from api.ui_api import ui_scrollbar
+from api.keyb_api import key_poll_layout, key_toggle_layout, key_is_f12, key_translate_cp866
+from api.dialog_api import ConfirmBox, FilePickerDialog, SaveFileDialog, InputBoxDialog
+from editor_buffer import *
+
+VIS_ROWS = 17
+VIS_COLS = 34
+
+orig_cwd_buf = mem.buffer(80)
+cur_path_buf = mem.buffer(80)
+join_tmp_buf = mem.buffer(80)
+arg_tmp_buf = mem.buffer(80)
+status_buf = mem.buffer(48)
+find_buf = mem.buffer(32)
+disp_name_buf = mem.buffer(28)
+cat_tmp_buf = mem.buffer(80)
+stat_r_buf = mem.buffer(32)
+
+find_len = 0
+is_untitled = 0
+app_running = 1
+app_redraw = 1
+last_kb_lang = 0
+ed_mx = 160
+ed_my = 100
+ed_old_mx = 160
+ed_old_my = 100
+ed_old_click = 0
+
+
+def toggle_kb_layout():
+    global last_kb_lang, app_redraw
+    nl = key_toggle_layout()
+    last_kb_lang = nl
+    if nl == 1:
+        set_status_lit(mem.addr("Layout: RU (CP866)"))
+    else:
+        set_status_lit(mem.addr("Layout: EN (ASCII)"))
+    app_redraw = 1
+
+
+def _ch_up(b: int) -> int:
+    if b >= 97 and b <= 122:
+        return b - 32
+    return b
+
+
+def copy_trim_upper(dst_off: int, src_off: int, max_len: int) -> int:
+    ds_s = cpu.ds()
+    i = 0
+    while i < 120:
+        b = mem.read8(ds_s, src_off + i)
+        if b == 0 or b > 32:
+            break
+        i = i + 1
+    w = 0
+    while w < max_len:
+        b = mem.read8(ds_s, src_off + i)
+        if b == 0:
+            break
+        mem.write8(ds_s, dst_off + w, _ch_up(b))
+        w = w + 1
+        i = i + 1
+    while w > 0 and mem.read8(ds_s, dst_off + w - 1) <= 32:
+        w = w - 1
+    mem.write8(ds_s, dst_off + w, 0)
+    return w
+
+
+def buf_ext_kind(src_off: int) -> int:
+    ds_s = cpu.ds()
+    dot = -1
+    i = 0
+    while i < 76:
+        b = mem.read8(ds_s, src_off + i)
+        if b == 0:
+            break
+        if b == 92 or b == 47 or b == 58:
+            dot = -1
+        elif b == 46:
+            dot = i
+        i = i + 1
+    if dot < 0:
+        return 0
+    eoff = src_off + dot + 1
+    c1 = _ch_up(mem.read8(ds_s, eoff))
+    c2 = _ch_up(mem.read8(ds_s, eoff + 1))
+    c3 = _ch_up(mem.read8(ds_s, eoff + 2))
+    c4 = _ch_up(mem.read8(ds_s, eoff + 3))
+    if c1 == 84 and c2 == 78 and c3 == 83 and c4 == 0:
+        return 1
+    if c1 == 65 and c2 == 83 and c3 == 77 and c4 == 0:
+        return 2
+    if c1 == 83 and c2 == 72 and c3 == 0:
+        return 3
+    if c1 == 84 and c2 == 77 and c3 == 76 and c4 == 0:
+        return 5
+    if c1 == 84 and c2 == 67 and c3 == 83 and c4 == 83:
+        return 5
+    return 0
+
+
+def fmt_cat_offs(a_off: int, b_off: int, c_off: int) -> str:
+    ds_s = cpu.ds()
+    n = mem.copy_str(ds_s, cat_tmp_buf, ds_s, a_off, 36)
+    n = n + mem.copy_str(ds_s, cat_tmp_buf + n, ds_s, b_off, 64 - n)
+    if c_off != 0:
+        mem.copy_str(ds_s, cat_tmp_buf + n, ds_s, c_off, 76 - n)
+    return mem.read_str(ds_s, cat_tmp_buf, 76)
+
+
+def fmt_ln_col_size(ln: int, col: int, dlen: int) -> int:
+    ds_s = cpu.ds()
+    n = mem.copy_str(ds_s, stat_r_buf, ds_s, mem.addr("Ln:"), 4)
+    n = n + mem.copy_str(ds_s, stat_r_buf + n, ds_s, mem.addr(ustr(ln)), 6)
+    n = n + mem.copy_str(ds_s, stat_r_buf + n, ds_s, mem.addr(" Col:"), 6)
+    n = n + mem.copy_str(ds_s, stat_r_buf + n, ds_s, mem.addr(ustr(col)), 6)
+    mem.write8(ds_s, stat_r_buf + n, 32)
+    n = n + 1
+    n = n + mem.copy_str(ds_s, stat_r_buf + n, ds_s, mem.addr(ustr(dlen)), 6)
+    mem.write8(ds_s, stat_r_buf + n, 66)
+    mem.write8(ds_s, stat_r_buf + n + 1, 0)
+    return n + 1
+
+
+def qualify_into_cur_path(s_off: int):
+    ds_s = cpu.ds()
+    b0 = mem.read8(ds_s, s_off)
+    b1 = mem.read8(ds_s, s_off + 1)
+    if b0 == 92 or b0 == 47 or b1 == 58:
+        mem.copy_str(ds_s, cur_path_buf, ds_s, s_off, 76)
+        return
+    clen = mem.copy_str(ds_s, join_tmp_buf, ds_s, mem.addr(fs_getcwd()), 56)
+    if clen > 0:
+        last_c = mem.read8(ds_s, join_tmp_buf + clen - 1)
+        if last_c != 92 and last_c != 47 and clen < 58:
+            mem.write8(ds_s, join_tmp_buf + clen, 92)
+            clen = clen + 1
+    mem.copy_str(ds_s, join_tmp_buf + clen, ds_s, s_off, 76 - clen)
+    mem.copy_str(ds_s, cur_path_buf, ds_s, join_tmp_buf, 76)
+
+
+def set_status_lit(s_off: int):
+    mem.copy_str(cpu.ds(), status_buf, cpu.ds(), s_off, 44)
+
+
+def update_basename_buf() -> int:
+    ds_s = cpu.ds()
+    last_sep = 0
+    has_sep = 0
+    i = 0
+    while i < 76:
+        b = mem.read8(ds_s, cur_path_buf + i)
+        if b == 0:
+            break
+        if b == 92 or b == 47 or b == 58:
+            last_sep = i + 1
+            has_sep = 1
+        i = i + 1
+    off = 0
+    if has_sep == 1:
+        off = last_sep
+    return mem.copy_str(ds_s, disp_name_buf, ds_s, cur_path_buf + off, 20)
+
+
+def is_code_file() -> int:
+    if buf_ext_kind(cur_path_buf) != 0:
+        return 1
+    return 0
+
+
+def draw_tool_btn(x: int, y: int, w: int, h: int, lbl_off: int, lbl_len: int):
+    button_frame(x, y, w, h, color.WHITE, color.DARK_GRAY)
+    fill_rect(x + 1, y + 1, w - 2, h - 2, color.LIGHT_GRAY)
+    tx = x + ((w - (lbl_len * 8)) // 2)
+    ed_draw_off(tx, y + 2, lbl_off, color.BLACK)
+
+
+def sync_mouse_after_modal():
+    global ed_mx, ed_my, ed_old_mx, ed_old_my, ed_old_click, app_redraw
+    mouse.init()
+    mouse.update()
+    ed_mx = mouse.x()
+    ed_my = mouse.y()
+    ed_old_mx = ed_mx
+    ed_old_my = ed_my
+    ed_old_click = mouse.click()
+    app_redraw = 1
+
+
+def action_save_as() -> int:
+    global is_untitled, app_redraw
+    mouse.erase(ed_old_mx, ed_old_my)
+    update_basename_buf()
+    n = copy_trim_upper(
+        arg_tmp_buf,
+        mem.addr(SaveFileDialog("Save File As", mem.read_str(cpu.ds(), disp_name_buf, 20))),
+        72
+    )
+    sync_mouse_after_modal()
+    if n == 0:
+        return 0
+    qualify_into_cur_path(arg_tmp_buf)
+    is_untitled = 0
+    if gb_save_file(mem.read_str(cpu.ds(), cur_path_buf, 76)) == 1:
+        set_status_lit(mem.addr("Saved As"))
+        app_redraw = 1
+        return 1
+    set_status_lit(mem.addr("Save ERR"))
+    app_redraw = 1
+    return 0
+
+
+def action_save() -> int:
+    global app_redraw
+    if is_untitled == 1:
+        return action_save_as()
+    if gb_save_file(mem.read_str(cpu.ds(), cur_path_buf, 76)) == 1:
+        set_status_lit(mem.addr("Saved OK"))
+        app_redraw = 1
+        return 1
+    set_status_lit(mem.addr("Save ERR"))
+    app_redraw = 1
+    return 0
+
+
+def confirm_unsaved() -> int:
+    global is_dirty
+    if is_dirty == 0:
+        return 1
+    mouse.erase(ed_old_mx, ed_old_my)
+    update_basename_buf()
+    ans = ConfirmBox(
+        "Unsaved Changes",
+        fmt_cat_offs(mem.addr("Save "), disp_name_buf, mem.addr("?")),
+        "Save",
+        "Discard"
+    )
+    sync_mouse_after_modal()
+    if ans == 1:
+        return action_save()
+    is_dirty = 0
+    return 1
+
+
+def action_new():
+    global is_untitled, app_redraw
+    if confirm_unsaved() == 0:
+        return
+    gb_reset_empty()
+    qualify_into_cur_path(mem.addr("UNTITLED.TXT"))
+    is_untitled = 1
+    set_status_lit(mem.addr("New file"))
+    app_redraw = 1
+
+
+def action_open():
+    global is_untitled, app_redraw
+    if confirm_unsaved() == 0:
+        return
+    mouse.erase(ed_old_mx, ed_old_my)
+    n = copy_trim_upper(arg_tmp_buf, mem.addr(FilePickerDialog("Open Document", "")), 72)
+    sync_mouse_after_modal()
+    if n > 0:
+        qualify_into_cur_path(arg_tmp_buf)
+        is_untitled = 0
+        if gb_load_file(mem.read_str(cpu.ds(), cur_path_buf, 76)) == 1:
+            set_status_lit(mem.addr("Opened"))
+        else:
+            set_status_lit(mem.addr("New file"))
+        app_redraw = 1
+
+
+def action_find():
+    global find_len, app_redraw, last_kb_lang
+    ds_s = cpu.ds()
+    mouse.erase(ed_old_mx, ed_old_my)
+    n = mem.copy_str(
+        ds_s,
+        arg_tmp_buf,
+        ds_s,
+        mem.addr(InputBoxDialog("Find Text", "Search string:", mem.read_str(ds_s, find_buf, 22))),
+        26
+    )
+    last_kb_lang = key_poll_layout()
+    sync_mouse_after_modal()
+    if n <= 0:
+        app_redraw = 1
+        return
+    find_len = mem.copy_str(ds_s, find_buf, ds_s, arg_tmp_buf, 26)
+    if gb_find_next(find_buf, find_len) == 1:
+        gb_scroll_ensure_visible(VIS_ROWS, VIS_COLS)
+        set_status_lit(mem.addr("Match found"))
+    else:
+        set_status_lit(mem.addr("Not found"))
+    app_redraw = 1
+
+
+def action_find_next():
+    global app_redraw
+    if find_len <= 0:
+        action_find()
+        return
+    if gb_find_next(find_buf, find_len) == 1:
+        gb_scroll_ensure_visible(VIS_ROWS, VIS_COLS)
+        set_status_lit(mem.addr("Next match"))
+    else:
+        set_status_lit(mem.addr("Not found"))
+    app_redraw = 1
+
+
+def render_ui():
+    ds_s = cpu.ds()
+    mouse.erase(ed_old_mx, ed_old_my)
+
+    fill_rect(0, 0, 320, 14, color.BLUE)
+    plen = mem.str_len(ds_s, cur_path_buf, 76)
+    src_title_off = cur_path_buf
+    if plen > 18:
+        update_basename_buf()
+        src_title_off = disp_name_buf
+    if is_dirty == 1:
+        fmt_cat_offs(mem.addr("LamaEdit v5: "), src_title_off, mem.addr(" *"))
+        mem.write8(ds_s, cat_tmp_buf + 32, 0)
+        ed_draw_off(4, 3, cat_tmp_buf, color.YELLOW)
+    else:
+        fmt_cat_offs(mem.addr("LamaEdit v5: "), src_title_off, 0)
+        mem.write8(ds_s, cat_tmp_buf + 32, 0)
+        ed_draw_off(4, 3, cat_tmp_buf, color.WHITE)
+
+    l_bg = color.DARK_GRAY
+    l_lbl = mem.addr("EN")
+    if (mem.read8(0, 0x04F4) & 1) == 1:
+        l_bg = color.GREEN
+        l_lbl = mem.addr("RU")
+    button_frame(275, 1, 26, 12, color.WHITE, color.DARK_GRAY)
+    fill_rect(276, 2, 24, 10, l_bg)
+    ed_draw_off(280, 3, l_lbl, color.WHITE)
+
+    button_frame(303, 1, 15, 12, color.WHITE, color.DARK_GRAY)
+    fill_rect(304, 2, 13, 10, color.RED)
+    ed_draw_off(307, 3, mem.addr("X"), color.WHITE)
+
+    fill_rect(0, 14, 320, 14, color.LIGHT_GRAY)
+    button_frame(0, 14, 320, 14, color.WHITE, color.DARK_GRAY)
+    draw_tool_btn(2, 15, 32, 12, mem.addr("New"), 3)
+    draw_tool_btn(36, 15, 40, 12, mem.addr("Open"), 4)
+    draw_tool_btn(78, 15, 40, 12, mem.addr("Save"), 4)
+    draw_tool_btn(120, 15, 54, 12, mem.addr("SaveAs"), 6)
+    draw_tool_btn(176, 15, 40, 12, mem.addr("Copy"), 4)
+    draw_tool_btn(218, 15, 48, 12, mem.addr("Paste"), 5)
+    draw_tool_btn(268, 15, 40, 12, mem.addr("Find"), 4)
+
+    fill_rect(0, 28, 312, 160, color.WHITE)
+    button_frame(0, 28, 312, 160, color.DARK_GRAY, color.WHITE)
+    fill_rect(1, 29, 32, 158, color.LIGHT_GRAY)
+    vga.vline(33, 29, 158, color.DARK_GRAY)
+    gb_render_viewport(1, 32, 36, 274, 31, VIS_ROWS, VIS_COLS, is_code_file())
+    ui_scrollbar(312, 28, 160, buf_scroll_y, VIS_ROWS, buf_num_lines, color.LIGHT_GRAY, color.BLUE)
+
+    fill_rect(0, 188, 320, 12, color.BLUE)
+    if is_dirty == 1:
+        fmt_cat_offs(mem.addr("*MOD "), status_buf, 0)
+        ed_draw_off(4, 190, cat_tmp_buf, color.YELLOW)
+    else:
+        ed_draw_off(4, 190, status_buf, color.WHITE)
+
+    rlen = fmt_ln_col_size(buf_cy + 1, buf_cx + 1, gb_doc_len())
+    rx = 316 - (rlen * 8)
+    if rx < 124:
+        rx = 124
+    fill_rect(rx - 2, 188, 320 - (rx - 2), 12, color.BLUE)
+    ed_draw_off(rx, 190, stat_r_buf, color.LIGHT_CYAN)
+
+    mouse.draw(ed_mx, ed_my)
+    vga.flip()
+
+
+def handle_mouse_click():
+    global buf_scroll_y, app_running, app_redraw
+    mx = ed_mx
+    my = ed_my
+
+    if my < 14:
+        if mx >= 275 and mx <= 301:
+            toggle_kb_layout()
+        elif mx >= 302:
+            if confirm_unsaved() == 1:
+                app_running = 0
+        return
+
+    if my >= 14 and my <= 27:
+        if mx >= 2 and mx <= 34:
+            action_new()
+        elif mx >= 36 and mx <= 76:
+            action_open()
+        elif mx >= 78 and mx <= 118:
+            action_save()
+        elif mx >= 120 and mx <= 174:
+            action_save_as()
+        elif mx >= 176 and mx <= 216:
+            gb_copy_line()
+            set_status_lit(mem.addr("Line copied"))
+            app_redraw = 1
+        elif mx >= 218 and mx <= 266:
+            if gb_paste() > 0:
+                gb_scroll_ensure_visible(VIS_ROWS, VIS_COLS)
+                set_status_lit(mem.addr("Pasted"))
+                app_redraw = 1
+        elif mx >= 268 and mx <= 308:
+            action_find()
+        return
+
+    if my >= 28 and my <= 187:
+        if mx >= 312:
+            if my < 108:
+                if buf_scroll_y > VIS_ROWS:
+                    buf_scroll_y = buf_scroll_y - VIS_ROWS
+                else:
+                    buf_scroll_y = 0
+            else:
+                if buf_scroll_y + VIS_ROWS < buf_num_lines:
+                    buf_scroll_y = buf_scroll_y + VIS_ROWS
+            app_redraw = 1
+        elif mx >= 1 and mx <= 311:
+            clicked_r = (my - 30) // 9
+            if clicked_r < 0:
+                clicked_r = 0
+            if clicked_r >= VIS_ROWS:
+                clicked_r = VIS_ROWS - 1
+            clicked_c = 0
+            if mx >= 36:
+                clicked_c = buf_scroll_x + ((mx - 36) // 8)
+            gb_goto_line_col(buf_scroll_y + clicked_r, clicked_c)
+            gb_scroll_ensure_visible(VIS_ROWS, VIS_COLS)
+            app_redraw = 1
+
+
+def handle_key(k: int):
+    global app_running, app_redraw
+    ka = k & 0xFF
+    if key_is_f12(k) == 1:
+        toggle_kb_layout()
+        return
+
+    if k == keyb.ESC or k == keyb.F10 or ka == 27 or ka == 17:
+        if confirm_unsaved() == 1:
+            app_running = 0
+        return
+
+    if k == keyb.F1:
+        mouse.erase(ed_old_mx, ed_old_my)
+        ConfirmBox("LamaEdit v5.0", "F2/^S:Save ^F:Find F12/Alt+Sh:RU", "OK", "Close")
+        sync_mouse_after_modal()
+        return
+
+    if k == keyb.F2 or k == keyb.CTRL_S or ka == 19:
+        action_save()
+    elif ka == 14:
+        action_new()
+    elif ka == 15:
+        action_open()
+    elif k == keyb.F4:
+        action_save_as()
+    elif ka == 6 or k == keyb.F7:
+        action_find()
+    elif k == keyb.F3 or ka == 7:
+        action_find_next()
+    elif k == keyb.UP:
+        gb_move_up()
+        gb_scroll_ensure_visible(VIS_ROWS, VIS_COLS)
+        app_redraw = 1
+    elif k == keyb.DOWN:
+        gb_move_down()
+        gb_scroll_ensure_visible(VIS_ROWS, VIS_COLS)
+        app_redraw = 1
+    elif k == keyb.LEFT:
+        gb_move_left()
+        gb_scroll_ensure_visible(VIS_ROWS, VIS_COLS)
+        app_redraw = 1
+    elif k == keyb.RIGHT:
+        gb_move_right()
+        gb_scroll_ensure_visible(VIS_ROWS, VIS_COLS)
+        app_redraw = 1
+    elif k == keyb.HOME:
+        gb_move_home()
+        gb_scroll_ensure_visible(VIS_ROWS, VIS_COLS)
+        app_redraw = 1
+    elif k == keyb.END:
+        gb_move_end()
+        gb_scroll_ensure_visible(VIS_ROWS, VIS_COLS)
+        app_redraw = 1
+    elif k == keyb.PAGE_UP:
+        target_y = 0
+        if buf_cy > VIS_ROWS - 1:
+            target_y = buf_cy - (VIS_ROWS - 1)
+        gb_goto_line_col(target_y, buf_cx)
+        gb_scroll_ensure_visible(VIS_ROWS, VIS_COLS)
+        app_redraw = 1
+    elif k == keyb.PAGE_DOWN:
+        target_y = buf_cy + (VIS_ROWS - 1)
+        if target_y >= buf_num_lines:
+            target_y = buf_num_lines - 1
+        gb_goto_line_col(target_y, buf_cx)
+        gb_scroll_ensure_visible(VIS_ROWS, VIS_COLS)
+        app_redraw = 1
+    elif k == keyb.BACKSPACE or ka == 8:
+        if gb_backspace(4) != 0:
+            gb_scroll_ensure_visible(VIS_ROWS, VIS_COLS)
+            app_redraw = 1
+    elif k == keyb.DELETE:
+        if gb_delete_forward() != 0:
+            gb_scroll_ensure_visible(VIS_ROWS, VIS_COLS)
+            app_redraw = 1
+    elif k == keyb.ENTER or ka == 13:
+        if gb_insert_newline(is_code_file()) == 1:
+            gb_scroll_ensure_visible(VIS_ROWS, VIS_COLS)
+            app_redraw = 1
+    elif k == keyb.TAB or ka == 9:
+        sp = 0
+        while sp < 4:
+            gb_insert_char(32)
+            sp = sp + 1
+        gb_scroll_ensure_visible(VIS_ROWS, VIS_COLS)
+        app_redraw = 1
+    elif ka == 3:
+        gb_copy_line()
+        set_status_lit(mem.addr("Line copied"))
+        app_redraw = 1
+    elif ka == 24 or ka == 4 or k == keyb.F8:
+        if gb_cut_line() == 1:
+            gb_scroll_ensure_visible(VIS_ROWS, VIS_COLS)
+            set_status_lit(mem.addr("Line cut"))
+            app_redraw = 1
+    elif ka == 22:
+        if gb_paste() > 0:
+            gb_scroll_ensure_visible(VIS_ROWS, VIS_COLS)
+            set_status_lit(mem.addr("Pasted"))
+            app_redraw = 1
+    else:
+        ka = key_translate_cp866(k)
+        if (ka >= 32 and ka <= 126) or (ka >= 128 and ka <= 254):
+            if gb_insert_char(ka) == 1:
+                gb_scroll_ensure_visible(VIS_ROWS, VIS_COLS)
+                app_redraw = 1
+
+
+def main():
+    global is_untitled, buf_scroll_y, ed_mx, ed_my, ed_old_mx, ed_old_my, ed_old_click, app_redraw, last_kb_lang
+    if gb_init() == 0:
+        return
+
+    mem.copy_str(cpu.ds(), orig_cwd_buf, cpu.ds(), mem.addr(fs_getcwd()), 76)
+
+    alen = copy_trim_upper(arg_tmp_buf, mem.addr(sys_get_arg()), 72)
+    if alen > 0:
+        qualify_into_cur_path(arg_tmp_buf)
+        is_untitled = 0
+        if gb_load_file(mem.read_str(cpu.ds(), cur_path_buf, 76)) == 1:
+            set_status_lit(mem.addr("Loaded"))
+        else:
+            set_status_lit(mem.addr("New file"))
+    else:
+        qualify_into_cur_path(mem.addr("UNTITLED.TXT"))
+        is_untitled = 1
+        gb_reset_empty()
+        set_status_lit(mem.addr("Ready"))
+
+    last_kb_lang = key_poll_layout()
+    vga.init(0x13)
+    vga.use_buffer()
+    sync_mouse_after_modal()
+
+    while app_running == 1:
+        cur_lang = key_poll_layout()
+        if cur_lang != last_kb_lang:
+            last_kb_lang = cur_lang
+            if cur_lang == 1:
+                set_status_lit(mem.addr("Layout: RU (CP866)"))
+            else:
+                set_status_lit(mem.addr("Layout: EN (ASCII)"))
+            app_redraw = 1
+
+        ed_old_mx = ed_mx
+        ed_old_my = ed_my
+        mouse.update()
+        ed_mx = mouse.x()
+        ed_my = mouse.y()
+        click = mouse.click()
+        wheel = mouse.scroll()
+
+        if wheel != 0:
+            if wheel < 0 and buf_scroll_y > 0:
+                buf_scroll_y = buf_scroll_y - 2
+                if buf_scroll_y < 0:
+                    buf_scroll_y = 0
+                app_redraw = 1
+            elif wheel > 0 and buf_scroll_y + 1 < buf_num_lines:
+                buf_scroll_y = buf_scroll_y + 2
+                if buf_scroll_y >= buf_num_lines:
+                    buf_scroll_y = buf_num_lines - 1
+                app_redraw = 1
+
+        if click == 1 and ed_old_click == 0:
+            handle_mouse_click()
+        ed_old_click = click
+
+        k = keyb.check_key()
+        if k != 0:
+            handle_key(k)
+
+        if app_redraw == 1:
+            render_ui()
+            app_redraw = 0
+        elif ed_mx != ed_old_mx or ed_my != ed_old_my:
+            mouse.erase(ed_old_mx, ed_old_my)
+            mouse.draw(ed_mx, ed_my)
+            vga.flip()
+
+        cpu.idle()
+
+    if mem.read8(cpu.ds(), orig_cwd_buf) != 0:
+        fs_chdir(mem.read_str(cpu.ds(), orig_cwd_buf, 76))
+    mouse.shutdown()
+    gb_free()
+    vga.reset()
+    color.reset()
+    color.set(color.WHITE)
+    os.clear()
+
+
+main()

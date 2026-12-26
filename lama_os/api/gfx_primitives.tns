@@ -1,0 +1,142 @@
+# ==============================================================================
+# LamaOS SDK v5.0 - Self-Contained 2D UI Primitives (gfx_primitives.tns)
+# Breaks the upward `lama_os/api -> lama_os/programs/library.tns` dependency cycle.
+# ==============================================================================
+
+import vga
+import color
+import mouse
+
+def rect(x, y, w, h, c=15):
+    if w <= 0 or h <= 0:
+        return 0
+    vga.hline(x, y, w, c)
+    vga.hline(x, y + h - 1, w, c)
+    vga.vline(x, y, h, c)
+    vga.vline(x + w - 1, y, h, c)
+    return 1
+
+def fill_rect(x, y, w, h, c):
+    if w <= 0 or h <= 0:
+        return 0
+    vga.fill_rect(x, y, w, h, c)
+    return 1
+
+def circle(xc, yc, r, c=15):
+    x = 0
+    y = r
+    d = 3 - 2 * r
+    while x <= y:
+        vga.pixel(xc + x, yc + y, c)
+        vga.pixel(xc - x, yc + y, c)
+        vga.pixel(xc + x, yc - y, c)
+        vga.pixel(xc - x, yc - y, c)
+        vga.pixel(xc + y, yc + x, c)
+        vga.pixel(xc - y, yc + x, c)
+        vga.pixel(xc + y, yc - x, c)
+        vga.pixel(xc - y, yc - x, c)
+        if d < 0:
+            d = d + 4 * x + 6
+        else:
+            d = d + 4 * x - 4 * y + 10
+            y = y - 1
+        x = x + 1
+    return 1
+
+def grid(x, y, cols, rows, cell_size, c=8):
+    w = cols * cell_size
+    h = rows * cell_size
+    for i in range(0, cols + 1):
+        vga.vline(x + i * cell_size, y, h + 1, c)
+    for j in range(0, rows + 1):
+        vga.hline(x, y + j * cell_size, w + 1, c)
+    return 1
+
+def button_frame(x, y, w, h, light_c=15, dark_c=8):
+    if w <= 0 or h <= 0:
+        return 0
+    vga.hline(x, y, w, light_c)
+    vga.vline(x, y, h, light_c)
+    vga.hline(x, y + h - 1, w, dark_c)
+    vga.vline(x + w - 1, y, h, dark_c)
+    return 1
+
+def update_mouse(old_x=0, old_y=0, new_x=0, new_y=0):
+    mouse.update()
+    return 1
+
+def clear_screen_color(bg_col=3):
+    vga.fill_rect(0, 0, 320, 200, bg_col)
+    return 1
+
+def draw_Shadow_Box(x, y, w, h, bg_col, border_col=0):
+    if w <= 0 or h <= 0:
+        return 0
+    vga.fill_rect(x + 2, y + 2, w, h, border_col)
+    vga.fill_rect(x, y, w, h, bg_col)
+    rect(x, y, w, h, border_col)
+    return 1
+
+def draw_Beveled_Box(x, y, w, h, bg_col, inverted=0):
+    if w <= 2 or h <= 2:
+        return 0
+    if inverted == 1:
+        button_frame(x, y, w, h, color.DARK_GRAY, color.WHITE)
+    else:
+        button_frame(x, y, w, h, color.WHITE, color.DARK_GRAY)
+    vga.fill_rect(x + 1, y + 1, w - 2, h - 2, bg_col)
+    return 1
+
+def draw_Header_Bar(x, y, w, h, bg_col, text_str, text_col=15):
+    if w <= 0 or h <= 0:
+        return 0
+    vga.fill_rect(x, y, w, h, bg_col)
+    max_c = (w - 6) // 8
+    if max_c <= 0:
+        return 1
+    lbl = text_str
+    if len(lbl) > max_c:
+        lbl = lbl[:max_c]
+    fg = text_col
+    if fg == 15 and (bg_col == 7 or bg_col == 10 or bg_col == 11 or bg_col >= 14):
+        fg = color.BLACK
+    vga.draw_text(x + 4, y + ((h - 8) // 2), lbl, fg)
+    return 1
+
+def draw_Button(x, y, w, h, face_col, text_str, pressed=0):
+    draw_Beveled_Box(x, y, w, h, face_col, pressed)
+    max_c = (w - 4) // 8
+    if max_c <= 0:
+        return 1
+    lbl = text_str
+    if len(lbl) > max_c:
+        lbl = lbl[:max_c]
+    tx = x + ((w - (len(lbl) * 8)) // 2)
+    ty = y + ((h - 8) // 2)
+    fg = color.BLACK
+    if face_col == 0 or face_col == 1 or face_col == 4 or face_col == 5 or face_col == 8:
+        fg = color.WHITE
+    if pressed == 1:
+        if tx + (len(lbl) * 8) + 1 < x + w - 1:
+            tx = tx + 1
+        if ty + 9 < y + h - 1:
+            ty = ty + 1
+    vga.draw_text(tx, ty, lbl, fg)
+    return 1
+
+def draw_Window(x, y, w, h, win_col, acc_col, title_str, close_btn=1):
+    draw_Shadow_Box(x, y, w, h, win_col, color.BLACK)
+    draw_Beveled_Box(x, y, w, h, win_col, 0)
+    hdr_title = title_str
+    max_t = (w - 10) // 8
+    if close_btn == 1:
+        max_t = (w - 22) // 8
+    if max_t < 0:
+        max_t = 0
+    if len(hdr_title) > max_t:
+        hdr_title = hdr_title[:max_t]
+    draw_Header_Bar(x + 2, y + 2, w - 4, 12, acc_col, hdr_title, color.WHITE)
+    if close_btn == 1:
+        draw_Beveled_Box(x + w - 14, y + 3, 10, 10, color.LIGHT_RED, 0)
+        vga.draw_text(x + w - 13, y + 4, "X", color.WHITE)
+    return 1

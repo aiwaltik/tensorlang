@@ -1,0 +1,561 @@
+# ==============================================================================
+# core/state.tns - Single source of truth for Ashes of Sector 7 .bss state
+# ==============================================================================
+import cpu
+import mem
+import irq
+from render.spr import spr_seg_get
+
+# --- Static zero-disk .bss Buffers ---
+# map_tiles (384B @ 29376), map_fog (384B @ 29760), log_buf (320B @ 30144) live in spr_seg!
+
+npc_active  = mem.buffer(16)
+npc_x       = mem.buffer(16)
+npc_y       = mem.buffer(16)
+npc_faction = mem.buffer(16)
+npc_hp      = mem.buffer(16)
+npc_dlg     = mem.buffer(16)
+npc_hostile = mem.buffer(16)
+npc_prev_x  = mem.buffer(16)
+npc_prev_y  = mem.buffer(16)
+npc_max_hp  = mem.buffer(16)
+
+# Parsed MAP1 objects table (up to 16 interactive objects per location)
+obj_x    = mem.buffer(16)
+obj_y    = mem.buffer(16)
+obj_kind = mem.buffer(16)     # 1=terminal, 2=crate
+obj_lock = mem.buffer(16)
+obj_loot = mem.buffer(16)
+
+trig_x   = mem.buffer(8)
+trig_y   = mem.buffer(8)
+trig_loc = mem.buffer(8)
+trig_tx  = mem.buffer(8)
+trig_ty  = mem.buffer(8)
+
+# Persistent world state across locations & saves
+crate_used = mem.buffer(48)   # 3 locations x 16 bytes
+npc_dead   = mem.buffer(48)   # 3 locations x 16 bytes
+gvars      = mem.buffer(64)   # dialogue global flags
+qstat      = mem.buffer(16)   # quest states
+
+# 5-line scrollable CRT log (stored in spr_seg @ 30144)
+log_count  = 0
+log_scroll = 0
+
+# --- World / Map / Camera ---
+map_w      = 24
+map_h      = 16
+cur_loc    = 0
+npc_count  = 0
+obj_count  = 0
+trig_count = 0
+
+cam_ox = 144
+cam_oy = 40
+pan_ox = 0
+pan_oy = 0
+
+# --- Player ---
+px          = 4
+py          = 4
+prev_px     = 4
+prev_py     = 4
+p_dir       = 2   # 0=N, 1=E, 2=S, 3=W
+walk_t      = 0
+walk_tick   = 0
+pan_tick    = 0
+goal_active = 0
+goal_x      = 4
+goal_y      = 4
+pending_act = 0
+pending_tx  = 0
+pending_ty  = 0
+
+hp          = 26
+hp_max      = 26
+ap          = 8
+ap_max      = 8
+rad         = 0
+day         = 1
+
+# --- UI / Modes ---
+hov_kind    = 0
+hov_tx      = -1
+hov_ty      = -1
+hov_npc     = -1
+hx          = 4
+hy          = 4
+hover_tip   = "КЛИК: ХОД/ДЕЙСТВИЕ | ПКМ: ОТМЕНА | [I] ИНВ"
+
+in_combat    = 0
+barter_open  = 0
+exit_confirm = 0
+player_dead  = 0
+game_won     = 0
+sfx_on       = 1
+need_redraw  = 1
+
+# Enemy walk glide & gunshot tracer FX
+npc_walk_t    = 0
+npc_walk_tick = 0
+shot_t        = 0
+shot_tick     = 0
+shot_x0       = 0
+shot_y0       = 0
+shot_x1       = 0
+shot_y1       = 0
+shot_col      = 7
+enemy_pending = 0
+hurt_t        = 0
+hurt_tick     = 0
+hurt_npc      = -1   # -1 = hero, >=0 = npc index
+hurt_kind     = 0    # 0=normal, 1=crit, 2=radiation
+
+# Floating damage/heal text FX
+ft_t    = 0
+ft_tick = 0
+ft_x    = 0
+ft_y    = 0
+ft_col  = 7
+ft_text = ""
+
+# Enemy death animation FX
+die_t    = 0
+die_tick = 0
+die_x    = 0
+die_y    = 0
+
+log_line1 = "СЕКТОР-7: ПОГОВОРИ СО СМОТРИТЕЛЕМ"
+log_line2 = "ЗАДАЧА: НАЙТИ МФС НА ВОСТОКЕ ->"
+
+
+# ==============================================================================
+# @inline math helpers
+# ==============================================================================
+
+@inline
+def clamp_i(v: int, lo: int, hi: int) -> int:
+    if v < lo:
+        return lo
+    if v > hi:
+        return hi
+    return v
+
+
+@inline
+def abs_i(v: int) -> int:
+    if v < 0:
+        return 0 - v
+    return v
+
+
+# ==============================================================================
+# Buffer pointer accessors
+# ==============================================================================
+
+def ptr_map_tiles() -> int: return 29376
+def ptr_map_fog() -> int: return 29760
+def ptr_npc_active() -> int: return npc_active
+def ptr_npc_x() -> int: return npc_x
+def ptr_npc_y() -> int: return npc_y
+def ptr_npc_faction() -> int: return npc_faction
+def ptr_npc_hp() -> int: return npc_hp
+def ptr_npc_dlg() -> int: return npc_dlg
+def ptr_npc_hostile() -> int: return npc_hostile
+def ptr_npc_prev_x() -> int: return npc_prev_x
+def ptr_npc_prev_y() -> int: return npc_prev_y
+def ptr_npc_max_hp() -> int: return npc_max_hp
+def ptr_obj_x() -> int: return obj_x
+def ptr_obj_y() -> int: return obj_y
+def ptr_obj_kind() -> int: return obj_kind
+def ptr_obj_lock() -> int: return obj_lock
+def ptr_obj_loot() -> int: return obj_loot
+def ptr_trig_x() -> int: return trig_x
+def ptr_trig_y() -> int: return trig_y
+def ptr_trig_loc() -> int: return trig_loc
+def ptr_trig_tx() -> int: return trig_tx
+def ptr_trig_ty() -> int: return trig_ty
+def ptr_crate_used() -> int: return crate_used
+def ptr_npc_dead() -> int: return npc_dead
+def ptr_gvars() -> int: return gvars
+def ptr_qstat() -> int: return qstat
+
+
+# ==============================================================================
+# Scalar getters & setters (keeps cross-module state mutation 100% explicit)
+# ==============================================================================
+
+def st_map_w() -> int: return map_w
+def st_map_h() -> int: return map_h
+def st_cur_loc() -> int: return cur_loc
+def st_npc_count() -> int: return npc_count
+def st_obj_count() -> int: return obj_count
+def st_trig_count() -> int: return trig_count
+
+def st_set_map_size(w: int, h: int):
+    global map_w, map_h
+    map_w = w
+    map_h = h
+
+def st_set_cur_loc(loc: int):
+    global cur_loc
+    cur_loc = loc
+
+def st_set_npc_count(n: int):
+    global npc_count
+    npc_count = n
+
+def st_set_obj_count(n: int):
+    global obj_count
+    obj_count = n
+
+def st_set_trig_count(n: int):
+    global trig_count
+    trig_count = n
+
+def st_cam_ox() -> int: return cam_ox
+def st_cam_oy() -> int: return cam_oy
+def st_pan_ox() -> int: return pan_ox
+def st_pan_oy() -> int: return pan_oy
+def st_pan_tick() -> int: return pan_tick
+
+def st_set_cam(ox: int, oy: int):
+    global cam_ox, cam_oy
+    cam_ox = ox
+    cam_oy = oy
+
+def st_set_pan(ox: int, oy: int):
+    global pan_ox, pan_oy
+    pan_ox = ox
+    pan_oy = oy
+
+def st_set_pan_tick(t: int):
+    global pan_tick
+    pan_tick = t
+
+def st_px() -> int: return px
+def st_py() -> int: return py
+def st_prev_px() -> int: return prev_px
+def st_prev_py() -> int: return prev_py
+def st_p_dir() -> int: return p_dir
+def st_walk_t() -> int: return walk_t
+def st_walk_tick() -> int: return walk_tick
+
+def st_set_pos(x: int, y: int):
+    global px, py
+    px = x
+    py = y
+
+def st_set_prev_pos(x: int, y: int):
+    global prev_px, prev_py
+    prev_px = x
+    prev_py = y
+
+def st_set_p_dir(d: int):
+    global p_dir
+    p_dir = d
+
+def st_set_walk(t: int, tk: int):
+    global walk_t, walk_tick
+    walk_t = t
+    walk_tick = tk
+
+def st_goal_active() -> int: return goal_active
+def st_goal_x() -> int: return goal_x
+def st_goal_y() -> int: return goal_y
+def st_pending_act() -> int: return pending_act
+def st_pending_tx() -> int: return pending_tx
+def st_pending_ty() -> int: return pending_ty
+
+def st_set_goal(act: int, gx: int, gy: int):
+    global goal_active, goal_x, goal_y
+    goal_active = act
+    goal_x = gx
+    goal_y = gy
+
+def st_set_pending(act: int, tx: int, ty: int):
+    global pending_act, pending_tx, pending_ty
+    pending_act = act
+    pending_tx = tx
+    pending_ty = ty
+
+def st_hp() -> int: return hp
+def st_hp_max() -> int: return hp_max
+def st_ap() -> int: return ap
+def st_ap_max() -> int: return ap_max
+def st_rad() -> int: return rad
+def st_day() -> int: return day
+
+def st_set_hp(v: int):
+    global hp
+    hp = v
+
+def st_set_hp_max(v: int):
+    global hp_max
+    hp_max = v
+
+def st_set_ap(v: int):
+    global ap
+    ap = v
+
+def st_set_ap_max(v: int):
+    global ap_max
+    ap_max = v
+
+def st_set_rad(v: int):
+    global rad
+    rad = v
+
+def st_set_day(v: int):
+    global day
+    day = v
+
+def st_hov_kind() -> int: return hov_kind
+def st_hov_tx() -> int: return hov_tx
+def st_hov_ty() -> int: return hov_ty
+def st_hov_npc() -> int: return hov_npc
+def st_hx() -> int: return hx
+def st_hy() -> int: return hy
+def st_hover_tip() -> str: return hover_tip
+
+def st_set_hov(kind: int, tx: int, ty: int, ni: int):
+    global hov_kind, hov_tx, hov_ty, hov_npc
+    hov_kind = kind
+    hov_tx = tx
+    hov_ty = ty
+    hov_npc = ni
+
+def st_set_hxy(x: int, y: int):
+    global hx, hy
+    hx = x
+    hy = y
+
+def st_set_hover_tip(s: str):
+    global hover_tip
+    hover_tip = s
+
+def st_in_combat() -> int: return in_combat
+def st_barter_open() -> int: return barter_open
+def st_exit_confirm() -> int: return exit_confirm
+def st_player_dead() -> int: return player_dead
+def st_game_won() -> int: return game_won
+def st_sfx_on() -> int: return sfx_on
+def st_need_redraw() -> int: return need_redraw
+
+def st_set_in_combat(v: int):
+    global in_combat
+    in_combat = v
+
+def st_set_barter_open(v: int):
+    global barter_open
+    barter_open = v
+
+def st_set_exit_confirm(v: int):
+    global exit_confirm
+    exit_confirm = v
+
+def st_set_player_dead(v: int):
+    global player_dead
+    player_dead = v
+
+def st_set_game_won(v: int):
+    global game_won
+    game_won = v
+
+def st_set_sfx_on(v: int):
+    global sfx_on
+    sfx_on = v
+
+def st_set_need_redraw(v: int):
+    global need_redraw
+    need_redraw = v
+
+
+# --- Enemy walk glide & gunshot FX accessors ---
+
+def st_npc_walk_t() -> int: return npc_walk_t
+def st_npc_walk_tick() -> int: return npc_walk_tick
+
+def st_set_npc_walk(t: int, tk: int):
+    global npc_walk_t, npc_walk_tick
+    npc_walk_t = t
+    npc_walk_tick = tk
+
+
+def st_shot_t() -> int: return shot_t
+def st_shot_tick() -> int: return shot_tick
+def st_shot_x0() -> int: return shot_x0
+def st_shot_y0() -> int: return shot_y0
+def st_shot_x1() -> int: return shot_x1
+def st_shot_y1() -> int: return shot_y1
+def st_shot_col() -> int: return shot_col
+def st_enemy_pending() -> int: return enemy_pending
+
+def st_set_enemy_pending(v: int):
+    global enemy_pending
+    enemy_pending = v
+
+
+def st_hurt_t() -> int: return hurt_t
+def st_hurt_tick() -> int: return hurt_tick
+def st_hurt_npc() -> int: return hurt_npc
+def st_hurt_kind() -> int: return hurt_kind
+
+def st_set_hurt(t: int, tk: int):
+    global hurt_t, hurt_tick
+    hurt_t = t
+    hurt_tick = tk
+
+
+def fx_trigger_hurt(npc_idx: int, kind: int, tk: int):
+    global hurt_t, hurt_tick, hurt_npc, hurt_kind
+    hurt_t = 3
+    hurt_tick = tk
+    hurt_npc = npc_idx
+    hurt_kind = kind
+
+
+def st_ft_t() -> int: return ft_t
+def st_ft_tick() -> int: return ft_tick
+def st_ft_x() -> int: return ft_x
+def st_ft_y() -> int: return ft_y
+def st_ft_col() -> int: return ft_col
+def st_ft_text() -> str: return ft_text
+
+def st_set_ft(t: int, tk: int):
+    global ft_t, ft_tick
+    ft_t = t
+    ft_tick = tk
+
+def fx_trigger_float(tx: int, ty: int, msg: str, col: int, tk: int):
+    global ft_t, ft_tick, ft_x, ft_y, ft_col, ft_text
+    ft_t = 8
+    ft_tick = tk
+    ft_x = tx
+    ft_y = ty
+    ft_col = col
+    ft_text = msg
+
+
+def st_die_t() -> int: return die_t
+def st_die_tick() -> int: return die_tick
+def st_die_x() -> int: return die_x
+def st_die_y() -> int: return die_y
+
+def st_set_die(t: int, tk: int):
+    global die_t, die_tick
+    die_t = t
+    die_tick = tk
+
+def fx_trigger_die(tx: int, ty: int, tk: int):
+    global die_t, die_tick, die_x, die_y
+    die_t = 6
+    die_tick = tk
+    die_x = tx
+    die_y = ty
+
+def st_set_shot(t: int, tk: int):
+    global shot_t, shot_tick
+    shot_t = t
+    shot_tick = tk
+
+
+def fx_trigger_shot(x0: int, y0: int, x1: int, y1: int, col: int, tk: int):
+    global shot_t, shot_tick, shot_x0, shot_y0, shot_x1, shot_y1, shot_col
+    shot_t = 5
+    shot_tick = tk
+    shot_x0 = x0
+    shot_y0 = y0
+    shot_x1 = x1
+    shot_y1 = y1
+    shot_col = col
+
+
+# ==============================================================================
+# Sound, CRT Log & Crate Flags
+# ==============================================================================
+
+def beep(freq: int, dur: int):
+    if sfx_on == 1:
+        irq.syscall(27, freq, dur, 0)
+
+
+def silence_speaker():
+    cpu.outb(0x61, cpu.inb(0x61) & 0xFC)
+
+
+def set_log(msg: str):
+    global log_line1, log_line2, log_count, log_scroll
+    lseg = spr_seg_get()
+    if lseg == 0:
+        return
+    log_line2 = log_line1
+    log_line1 = msg
+    i = 0
+    while i < 4:
+        mem.copy(lseg, 30144 + i * 64, lseg, 30144 + (i + 1) * 64, 64)
+        i = i + 1
+    mem.fill(lseg, 30400, 0, 64)
+    mem.write_str(lseg, 30400, msg)
+    if log_count < 5:
+        log_count = log_count + 1
+    log_scroll = 0
+
+
+def get_log_line(back_idx: int) -> str:
+    lseg = spr_seg_get()
+    if lseg == 0 or back_idx < 0 or back_idx >= 5 or back_idx >= log_count:
+        return ""
+    slot = 4 - back_idx
+    return mem.read_str(lseg, 30144 + slot * 64, 60)
+
+
+def st_log_count() -> int: return log_count
+def st_log_scroll() -> int: return log_scroll
+
+def st_set_log_scroll(v: int):
+    global log_scroll
+    log_scroll = v
+
+
+def crate_key(tx: int, ty: int) -> int:
+    return cur_loc * 16 + ((tx + ty * 3) & 15)
+
+
+def is_crate_looted(tx: int, ty: int) -> int:
+    return mem.read8(cpu.ds(), crate_used + crate_key(tx, ty))
+
+
+def mark_crate_looted(tx: int, ty: int):
+    mem.write8(cpu.ds(), crate_used + crate_key(tx, ty), 1)
+
+
+def gvar_get(idx: int) -> int:
+    if idx < 0 or idx >= 64:
+        return 0
+    return mem.read8(cpu.ds(), gvars + idx)
+
+
+def gvar_set(idx: int, val: int):
+    if idx >= 0 and idx < 64:
+        mem.write8(cpu.ds(), gvars + idx, val & 0xFF)
+
+
+def qstat_get(idx: int) -> int:
+    if idx < 0 or idx >= 16:
+        return 0
+    return mem.read8(cpu.ds(), qstat + idx)
+
+
+def qstat_set(idx: int, val: int):
+    if idx >= 0 and idx < 16:
+        mem.write8(cpu.ds(), qstat + idx, val & 0xFF)
+
+
+def reset_world_flags():
+    ds = cpu.ds()
+    mem.fill(ds, crate_used, 0, 48)
+    mem.fill(ds, npc_dead, 0, 48)
+    mem.fill(ds, gvars, 0, 64)
+    mem.fill(ds, qstat, 0, 16)

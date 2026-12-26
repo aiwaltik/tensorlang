@@ -1,0 +1,73 @@
+# ==============================================================================
+# LamaOS Kernel v5.0 - COM1 Serial Telemetry & 2 KB Circular dmesg Ring Buffer
+# Segment 0x0800 Layout:
+#   0x002E: klog_head (write index 0..2047)
+#   0x0030: klog_len  (valid byte count 0..2047)
+#   0x1E00..0x25FF: 2,048-byte circular ring buffer
+# ==============================================================================
+
+import mem
+import serial
+
+DMESG_SEG = 0x0800
+DMESG_HEAD_OFF = 0x002E
+DMESG_LEN_OFF = 0x0030
+DMESG_BUF_OFF = 0x1E00
+DMESG_CAP = 2048
+
+def klog_init():
+    serial.init()
+    mem.write16(DMESG_SEG, DMESG_HEAD_OFF, 0)
+    mem.write16(DMESG_SEG, DMESG_LEN_OFF, 0)
+    mem.fill(DMESG_SEG, DMESG_BUF_OFF, 0, DMESG_CAP)
+
+def _dmesg_push_byte(ch):
+    head = mem.read16(DMESG_SEG, DMESG_HEAD_OFF) & 2047
+    used = mem.read16(DMESG_SEG, DMESG_LEN_OFF)
+    mem.write8(DMESG_SEG, DMESG_BUF_OFF + head, ch)
+    head = (head + 1) & 2047
+    mem.write16(DMESG_SEG, DMESG_HEAD_OFF, head)
+    if used < (DMESG_CAP - 1):
+        mem.write16(DMESG_SEG, DMESG_LEN_OFF, used + 1)
+
+def serial_putc(ch):
+    serial.write_byte(ch)
+
+def serial_log_str(txt):
+    serial.log_line(txt)
+
+def serial_log_far(seg, off):
+    cnt = 0
+    while cnt < 192:
+        ch = mem.read8(seg, off + cnt)
+        if ch == 0:
+            break
+        serial.write_byte(ch)
+        _dmesg_push_byte(ch)
+        cnt = cnt + 1
+    serial.write_byte(13)
+    serial.write_byte(10)
+    _dmesg_push_byte(13)
+    _dmesg_push_byte(10)
+    return cnt
+
+def klog_total_len():
+    return mem.read16(DMESG_SEG, DMESG_LEN_OFF)
+
+def klog_read_far(dst_seg, dst_off, max_len):
+    used = mem.read16(DMESG_SEG, DMESG_LEN_OFF)
+    head = mem.read16(DMESG_SEG, DMESG_HEAD_OFF) & 2047
+    limit = max_len
+    if limit == 0 or limit > (DMESG_CAP - 1):
+        limit = DMESG_CAP - 1
+    to_copy = used
+    if to_copy > limit:
+        to_copy = limit
+    start_idx = (head + DMESG_CAP - to_copy) & 2047
+    i = 0
+    while i < to_copy:
+        b = mem.read8(DMESG_SEG, DMESG_BUF_OFF + ((start_idx + i) & 2047))
+        mem.write8(dst_seg, dst_off + i, b)
+        i = i + 1
+    mem.write8(dst_seg, dst_off + to_copy, 0)
+    return to_copy

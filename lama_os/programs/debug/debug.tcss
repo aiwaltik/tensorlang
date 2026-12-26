@@ -1,0 +1,74 @@
+/* LamaOS v4.0 - DEBUG.BIN TCSS Stylesheet */
+:root {
+    --bg: CYAN;
+    --win-bg: LIGHT_GRAY;
+    --panel-bg: BLACK;
+    --accent: BLUE;
+    --highlight: LIGHT_CYAN;
+    --ok: LIGHT_GREEN;
+    --warn: YELLOW;
+    --danger: LIGHT_RED;
+    --pad: 4px;
+    --gap: 4px;
+}
+
+Window {
+    x: 4px;
+    y: 4px;
+    width: 312px;
+    height: 192px;
+    background-color: var(--win-bg);
+    accent-color: var(--accent);
+    padding: 4px;
+}
+
+FlexBox {
+    display: flex;
+    flex-direction: row;
+    justify-content: space-between;
+    align-items: center;
+    padding: 4px;
+    gap: 4px;
+}
+
+Grid {
+    display: grid;
+    columns: 2;
+    rows: 2;
+    padding: 4px;
+    grid-gap: 4px;
+}
+
+Panel {
+    background-color: var(--panel-bg);
+    color: var(--highlight);
+    padding: 4px;
+}
+
+ProgressBar {
+    background-color: DARK_GRAY;
+    accent-color: var(--ok);
+    height: 10px;
+}
+
+Button {
+    background-color: var(--win-bg);
+    color: BLACK;
+    padding: 4px;
+    height: 16px;
+}
+
+Button:hover {
+    background-color: WHITE;
+    color: var(--accent);
+}
+
+Button:pressed {
+    background-color: DARK_GRAY;
+    color: WHITE;
+}
+
+Label {
+    color: var(--highlight);
+    padding: 0px;
+}

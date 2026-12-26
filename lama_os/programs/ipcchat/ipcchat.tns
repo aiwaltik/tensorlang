@@ -1,0 +1,590 @@
+# ==============================================================================
+# LamaOS v5.0 - 8-Channel Kernel FIFO IPC Messenger (IPCCHAT.BIN)
+# Real syscall 25 (send/recv/stat/clear) across channels 0..7.
+# Printable keys (including q, c, 1, 2, 3) NEVER hijack message typing!
+# Use ESC or /quit to exit; F1..F8, Tab, or /ch 0..7 to switch channels.
+# ==============================================================================
+
+import vga
+import color
+import keyb
+import cpu
+import mem
+import irq
+import mouse
+from api.sys_api import sys_get_arg, sys_set_arg, kticks
+from api.ipc_api import ipc_send, ipc_recv, ipc_stat, ipc_clear
+from api.ui_api import ui_hit_rect, ui_hit_close
+from api.gfx_primitives import clear_screen_color, fill_rect, draw_Beveled_Box, draw_Button, draw_Window
+
+KDATA_SEG = 0x0800
+KOFF_KIPC_QUEUES = 0x3600
+KOFF_KIPC_META = 0x3E00
+
+bg_col = color.CYAN
+win_col = color.LIGHT_GRAY
+acc_col = color.BLUE
+
+cur_ch = 0
+inp_buf = mem.buffer(68)
+inp_len = 0
+recv_buf = mem.buffer(68)
+last_recv_buf = mem.buffer(68)
+slot_tmp = mem.buffer(68)
+num_buf = mem.buffer(12)
+hex_buf = mem.buffer(8)
+
+status_msg = "Type freely! F1-F8/Tab:Ch F9:Recv Esc:Exit"
+
+def _u16_str(val: int) -> str:
+    ds = cpu.ds()
+    v = val & 0xFFFF
+    if v == 0:
+        return "0"
+    tmp = mem.buffer(8)
+    n = 0
+    while v != 0 and n < 6:
+        rem = cpu.umod(v, 10)
+        mem.write8(ds, tmp + n, 48 + rem)
+        v = cpu.udiv(v, 10)
+        n = n + 1
+    i = 0
+    while i < n:
+        mem.write8(ds, num_buf + i, mem.read8(ds, tmp + (n - 1 - i)))
+        i = i + 1
+    mem.write8(ds, num_buf + n, 0)
+    return mem.read_str(ds, num_buf, 10)
+
+def _hex4_str(val: int) -> str:
+    ds = cpu.ds()
+    mem.write8(ds, hex_buf, 48)
+    mem.write8(ds, hex_buf + 1, 120)
+    i = 0
+    while i < 4:
+        nib = cpu.shr(val, 12 - i * 4) & 15
+        if nib < 10:
+            mem.write8(ds, hex_buf + 2 + i, 48 + nib)
+        else:
+            mem.write8(ds, hex_buf + 2 + i, 55 + nib)
+        i = i + 1
+    mem.write8(ds, hex_buf + 6, 0)
+    return mem.read_str(ds, hex_buf, 7)
+
+def _ch_meta(ch: int) -> int:
+    return KOFF_KIPC_META + ((ch & 7) * 16)
+
+def _ch_queued(ch: int) -> int:
+    return mem.read16(KDATA_SEG, _ch_meta(ch) + 4)
+
+def _ch_head(ch: int) -> int:
+    return mem.read16(KDATA_SEG, _ch_meta(ch)) & 3
+
+def _ch_tail(ch: int) -> int:
+    return mem.read16(KDATA_SEG, _ch_meta(ch) + 2) & 3
+
+def _ch_sender(ch: int) -> int:
+    return mem.read16(KDATA_SEG, _ch_meta(ch) + 10)
+
+def _peek_slot_str(ch: int, slot: int, max_chars: int) -> str:
+    ds = cpu.ds()
+    off = KOFF_KIPC_QUEUES + ((ch & 7) * 256) + ((slot & 3) * 64)
+    mem.copy_str(ds, slot_tmp, KDATA_SEG, off, max_chars)
+    return mem.read_str(ds, slot_tmp, max_chars)
+
+def _peek_latest_str(ch: int, max_chars: int) -> str:
+    q = _ch_queued(ch)
+    if q > 0:
+        return _peek_slot_str(ch, _ch_head(ch), max_chars)
+    tl = _ch_tail(ch)
+    return _peek_slot_str(ch, (tl + 3) & 3, max_chars)
+
+def _clear_inp():
+    global inp_len
+    inp_len = 0
+    mem.write8(cpu.ds(), inp_buf, 0)
+
+def _do_send_buf(buf_off: int):
+    global status_msg
+    n = irq.syscall(25, cur_ch, buf_off, 0)
+    q = _ch_queued(cur_ch)
+    status_msg = f"Sent {n}B -> CH{cur_ch} (FIFO {q}/4)"
+
+def _do_recv_pop():
+    global status_msg
+    ds = cpu.ds()
+    q_before = _ch_queued(cur_ch)
+    mem.write8(ds, recv_buf, 0)
+    n = irq.syscall(25, cur_ch, recv_buf, 1)
+    mem.copy_str(ds, last_recv_buf, ds, recv_buf, 63)
+    msg = mem.read_str(ds, recv_buf, 22)
+    q_after = _ch_queued(cur_ch)
+    if q_before > 0:
+        status_msg = f"Pop CH{cur_ch}({q_after}/4): {msg}"
+    elif n > 0:
+        status_msg = f"Last CH{cur_ch}(0/4): {msg}"
+    else:
+        status_msg = f"CH{cur_ch} FIFO is empty"
+
+def _do_clear_ch(ch: int):
+    global status_msg
+    ipc_clear(ch)
+    if ch == cur_ch:
+        mem.write8(cpu.ds(), last_recv_buf, 0)
+    status_msg = f"Cleared CH{ch} FIFO ring"
+
+def _to_lower(c: int) -> int:
+    if c >= 65 and c <= 90:
+        return c + 32
+    return c
+
+def _match_cmd(cmd_str: str) -> int:
+    ds = cpu.ds()
+    c_off = mem.addr(cmd_str)
+    i = 0
+    while i < 16:
+        cb = mem.read8(ds, c_off + i)
+        ca = _to_lower(mem.read8(ds, inp_buf + i))
+        if cb == 0:
+            if ca == 0 or ca == 32:
+                return 1
+            return 0
+        if ca != cb:
+            return 0
+        i = i + 1
+    return 0
+
+def _handle_enter() -> int:
+    # Returns 0 to exit app (/quit), 1 to stay running
+    global cur_ch, status_msg
+    ds = cpu.ds()
+    if inp_len <= 0:
+        return 1
+    mem.write8(ds, inp_buf + inp_len, 0)
+
+    if mem.read8(ds, inp_buf) == 47:
+        if _match_cmd("/quit") == 1 or _match_cmd("/exit") == 1 or _match_cmd("/q") == 1:
+            _clear_inp()
+            return 0
+        if _match_cmd("/clearall") == 1:
+            c = 0
+            while c < 8:
+                ipc_clear(c)
+                c = c + 1
+            mem.write8(ds, last_recv_buf, 0)
+            status_msg = "Cleared all 8 IPC channels (0..7)"
+            _clear_inp()
+            return 1
+        if _match_cmd("/clear") == 1:
+            _do_clear_ch(cur_ch)
+            _clear_inp()
+            return 1
+        if _match_cmd("/recv") == 1 or _match_cmd("/pop") == 1:
+            _do_recv_pop()
+            _clear_inp()
+            return 1
+        if _match_cmd("/stat") == 1:
+            tot = 0
+            qd = 0
+            c = 0
+            while c < 8:
+                tot = tot + ipc_stat(c)
+                qd = qd + _ch_queued(c)
+                c = c + 1
+            tot_s = _u16_str(tot)
+            status_msg = f"IPC Bus: {tot_s} total sent, {qd} queued"
+            _clear_inp()
+            return 1
+        if _match_cmd("/ch") == 1:
+            i = 3
+            while i < inp_len and mem.read8(ds, inp_buf + i) == 32:
+                i = i + 1
+            d = mem.read8(ds, inp_buf + i)
+            if d >= 48 and d <= 55:
+                cur_ch = d - 48
+                status_msg = f"Switched to IPC Channel {cur_ch}"
+            else:
+                status_msg = "Usage: /ch 0..7 | /clear | /recv | /quit"
+            _clear_inp()
+            return 1
+        status_msg = "Cmds: /ch 0..7 /recv /clear /stat /quit"
+        _clear_inp()
+        return 1
+
+    _do_send_buf(inp_buf)
+    _clear_inp()
+    return 1
+
+def draw_ipcchat_ui():
+    ds = cpu.ds()
+    vga.use_buffer()
+    clear_screen_color(bg_col)
+    draw_Window(4, 4, 312, 192, win_col, acc_col, "LamaChat v5.0 - 8-Ch Kernel IPC", 1)
+
+    # 1. 8 Channel Tabs [0..7] (y=21..34)
+    ch = 0
+    while ch < 8:
+        tx = 10 + ch * 38
+        q_cnt = _ch_queued(ch)
+        face = win_col
+        pr = 0
+        if ch == cur_ch:
+            face = color.LIGHT_CYAN
+            pr = 1
+        elif q_cnt > 0:
+            face = color.LIGHT_GREEN
+        lbl = f"C{ch}:{q_cnt}"
+        draw_Button(tx, 21, 36, 14, face, lbl, pr)
+        ch = ch + 1
+
+    # 2. Active Channel 4-Slot FIFO Inspector (y=36..92)
+    draw_Beveled_Box(10, 36, 300, 57, color.BLACK, 1)
+    q_cur = _ch_queued(cur_ch)
+    tot_cur = _u16_str(ipc_stat(cur_ch))
+    hd = _ch_head(cur_ch)
+    tl = _ch_tail(cur_ch)
+    snd_hex = _hex4_str(_ch_sender(cur_ch))
+    hdr_s = f"CH{cur_ch} FIFO Q:{q_cur}/4 Sent:{tot_cur} DS:{snd_hex}"
+    if len(hdr_s) > 36:
+        hdr_s = hdr_s[:36]
+    vga.draw_text(14, 39, hdr_s, color.LIGHT_CYAN)
+
+    s = 0
+    while s < 4:
+        ry = 49 + s * 10
+        s_txt = _peek_slot_str(cur_ch, s, 29)
+        if len(s_txt) == 0:
+            s_txt = "(empty)"
+        in_queue = 0
+        idx = 0
+        while idx < q_cur:
+            if ((hd + idx) & 3) == s:
+                in_queue = 1
+            idx = idx + 1
+        tag = "  "
+        scol = color.DARK_GRAY
+        if s == hd and q_cur > 0:
+            tag = "H>"
+            scol = color.LIGHT_GREEN
+        elif in_queue == 1:
+            tag = " +"
+            scol = color.WHITE
+        elif s == ((tl + 3) & 3) and len(s_txt) > 0 and s_txt != "(empty)":
+            tag = " *"
+            scol = color.YELLOW
+        vga.draw_text(14, ry, f"{tag}[{s}] {s_txt}", scol)
+        s = s + 1
+
+    # 3. 8-Channel Compact Summary Grid (2 cols x 4 rows, y=95..134)
+    draw_Beveled_Box(10, 95, 300, 40, color.BLACK, 1)
+    r = 0
+    while r < 4:
+        ry = 97 + r * 9
+        # Left column: CH 0..3
+        c_l = r
+        ql = _ch_queued(c_l)
+        pl = _peek_latest_str(c_l, 11)
+        if len(pl) == 0:
+            pl = "-"
+        col_l = color.WHITE
+        if c_l == cur_ch:
+            col_l = color.YELLOW
+        elif ql > 0:
+            col_l = color.LIGHT_GREEN
+        vga.draw_text(14, ry, f"{c_l}[{ql}]{pl}", col_l)
+
+        # Right column: CH 4..7
+        c_r = r + 4
+        qr = _ch_queued(c_r)
+        pr_s = _peek_latest_str(c_r, 11)
+        if len(pr_s) == 0:
+            pr_s = "-"
+        col_r = color.WHITE
+        if c_r == cur_ch:
+            col_r = color.YELLOW
+        elif qr > 0:
+            col_r = color.LIGHT_GREEN
+        vga.draw_text(162, ry, f"{c_r}[{qr}]{pr_s}", col_r)
+        r = r + 1
+
+    # 4. Free-Text Message Input Box (ASCII 32..126 + CP866 128..255) (y=137..151)
+    draw_Beveled_Box(10, 137, 246, 15, color.WHITE, 1)
+    mem.write8(ds, inp_buf + inp_len, 0)
+    vis_off = 0
+    if inp_len > 27:
+        vis_off = inp_len - 27
+    vis_str = mem.read_str(ds, inp_buf + vis_off, 27)
+    vga.draw_text(14, 141, f">{vis_str}_", color.BLACK)
+    draw_Button(258, 137, 52, 15, win_col, "Send", 0)
+
+    # 5. Status Bar & Action Buttons
+    draw_Beveled_Box(10, 154, 300, 13, color.BLACK, 1)
+    st_s = status_msg
+    if len(st_s) > 36:
+        st_s = st_s[:36]
+    vga.draw_text(14, 157, st_s, color.LIGHT_GREEN)
+
+    draw_Button(10, 169, 72, 17, win_col, "Recv[F9]", 0)
+    draw_Button(85, 169, 72, 17, win_col, "Clr[F10]", 0)
+    draw_Button(160, 169, 44, 17, win_col, "Ping", 0)
+    draw_Button(207, 169, 44, 17, win_col, "Ch+1", 0)
+    draw_Button(254, 169, 56, 17, win_col, "Esc:Ex", 0)
+
+def _wait_mouse_up():
+    while mouse.click() == 1:
+        mouse.update()
+
+def _run_cli(raw_arg: str) -> int:
+    # Optional CLI mode: ipcchat send <ch> <msg> | recv <ch> | clear <ch> | stat
+    ds = cpu.ds()
+    if len(raw_arg) == 0:
+        return 0
+    color.set(color.WHITE)
+    cbuf = mem.buffer(96)
+    mem.write_str(ds, cbuf, raw_arg)
+    if raw_arg == "-h" or raw_arg == "--help" or raw_arg == "help":
+        print(f"{color.LIGHT_CYAN}LamaChat v5.0 CLI{color.WHITE} - Usage: ipcchat [stat | send <0..7> <msg> | recv <0..7> | clear <0..7>]")
+        return 1
+    if raw_arg == "stat":
+        c = 0
+        while c < 8:
+            st = _u16_str(ipc_stat(c))
+            qd = _ch_queued(c)
+            pv = _peek_latest_str(c, 32)
+            print(f"CH{c}: queued={qd}/4 total_sent={st} latest='{pv}'")
+            c = c + 1
+        return 1
+    if len(raw_arg) >= 6 and raw_arg[:4] == "recv":
+        ch = ord(raw_arg[5]) - 48
+        if ch >= 0 and ch <= 7:
+            m = ipc_recv(ch)
+            print(f"CH{ch} recv: {m}")
+            return 1
+    if len(raw_arg) >= 7 and raw_arg[:5] == "clear":
+        ch = ord(raw_arg[6]) - 48
+        if ch >= 0 and ch <= 7:
+            ipc_clear(ch)
+            print(f"Cleared CH{ch}")
+            return 1
+    if len(raw_arg) >= 8 and raw_arg[:4] == "send":
+        ch = ord(raw_arg[5]) - 48
+        if ch >= 0 and ch <= 7:
+            msg = raw_arg[7:]
+            ipc_send(ch, msg)
+            print(f"Sent to CH{ch}: {msg}")
+            return 1
+    return 0
+
+def _parse_csv_col(buf_off: int, idx: int, def_v: int) -> int:
+    ds = cpu.ds()
+    cur = 0
+    val = 0
+    has = 0
+    i = 0
+    while i < 20:
+        c = mem.read8(ds, buf_off + i)
+        if c == 0 or c == 10 or c == 13 or c == 44:
+            if cur == idx:
+                if has == 1 and val <= 255:
+                    return val
+                return def_v
+            if c != 44:
+                return def_v
+            cur = cur + 1
+            val = 0
+            has = 0
+        elif c >= 48 and c <= 57 and cur == idx:
+            val = val * 10 + (c - 48)
+            has = 1
+        i = i + 1
+    return def_v
+
+def _load_theme_cols():
+    global bg_col, win_col, acc_col
+    if mem.read16(0, 0x81 * 4 + 2) != 0 and mem.read16(0x0800, 0x0000) == 0x4C4B and mem.read16(0x0800, 0x001E) == 1:
+        pk = irq.int86(0x81, 4, 0, 0, 0)
+        if pk != 0xFFFF:
+            bg_col = pk & 0xFF
+            win_col = cpu.shr(pk, 8) & 0xFF
+            acc_col = irq.bx() & 0xFF
+            return
+    tbuf = mem.buffer(24)
+    n = irq.syscall(12, mem.addr("/ETC/SYS.CFG"), tbuf, 20)
+    if n == 0 or n == 0xFFFF:
+        n = irq.syscall(12, mem.addr("SYS.CFG"), tbuf, 20)
+    if n >= 5 and n != 0xFFFF:
+        mem.write8(cpu.ds(), tbuf + n, 0)
+        bg_col = _parse_csv_col(tbuf, 0, color.CYAN)
+        win_col = _parse_csv_col(tbuf, 1, color.LIGHT_GRAY)
+        acc_col = _parse_csv_col(tbuf, 2, color.BLUE)
+
+def main():
+    global cur_ch, inp_len, status_msg
+
+    raw_arg = sys_get_arg().strip()
+    sys_set_arg("")
+    if _run_cli(raw_arg) == 1:
+        return
+
+    _load_theme_cols()
+
+    _clear_inp()
+    mem.write8(cpu.ds(), last_recv_buf, 0)
+
+    vga.init(0x13)
+    mouse.init()
+    mouse.update()
+    old_click = mouse.click()
+
+    draw_ipcchat_ui()
+    mouse.draw(mouse.x(), mouse.y())
+
+    last_poll = kticks()
+    last_tot_sum = 0
+    c = 0
+    while c < 8:
+        last_tot_sum = last_tot_sum + ipc_stat(c)
+        c = c + 1
+
+    running = 1
+    while running == 1:
+        mouse.update()
+        mx = mouse.x()
+        my = mouse.y()
+        cur_click = mouse.click()
+        just_clicked = 0
+        if cur_click == 1 and old_click == 0:
+            just_clicked = 1
+        old_click = cur_click
+
+        need_draw = 0
+
+        # Poll for external IPC traffic every ~9 PIT ticks
+        now_t = kticks()
+        if cpu.uge((now_t - last_poll) & 0xFFFF, 9):
+            last_poll = now_t
+            cur_sum = 0
+            ci = 0
+            while ci < 8:
+                cur_sum = cur_sum + ipc_stat(ci)
+                ci = ci + 1
+            if cur_sum != last_tot_sum:
+                last_tot_sum = cur_sum
+                need_draw = 1
+
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            sc = cpu.shr(k, 8) & 0xFF
+            need_draw = 1
+            if ka == 27 or sc == 1:
+                running = 0
+                need_draw = 0
+            elif ka == 0 and sc >= 59 and sc <= 66:
+                # F1..F8 -> Channel 0..7
+                cur_ch = sc - 59
+                status_msg = f"Switched to IPC Channel {cur_ch}"
+            elif ka == 0 and sc == 67:
+                # F9 -> FIFO Recv Pop
+                _do_recv_pop()
+            elif ka == 0 and sc == 68:
+                # F10 -> Clear current channel
+                _do_clear_ch(cur_ch)
+            elif ka == 0 and sc == 72:
+                cur_ch = (cur_ch + 7) & 7
+                status_msg = f"Switched to IPC Channel {cur_ch}"
+            elif ka == 0 and sc == 80:
+                cur_ch = (cur_ch + 1) & 7
+                status_msg = f"Switched to IPC Channel {cur_ch}"
+            elif ka == 9:
+                cur_ch = (cur_ch + 1) & 7
+                status_msg = f"Cycled to IPC Channel {cur_ch}"
+            elif ka == 13:
+                if _handle_enter() == 0:
+                    running = 0
+                    need_draw = 0
+            elif ka == 8:
+                if inp_len > 0:
+                    inp_len = inp_len - 1
+                    mem.write8(cpu.ds(), inp_buf + inp_len, 0)
+            elif (ka >= 32 and ka <= 126) or ka >= 128:
+                # ALL printable ASCII (32..126) and CP866 Cyrillic/extended (128..255) go straight to message text!
+                if inp_len < 62:
+                    mem.write8(cpu.ds(), inp_buf + inp_len, ka)
+                    inp_len = inp_len + 1
+                    mem.write8(cpu.ds(), inp_buf + inp_len, 0)
+            else:
+                need_draw = 0
+
+        if just_clicked == 1 and running == 1:
+            if ui_hit_close(mx, my, 4, 4, 312) == 1 or ui_hit_rect(mx, my, 254, 169, 56, 17) == 1:
+                _wait_mouse_up()
+                running = 0
+            elif ui_hit_rect(mx, my, 10, 21, 302, 14) == 1:
+                clicked_ch = (mx - 10) // 38
+                if clicked_ch >= 0 and clicked_ch <= 7:
+                    cur_ch = clicked_ch
+                    status_msg = f"Selected IPC Channel {cur_ch}"
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+            elif ui_hit_rect(mx, my, 10, 95, 300, 40) == 1:
+                row = (my - 97) // 9
+                if row < 0:
+                    row = 0
+                if row > 3:
+                    row = 3
+                if mx >= 160:
+                    cur_ch = row + 4
+                else:
+                    cur_ch = row
+                status_msg = f"Selected IPC Channel {cur_ch}"
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+            elif ui_hit_rect(mx, my, 258, 137, 52, 15) == 1:
+                if _handle_enter() == 0:
+                    _wait_mouse_up()
+                    running = 0
+                else:
+                    _wait_mouse_up()
+                    old_click = 0
+                    need_draw = 1
+            elif ui_hit_rect(mx, my, 10, 169, 72, 17) == 1:
+                _do_recv_pop()
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+            elif ui_hit_rect(mx, my, 85, 169, 72, 17) == 1:
+                _do_clear_ch(cur_ch)
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+            elif ui_hit_rect(mx, my, 160, 169, 44, 17) == 1:
+                ipc_send(cur_ch, "IPC_PING_V5")
+                q_now = _ch_queued(cur_ch)
+                status_msg = f"Sent IPC_PING_V5 -> CH{cur_ch} ({q_now}/4)"
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+            elif ui_hit_rect(mx, my, 207, 169, 44, 17) == 1:
+                cur_ch = (cur_ch + 1) & 7
+                status_msg = f"Cycled to IPC Channel {cur_ch}"
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+
+        if need_draw == 1 and running == 1:
+            last_tot_sum = 0
+            ci = 0
+            while ci < 8:
+                last_tot_sum = last_tot_sum + ipc_stat(ci)
+                ci = ci + 1
+            draw_ipcchat_ui()
+            mouse.draw(mouse.x(), mouse.y())
+
+        cpu.idle()
+
+    mouse.shutdown()
+    vga.reset()
+
+main()

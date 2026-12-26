@@ -1,0 +1,1430 @@
+# ==============================================================================
+# LamaOS v5.0 - LamaPackage (.LPK v1) Manager & Verifier (PKG.BIN)
+# Real 32-byte LPK1 format + CRC16-CCITT (0x1021) + /ETC/PKGS.DB Manifest
+# Supports CLI (list, pack, install, verify, remove) & Mode 0x13 Interactive UI
+# ==============================================================================
+
+import vga
+import color
+import keyb
+import cpu
+import mem
+import irq
+import mouse
+from api.sys_api import sys_get_arg, sys_set_arg, sys_mcb_alloc, sys_mcb_free
+from api.fs_api import (
+    fs_exists,
+    fs_size,
+    fs_delete,
+    fs_count,
+    fs_open,
+    fs_read_fd,
+    fs_write_fd,
+    fs_seek,
+    fs_close,
+    fs_mkdir,
+    fs_is_dir,
+)
+from api.net_api import net_sysnet_ready, net_is_up, net_http_get_file
+from api.ui_api import ui_scrollbar, ui_hit_rect, ui_hit_close
+from api.gfx_primitives import clear_screen_color, fill_rect, draw_Beveled_Box, draw_Button, draw_Window
+
+# LPK1 32-byte header layout:
+#   +0..3   : 'L','P','K','1' (4 B)
+#   +4..15  : package_name (12 B ASCIIZ 8.3, e.g. "CALC.BIN")
+#   +16..17 : version (u16 LE, default 1)
+#   +18..19 : payload_len (u16 LE)
+#   +20..21 : crc16_ccitt (u16 LE, poly 0x1021, init 0xFFFF)
+#   +22     : target_dir_code (u8: 0=/BIN, 1=/DOC, 2=/HOME)
+#   +23..31 : reserved (9 B zeros)
+
+VISIBLE_ROWS = 8
+MAX_ITEMS = 96
+ITEM_STRIDE = 32
+# Per item in list_seg (32 B):
+#   +0..15 : name (16 B ASCIIZ)
+#   +16..17: size (u16)
+#   +18..19: crc16 (u16, 0 if not yet computed)
+#   +20    : kind (0=/BIN file, 1=/HOME LPK, 2=DB manifest)
+#   +21    : dir_code (0=/BIN, 1=/DOC, 2=/HOME)
+#   +22..23: version (u16)
+
+bg_col = color.CYAN
+win_col = color.LIGHT_GRAY
+acc_col = color.BLUE
+
+list_seg = 0
+item_count = 0
+tab_idx = 0
+sel_idx = 0
+scroll_top = 0
+status_msg = "Ready - [P]Pack [V]Verify [I]Install"
+
+hdr_buf = mem.buffer(32)
+chunk_buf = mem.buffer(512)
+db_buf = mem.buffer(1024)
+db_out = mem.buffer(1024)
+cwd_save = mem.buffer(128)
+name_tmp = mem.buffer(24)
+path_a = mem.buffer(80)
+path_b = mem.buffer(80)
+tok0 = mem.buffer(24)
+tok1 = mem.buffer(80)
+tok2 = mem.buffer(80)
+num_buf = mem.buffer(12)
+hex_buf = mem.buffer(8)
+
+# Parsed LPK metadata globals
+lpk_hdr_len = 32
+lpk_ver = 1
+lpk_size = 0
+lpk_crc = 0
+lpk_dir = 0
+lpk_name_buf = mem.buffer(16)
+
+def _vec82_ok() -> int:
+    if mem.read16(0, 0x82 * 4 + 2) != 0 and net_sysnet_ready() == 1:
+        return 1
+    return 0
+
+def _to_upper(c: int) -> int:
+    if c >= 97 and c <= 122:
+        return c - 32
+    return c
+
+def _to_lower(c: int) -> int:
+    if c >= 65 and c <= 90:
+        return c + 32
+    return c
+
+def _u16_str(val: int) -> str:
+    ds = cpu.ds()
+    v = val & 0xFFFF
+    if v == 0:
+        return "0"
+    tmp = mem.buffer(8)
+    n = 0
+    while v != 0 and n < 6:
+        rem = cpu.umod(v, 10)
+        mem.write8(ds, tmp + n, 48 + rem)
+        v = cpu.udiv(v, 10)
+        n = n + 1
+    i = 0
+    while i < n:
+        mem.write8(ds, num_buf + i, mem.read8(ds, tmp + (n - 1 - i)))
+        i = i + 1
+    mem.write8(ds, num_buf + n, 0)
+    return mem.read_str(ds, num_buf, 10)
+
+def _hex4_str(val: int) -> str:
+    ds = cpu.ds()
+    mem.write8(ds, hex_buf, 48)
+    mem.write8(ds, hex_buf + 1, 120)
+    i = 0
+    while i < 4:
+        nib = cpu.shr(val, 12 - i * 4) & 15
+        if nib < 10:
+            mem.write8(ds, hex_buf + 2 + i, 48 + nib)
+        else:
+            mem.write8(ds, hex_buf + 2 + i, 55 + nib)
+        i = i + 1
+    mem.write8(ds, hex_buf + 6, 0)
+    return mem.read_str(ds, hex_buf, 7)
+
+def crc16_update(crc_in: int, buf_off: int, length: int) -> int:
+    ds = cpu.ds()
+    crc = crc_in & 0xFFFF
+    i = 0
+    while i < length:
+        b = mem.read8(ds, buf_off + i) & 0xFF
+        crc = (crc ^ cpu.shl(b, 8)) & 0xFFFF
+        bit = 0
+        while bit < 8:
+            if (crc & 0x8000) != 0:
+                crc = (cpu.shl(crc, 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = cpu.shl(crc, 1) & 0xFFFF
+            bit = bit + 1
+        i = i + 1
+    return crc & 0xFFFF
+
+def _dir_code_path(code: int) -> str:
+    if code == 1:
+        return "/DOC"
+    if code == 2:
+        return "/HOME"
+    return "/BIN"
+
+def _extract_basename_upper(src_path: str, dst_off: int) -> int:
+    ds = cpu.ds()
+    s_off = mem.addr(src_path)
+    slen = mem.str_len(ds, s_off, 78)
+    last_sep = -1
+    i = 0
+    while i < slen:
+        c = mem.read8(ds, s_off + i)
+        if c == 47 or c == 92 or c == 58:
+            last_sep = i
+        i = i + 1
+    start = last_sep + 1
+    out_i = 0
+    while start + out_i < slen and out_i < 12:
+        ch = _to_upper(mem.read8(ds, s_off + start + out_i))
+        if ch == 32:
+            break
+        mem.write8(ds, dst_off + out_i, ch)
+        out_i = out_i + 1
+    mem.write8(ds, dst_off + out_i, 0)
+    return out_i
+
+def _ends_with_ci(s_str: str, ext_str: str) -> int:
+    slen = len(s_str)
+    elen = len(ext_str)
+    if slen < elen:
+        return 0
+    i = 0
+    while i < elen:
+        if _to_upper(ord(s_str[slen - elen + i])) != _to_upper(ord(ext_str[i])):
+            return 0
+        i = i + 1
+    return 1
+
+def _starts_with_http(s_str: str) -> int:
+    if len(s_str) < 7:
+        return 0
+    if _to_lower(ord(s_str[0])) == 104 and _to_lower(ord(s_str[1])) == 116 and _to_lower(ord(s_str[2])) == 116 and _to_lower(ord(s_str[3])) == 112 and ord(s_str[4]) == 58:
+        return 1
+    return 0
+
+def _infer_dir_code(src_path: str, bname_str: str) -> int:
+    if _ends_with_ci(bname_str, ".TML") == 1 or _ends_with_ci(bname_str, ".TXT") == 1 or _ends_with_ci(bname_str, ".MD") == 1:
+        return 1
+    if _ends_with_ci(bname_str, ".BIN") == 1:
+        return 0
+    if len(src_path) >= 5:
+        if _to_upper(ord(src_path[1])) == 68 and _to_upper(ord(src_path[2])) == 79 and _to_upper(ord(src_path[3])) == 67:
+            return 1
+        if _to_upper(ord(src_path[1])) == 72 and _to_upper(ord(src_path[2])) == 79 and _to_upper(ord(src_path[3])) == 77:
+            return 2
+    return 0
+
+def _default_lpk_out(bname_off: int) -> str:
+    ds = cpu.ds()
+    stem = mem.buffer(12)
+    i = 0
+    while i < 8:
+        c = mem.read8(ds, bname_off + i)
+        if c == 0 or c == 46:
+            break
+        mem.write8(ds, stem + i, _to_upper(c))
+        i = i + 1
+    mem.write8(ds, stem + i, 0)
+    if i == 0:
+        return "/HOME/OUT.LPK"
+    s = mem.read_str(ds, stem, 8)
+    if fs_is_dir("/HOME") == 0:
+        fs_mkdir("/HOME")
+    return "/HOME/" + s + ".LPK"
+
+def _resolve_existing_src(raw_path: str) -> str:
+    if fs_exists(raw_path) != 0:
+        return raw_path
+    p_bin = "/BIN/" + raw_path
+    if fs_exists(p_bin) != 0:
+        return p_bin
+    if _ends_with_ci(raw_path, ".BIN") == 0:
+        p_bin2 = "/BIN/" + raw_path + ".BIN"
+        if fs_exists(p_bin2) != 0:
+            return p_bin2
+    p_home = "/HOME/" + raw_path
+    if fs_exists(p_home) != 0:
+        return p_home
+    p_doc = "/DOC/" + raw_path
+    if fs_exists(p_doc) != 0:
+        return p_doc
+    return raw_path
+
+def _resolve_lpk_path(raw_path: str) -> str:
+    if fs_exists(raw_path) != 0:
+        return raw_path
+    p_home = "/HOME/" + raw_path
+    if fs_exists(p_home) != 0:
+        return p_home
+    if _ends_with_ci(raw_path, ".LPK") == 0:
+        p_home2 = "/HOME/" + raw_path + ".LPK"
+        if fs_exists(p_home2) != 0:
+            return p_home2
+        p_cwd2 = raw_path + ".LPK"
+        if fs_exists(p_cwd2) != 0:
+            return p_cwd2
+    return raw_path
+
+def _is_protected_bin(bname: str) -> int:
+    ds = cpu.ds()
+    ubuf = mem.buffer(16)
+    _extract_basename_upper(bname, ubuf)
+    u = mem.read_str(ds, ubuf, 14)
+    if u == "KERNEL.BIN" or u == "SHELL.BIN" or u == "GUI.BIN" or u == "CONTROL.BIN" or u == "PKG.BIN" or u == "SYSUI.BIN" or u == "SYSNET.BIN":
+        return 1
+    return 0
+
+def _parse_lpk_header_fd(fd: int) -> int:
+    # Reads LPK1 header from open fd; populates lpk_* globals. Returns 1 on valid header, 0 otherwise.
+    global lpk_hdr_len, lpk_ver, lpk_size, lpk_crc, lpk_dir
+    ds = cpu.ds()
+    mem.fill(ds, hdr_buf, 0, 32)
+    got = fs_read_fd(fd, hdr_buf, 32)
+    if got < 24 or got == 0xFFFF:
+        return 0
+    if mem.read8(ds, hdr_buf) != 76 or mem.read8(ds, hdr_buf + 1) != 80 or mem.read8(ds, hdr_buf + 2) != 75 or mem.read8(ds, hdr_buf + 3) != 49:
+        return 0
+
+    b4 = mem.read8(ds, hdr_buf + 4)
+    b5 = mem.read8(ds, hdr_buf + 5)
+    mem.fill(ds, lpk_name_buf, 0, 16)
+
+    if b4 >= 33 and got == 32:
+        # Standard 32-byte LamaPackage v1 header
+        lpk_hdr_len = 32
+        i = 0
+        while i < 12:
+            ch = mem.read8(ds, hdr_buf + 4 + i)
+            if ch == 0:
+                break
+            mem.write8(ds, lpk_name_buf + i, _to_upper(ch))
+            i = i + 1
+        mem.write8(ds, lpk_name_buf + i, 0)
+        lpk_ver = mem.read16(ds, hdr_buf + 16)
+        lpk_size = mem.read16(ds, hdr_buf + 18)
+        lpk_crc = mem.read16(ds, hdr_buf + 20)
+        lpk_dir = mem.read8(ds, hdr_buf + 22)
+        if lpk_dir > 2:
+            lpk_dir = 0
+    elif b4 >= 1 and b4 <= 16 and b5 == 0:
+        # Compatible 24-byte LPK1 header from LamaNet HTTP Repo
+        lpk_hdr_len = 24
+        lpk_ver = b4
+        lpk_crc = mem.read16(ds, hdr_buf + 6)
+        lpk_size = mem.read16(ds, hdr_buf + 8)
+        lpk_dir = 0
+        i = 0
+        while i < 12:
+            ch = mem.read8(ds, hdr_buf + 12 + i)
+            if ch == 0:
+                break
+            mem.write8(ds, lpk_name_buf + i, _to_upper(ch))
+            i = i + 1
+        mem.write8(ds, lpk_name_buf + i, 0)
+        fs_seek(fd, 24, 0, 0)
+    else:
+        return 0
+
+    if mem.read8(ds, lpk_name_buf) == 0:
+        return 0
+    return 1
+
+def pkg_pack_file(src_in: str, out_in: str) -> int:
+    global status_msg
+    ds = cpu.ds()
+    src_path = _resolve_existing_src(src_in)
+    if fs_exists(src_path) == 0 or fs_is_dir(src_path) != 0:
+        status_msg = f"Source not found: {src_in}"
+        return 0
+
+    nlen = _extract_basename_upper(src_path, name_tmp)
+    if nlen == 0:
+        status_msg = "Invalid source filename"
+        return 0
+    bname_s = mem.read_str(ds, name_tmp, 12)
+
+    out_path = out_in
+    if len(out_path) == 0:
+        out_path = _default_lpk_out(name_tmp)
+
+    if src_path == out_path:
+        status_msg = "Refusing in-place overwrite"
+        return 0
+
+    # Pass 1: Stream source file to compute exact byte length and CRC16-CCITT
+    sfd = fs_open(src_path, 0)
+    if sfd == 0xFFFF:
+        status_msg = f"Cannot open {src_path}"
+        return 0
+
+    total_len = 0
+    crc = 0xFFFF
+    read_err = 0
+    while 1:
+        got = fs_read_fd(sfd, chunk_buf, 512)
+        if got == 0:
+            break
+        if got == 0xFFFF:
+            read_err = 1
+            break
+        crc = crc16_update(crc, chunk_buf, got)
+        total_len = total_len + got
+    fs_close(sfd)
+
+    if read_err == 1 or total_len == 0:
+        status_msg = "Error reading payload"
+        return 0
+
+    dir_code = _infer_dir_code(src_path, bname_s)
+
+    # Build 32-byte LPK1 header
+    mem.fill(ds, hdr_buf, 0, 32)
+    mem.write8(ds, hdr_buf, 76)       # 'L'
+    mem.write8(ds, hdr_buf + 1, 80)   # 'P'
+    mem.write8(ds, hdr_buf + 2, 75)   # 'K'
+    mem.write8(ds, hdr_buf + 3, 49)   # '1'
+    i = 0
+    while i < 12:
+        c = mem.read8(ds, name_tmp + i)
+        if c == 0:
+            break
+        mem.write8(ds, hdr_buf + 4 + i, c)
+        i = i + 1
+    mem.write16(ds, hdr_buf + 16, 1)          # version = 1
+    mem.write16(ds, hdr_buf + 18, total_len)  # payload_len (u16)
+    mem.write16(ds, hdr_buf + 20, crc)        # CRC16-CCITT (u16)
+    mem.write8(ds, hdr_buf + 22, dir_code)    # target_dir_code
+
+    # Pass 2: Write header + payload stream to out_path
+    sfd = fs_open(src_path, 0)
+    if sfd == 0xFFFF:
+        status_msg = "Re-open source failed"
+        return 0
+    dfd = fs_open(out_path, 1)
+    if dfd == 0xFFFF:
+        fs_close(sfd)
+        status_msg = f"Cannot create {out_path}"
+        return 0
+
+    w_hdr = fs_write_fd(dfd, hdr_buf, 32)
+    written = 0
+    write_err = 0
+    if w_hdr != 32:
+        write_err = 1
+
+    while write_err == 0:
+        got = fs_read_fd(sfd, chunk_buf, 512)
+        if got == 0:
+            break
+        if got == 0xFFFF:
+            write_err = 1
+            break
+        w = fs_write_fd(dfd, chunk_buf, got)
+        if w != got:
+            write_err = 1
+            break
+        written = written + w
+
+    fs_close(dfd)
+    fs_close(sfd)
+
+    if write_err != 0 or written != total_len:
+        fs_delete(out_path)
+        status_msg = "Write failed - cleaned partial LPK"
+        return 0
+
+    crc_s = _hex4_str(crc)
+    sz_s = _u16_str(total_len)
+    status_msg = f"Packed {bname_s} ({sz_s}B {crc_s})"
+    return 1
+
+def pkg_verify_lpk(in_path: str) -> int:
+    # Returns 1 if LPK1 header + payload length + CRC16-CCITT match 100%, 0 otherwise
+    global status_msg
+    ds = cpu.ds()
+    lpk_path = _resolve_lpk_path(in_path)
+    if fs_exists(lpk_path) == 0:
+        status_msg = f"Not found: {in_path}"
+        return 0
+
+    fd = fs_open(lpk_path, 0)
+    if fd == 0xFFFF:
+        status_msg = f"Cannot open {lpk_path}"
+        return 0
+
+    if _parse_lpk_header_fd(fd) == 0:
+        fs_close(fd)
+        status_msg = "Invalid LPK1 magic/header"
+        return 0
+
+    crc = 0xFFFF
+    total_read = 0
+    err = 0
+    while 1:
+        got = fs_read_fd(fd, chunk_buf, 512)
+        if got == 0:
+            break
+        if got == 0xFFFF:
+            err = 1
+            break
+        crc = crc16_update(crc, chunk_buf, got)
+        total_read = total_read + got
+    fs_close(fd)
+
+    pname = mem.read_str(ds, lpk_name_buf, 12)
+    if err != 0 or total_read != lpk_size or lpk_size == 0:
+        status_msg = f"BAD SIZE {pname}: got {_u16_str(total_read)}B"
+        return 0
+    if (crc & 0xFFFF) != (lpk_crc & 0xFFFF):
+        status_msg = f"CRC FAIL {_hex4_str(crc)} != {_hex4_str(lpk_crc)}"
+        return 0
+
+    status_msg = f"OK {pname} {_u16_str(lpk_size)}B {_hex4_str(crc)}"
+    return 1
+
+def _db_upsert(pkg_bname: str, dst_path: str, ver: int, sz: int, crc: int):
+    ds = cpu.ds()
+    if fs_is_dir("/ETC") == 0:
+        fs_mkdir("/ETC")
+    mem.fill(ds, db_buf, 0, 1024)
+    mem.fill(ds, db_out, 0, 1024)
+    n = irq.syscall(12, mem.addr("/ETC/PKGS.DB"), db_buf, 1000)
+    if n == 0xFFFF:
+        n = 0
+    mem.write8(ds, db_buf + n, 0)
+
+    p_off = mem.addr(pkg_bname)
+    plen = mem.str_len(ds, p_off, 14)
+    out_pos = 0
+    pos = 0
+    while pos < n:
+        line_start = pos
+        while pos < n and mem.read8(ds, db_buf + pos) != 10:
+            pos = pos + 1
+        line_end = pos
+        if pos < n and mem.read8(ds, db_buf + pos) == 10:
+            pos = pos + 1
+
+        # Trim CR
+        eff_end = line_end
+        if eff_end > line_start and mem.read8(ds, db_buf + eff_end - 1) == 13:
+            eff_end = eff_end - 1
+        line_len = eff_end - line_start
+        if line_len > 0:
+            same = 0
+            if line_len > plen and mem.read8(ds, db_buf + line_start + plen) == 124:
+                same = 1
+                k = 0
+                while k < plen:
+                    if _to_upper(mem.read8(ds, db_buf + line_start + k)) != _to_upper(mem.read8(ds, p_off + k)):
+                        same = 0
+                        break
+                    k = k + 1
+            if same == 0 and (out_pos + line_len + 2) < 920:
+                mem.copy(ds, db_out + out_pos, ds, db_buf + line_start, line_len)
+                out_pos = out_pos + line_len
+                mem.write8(ds, db_out + out_pos, 10)
+                out_pos = out_pos + 1
+
+    new_line = pkg_bname + "|" + dst_path + "|v" + _u16_str(ver) + "|" + _u16_str(sz) + "|" + _hex4_str(crc) + "\n"
+    nl_len = len(new_line)
+    if (out_pos + nl_len) < 1016:
+        mem.copy(ds, db_out + out_pos, ds, mem.addr(new_line), nl_len)
+        out_pos = out_pos + nl_len
+    irq.syscall(13, mem.addr("/ETC/PKGS.DB"), db_out, out_pos)
+
+def _db_remove(pkg_bname: str) -> str:
+    # Removes pkg_bname from /ETC/PKGS.DB and returns recorded target path if found
+    ds = cpu.ds()
+    mem.fill(ds, db_buf, 0, 1024)
+    mem.fill(ds, db_out, 0, 1024)
+    mem.write8(ds, path_b, 0)
+    n = irq.syscall(12, mem.addr("/ETC/PKGS.DB"), db_buf, 1000)
+    if n == 0 or n == 0xFFFF:
+        return ""
+    mem.write8(ds, db_buf + n, 0)
+
+    p_off = mem.addr(pkg_bname)
+    plen = mem.str_len(ds, p_off, 14)
+    out_pos = 0
+    pos = 0
+    while pos < n:
+        line_start = pos
+        while pos < n and mem.read8(ds, db_buf + pos) != 10:
+            pos = pos + 1
+        line_end = pos
+        if pos < n and mem.read8(ds, db_buf + pos) == 10:
+            pos = pos + 1
+        eff_end = line_end
+        if eff_end > line_start and mem.read8(ds, db_buf + eff_end - 1) == 13:
+            eff_end = eff_end - 1
+        line_len = eff_end - line_start
+        if line_len > 0:
+            same = 0
+            if line_len > plen and mem.read8(ds, db_buf + line_start + plen) == 124:
+                same = 1
+                k = 0
+                while k < plen:
+                    if _to_upper(mem.read8(ds, db_buf + line_start + k)) != _to_upper(mem.read8(ds, p_off + k)):
+                        same = 0
+                        break
+                    k = k + 1
+            if same == 1:
+                # Extract target path field between 1st and 2nd '|'
+                f_start = line_start + plen + 1
+                fi = 0
+                while (f_start + fi) < eff_end and fi < 76:
+                    ch = mem.read8(ds, db_buf + f_start + fi)
+                    if ch == 124:
+                        break
+                    mem.write8(ds, path_b + fi, ch)
+                    fi = fi + 1
+                mem.write8(ds, path_b + fi, 0)
+            elif (out_pos + line_len + 2) < 1000:
+                mem.copy(ds, db_out + out_pos, ds, db_buf + line_start, line_len)
+                out_pos = out_pos + line_len
+                mem.write8(ds, db_out + out_pos, 10)
+                out_pos = out_pos + 1
+
+    irq.syscall(13, mem.addr("/ETC/PKGS.DB"), db_out, out_pos)
+    return mem.read_str(ds, path_b, 76)
+
+def pkg_install_lpk(in_arg: str) -> int:
+    global status_msg
+    ds = cpu.ds()
+    work_lpk = in_arg
+
+    if _starts_with_http(in_arg) == 1:
+        if _vec82_ok() == 0:
+            status_msg = "SYSNET offline: cannot fetch HTTP LPK"
+            return 0
+        if fs_is_dir("/HOME") == 0:
+            fs_mkdir("/HOME")
+        _extract_basename_upper(in_arg, name_tmp)
+        dl_name = mem.read_str(ds, name_tmp, 12)
+        if len(dl_name) == 0 or _ends_with_ci(dl_name, ".LPK") == 0:
+            dl_name = "FETCH.LPK"
+        work_lpk = "/HOME/" + dl_name
+        code = net_http_get_file(in_arg, work_lpk)
+        if code != 200:
+            status_msg = f"HTTP fetch failed (code {code})"
+            return 0
+
+    lpk_path = _resolve_lpk_path(work_lpk)
+    # Mandatory Pass 1: Full CRC16-CCITT & header verification BEFORE touching target!
+    if pkg_verify_lpk(lpk_path) == 0:
+        return 0
+
+    pname = mem.read_str(ds, lpk_name_buf, 12)
+    tdir = _dir_code_path(lpk_dir)
+    if fs_is_dir(tdir) == 0:
+        fs_mkdir(tdir)
+    dst_path = tdir + "/" + pname
+
+    if dst_path == lpk_path:
+        status_msg = "Invalid target == source"
+        return 0
+
+    # Pass 2: Extract verified payload to target file
+    sfd = fs_open(lpk_path, 0)
+    if sfd == 0xFFFF:
+        status_msg = "Cannot re-open LPK"
+        return 0
+    fs_seek(sfd, lpk_hdr_len, 0, 0)
+
+    dfd = fs_open(dst_path, 1)
+    if dfd == 0xFFFF:
+        fs_close(sfd)
+        status_msg = f"Cannot write {dst_path}"
+        return 0
+
+    written = 0
+    err = 0
+    while written < lpk_size:
+        rem = lpk_size - written
+        ask = 512
+        if cpu.ult(rem, 512):
+            ask = rem
+        got = fs_read_fd(sfd, chunk_buf, ask)
+        if got == 0 or got == 0xFFFF:
+            err = 1
+            break
+        w = fs_write_fd(dfd, chunk_buf, got)
+        if w != got:
+            err = 1
+            break
+        written = written + w
+
+    fs_close(dfd)
+    fs_close(sfd)
+
+    if err != 0 or written != lpk_size:
+        status_msg = f"Extract I/O error on {dst_path}"
+        return 0
+
+    _db_upsert(pname, dst_path, lpk_ver, lpk_size, lpk_crc)
+    status_msg = f"Installed {pname} -> {dst_path}"
+    return 1
+
+def pkg_remove_name(raw_name: str) -> int:
+    global status_msg
+    ds = cpu.ds()
+    if len(raw_name) == 0:
+        status_msg = "Missing package name"
+        return 0
+
+    # Allow deleting .LPK archives directly without touching /BIN
+    if _ends_with_ci(raw_name, ".LPK") == 1:
+        lp = _resolve_lpk_path(raw_name)
+        if fs_exists(lp) != 0:
+            fs_delete(lp)
+            status_msg = f"Removed archive {lp}"
+            return 1
+        status_msg = f"Archive not found: {raw_name}"
+        return 0
+
+    _extract_basename_upper(raw_name, name_tmp)
+    bname = mem.read_str(ds, name_tmp, 12)
+    if _ends_with_ci(bname, ".BIN") == 0 and _ends_with_ci(bname, ".TML") == 0 and _ends_with_ci(bname, ".TXT") == 0:
+        bname = bname + ".BIN"
+
+    if _is_protected_bin(bname) == 1:
+        status_msg = f"Protected core OS binary: {bname}"
+        return 0
+
+    rec_path = _db_remove(bname)
+    target = rec_path
+    if len(target) == 0:
+        target = "/BIN/" + bname
+    if fs_exists(target) == 0:
+        status_msg = f"Not installed: {bname}"
+        return 0
+
+    fs_delete(target)
+    status_msg = f"Removed {target}"
+    return 1
+
+# ==============================================================================
+# Directory & Manifest Scanner (into MCB list_seg)
+# ==============================================================================
+
+def _item_off(idx: int) -> int:
+    return idx * ITEM_STRIDE
+
+def _add_item(name_s: str, sz: int, crc: int, kind: int, dcode: int, ver: int):
+    global item_count
+    if list_seg == 0 or item_count >= MAX_ITEMS:
+        return
+    off = _item_off(item_count)
+    mem.fill(list_seg, off, 0, ITEM_STRIDE)
+    mem.copy_str(list_seg, off, cpu.ds(), mem.addr(name_s), 15)
+    mem.write16(list_seg, off + 16, sz)
+    mem.write16(list_seg, off + 18, crc)
+    mem.write8(list_seg, off + 20, kind)
+    mem.write8(list_seg, off + 21, dcode)
+    mem.write16(list_seg, off + 22, ver)
+    item_count = item_count + 1
+
+def _scan_dir_filtered(dir_path: str, ext_filter: str, kind: int):
+    ds = cpu.ds()
+    mem.write8(ds, cwd_save, 0)
+    irq.syscall(43, cwd_save, 126, 0)
+
+    if irq.syscall(42, mem.addr(dir_path), 0, 0) == 0:
+        total = fs_count()
+        nbuf = mem.buffer(16)
+        i = 0
+        while i < total and item_count < MAX_ITEMS:
+            attr = irq.syscall(15, i, nbuf, 1)
+            if (attr & 0x10) == 0:
+                mem.write8(ds, nbuf, 0)
+                sz = irq.syscall(15, i, nbuf, 0)
+                nm = mem.read_str(ds, nbuf, 15)
+                if len(nm) > 0 and _ends_with_ci(nm, ext_filter) == 1:
+                    crc_v = 0
+                    dc_v = 0
+                    vr_v = 1
+                    if kind == 1:
+                        full_p = dir_path + "/" + nm
+                        fd = fs_open(full_p, 0)
+                        if fd != 0xFFFF:
+                            if _parse_lpk_header_fd(fd) == 1:
+                                sz = lpk_size
+                                crc_v = lpk_crc
+                                dc_v = lpk_dir
+                                vr_v = lpk_ver
+                            fs_close(fd)
+                    _add_item(nm, sz, crc_v, kind, dc_v, vr_v)
+            i = i + 1
+
+    if mem.read8(ds, cwd_save) != 0:
+        irq.syscall(42, cwd_save, 0, 0)
+
+def _scan_manifest_db():
+    ds = cpu.ds()
+    mem.fill(ds, db_buf, 0, 1024)
+    n = irq.syscall(12, mem.addr("/ETC/PKGS.DB"), db_buf, 1000)
+    if n == 0 or n == 0xFFFF:
+        return
+    mem.write8(ds, db_buf + n, 0)
+    pos = 0
+    while pos < n and item_count < MAX_ITEMS:
+        ls = pos
+        while pos < n and mem.read8(ds, db_buf + pos) != 10:
+            pos = pos + 1
+        le = pos
+        if pos < n and mem.read8(ds, db_buf + pos) == 10:
+            pos = pos + 1
+        if le > ls and mem.read8(ds, db_buf + le - 1) == 13:
+            le = le - 1
+        if le > ls:
+            ni = 0
+            while (ls + ni) < le and ni < 15:
+                c = mem.read8(ds, db_buf + ls + ni)
+                if c == 124:
+                    break
+                mem.write8(ds, name_tmp + ni, c)
+                ni = ni + 1
+            mem.write8(ds, name_tmp + ni, 0)
+            if ni > 0:
+                nm = mem.read_str(ds, name_tmp, 15)
+                sz = 0
+                p_bin = "/BIN/" + nm
+                if fs_exists(p_bin) != 0:
+                    sz = fs_size(p_bin)
+                _add_item(nm, sz, 0, 2, 0, 1)
+
+def refresh_items():
+    global item_count, sel_idx, scroll_top
+    item_count = 0
+    if tab_idx == 0:
+        _scan_dir_filtered("/BIN", ".BIN", 0)
+    elif tab_idx == 1:
+        if fs_is_dir("/HOME") == 0:
+            fs_mkdir("/HOME")
+        _scan_dir_filtered("/HOME", ".LPK", 1)
+    else:
+        _scan_manifest_db()
+    if sel_idx >= item_count:
+        if item_count > 0:
+            sel_idx = item_count - 1
+        else:
+            sel_idx = 0
+    if scroll_top > sel_idx:
+        scroll_top = sel_idx
+    if sel_idx >= scroll_top + VISIBLE_ROWS:
+        scroll_top = sel_idx - (VISIBLE_ROWS - 1)
+    if scroll_top < 0:
+        scroll_top = 0
+
+# ==============================================================================
+# CLI Mode Dispatcher
+# ==============================================================================
+
+def _split_cli(raw: str):
+    ds = cpu.ds()
+    mem.write8(ds, tok0, 0)
+    mem.write8(ds, tok1, 0)
+    mem.write8(ds, tok2, 0)
+    s_off = mem.addr(raw)
+    n = mem.str_len(ds, s_off, 120)
+    i = 0
+    t_idx = 0
+    while i < n and t_idx < 3:
+        while i < n and mem.read8(ds, s_off + i) == 32:
+            i = i + 1
+        if i >= n:
+            break
+        ts = i
+        while i < n and mem.read8(ds, s_off + i) != 32:
+            i = i + 1
+        tl = i - ts
+        if t_idx == 0:
+            if tl > 20:
+                tl = 20
+            k = 0
+            while k < tl:
+                mem.write8(ds, tok0 + k, _to_lower(mem.read8(ds, s_off + ts + k)))
+                k = k + 1
+            mem.write8(ds, tok0 + tl, 0)
+        elif t_idx == 1:
+            if tl > 76:
+                tl = 76
+            mem.copy(ds, tok1, ds, s_off + ts, tl)
+            mem.write8(ds, tok1 + tl, 0)
+        else:
+            if tl > 76:
+                tl = 76
+            mem.copy(ds, tok2, ds, s_off + ts, tl)
+            mem.write8(ds, tok2 + tl, 0)
+        t_idx = t_idx + 1
+
+def _run_cli_body(raw_arg: str):
+    global item_count
+    ds = cpu.ds()
+    _split_cli(raw_arg)
+    cmd = mem.read_str(ds, tok0, 20)
+    a1 = mem.read_str(ds, tok1, 76)
+    a2 = mem.read_str(ds, tok2, 76)
+
+    if cmd == "list" or cmd == "ls":
+        print(f"{color.LIGHT_CYAN}=== Installed /BIN Packages ==={color.WHITE}")
+        item_count = 0
+        _scan_dir_filtered("/BIN", ".BIN", 0)
+        b_cnt = item_count
+        i = 0
+        while i < item_count:
+            off = _item_off(i)
+            nm = mem.read_str(list_seg, off, 15)
+            sz_s = _u16_str(mem.read16(list_seg, off + 16))
+            print(f"  /BIN/{nm} ({sz_s} B)")
+            i = i + 1
+        print(f"Total /BIN binaries: {b_cnt}")
+
+        item_count = 0
+        _scan_dir_filtered("/HOME", ".LPK", 1)
+        print(f"{color.YELLOW}=== /HOME/*.LPK Archives ({item_count}) ==={color.WHITE}")
+        i = 0
+        while i < item_count:
+            off = _item_off(i)
+            nm = mem.read_str(list_seg, off, 15)
+            sz_s = _u16_str(mem.read16(list_seg, off + 16))
+            crc_s = _hex4_str(mem.read16(list_seg, off + 18))
+            print(f"  /HOME/{nm} -> payload={sz_s}B crc={crc_s}")
+            i = i + 1
+
+        if fs_exists("/ETC/PKGS.DB") != 0:
+            n = irq.syscall(12, mem.addr("/ETC/PKGS.DB"), db_buf, 1000)
+            if n > 0 and n != 0xFFFF:
+                mem.write8(ds, db_buf + n, 0)
+                print(f"{color.LIGHT_GREEN}=== /ETC/PKGS.DB Manifest ==={color.WHITE}")
+                print(mem.read_str(ds, db_buf, 1000))
+        return
+
+    if cmd == "pack":
+        if len(a1) == 0:
+            print("Usage: pkg pack <src_file> [out.lpk]")
+            return
+        ok = pkg_pack_file(a1, a2)
+        if ok == 1:
+            print(f"{color.LIGHT_GREEN}{status_msg}{color.WHITE}")
+        else:
+            print(f"{color.LIGHT_RED}pkg pack failed: {status_msg}{color.WHITE}")
+        return
+
+    if cmd == "verify":
+        if len(a1) == 0:
+            print("Usage: pkg verify <file.lpk>")
+            return
+        ok = pkg_verify_lpk(a1)
+        if ok == 1:
+            tdir = _dir_code_path(lpk_dir)
+            print(f"{color.LIGHT_GREEN}VERIFY PASS: {status_msg} -> target {tdir} (v{lpk_ver}){color.WHITE}")
+        else:
+            print(f"{color.LIGHT_RED}VERIFY FAIL: {status_msg}{color.WHITE}")
+        return
+
+    if cmd == "install" or cmd == "add":
+        if len(a1) == 0:
+            print("Usage: pkg install <file.lpk | http://...>")
+            return
+        ok = pkg_install_lpk(a1)
+        if ok == 1:
+            print(f"{color.LIGHT_GREEN}{status_msg}{color.WHITE}")
+        else:
+            print(f"{color.LIGHT_RED}pkg install failed: {status_msg}{color.WHITE}")
+        return
+
+    if cmd == "remove" or cmd == "rm":
+        if len(a1) == 0:
+            print("Usage: pkg remove <name>")
+            return
+        ok = pkg_remove_name(a1)
+        if ok == 1:
+            print(f"{color.LIGHT_GREEN}{status_msg}{color.WHITE}")
+        else:
+            print(f"{color.LIGHT_RED}pkg remove refused: {status_msg}{color.WHITE}")
+        return
+
+    print(f"{color.YELLOW}LamaPkg v5.0 (.LPK v1 + CRC16-CCITT){color.WHITE}")
+    print("Commands:")
+    print("  pkg list")
+    print("  pkg pack <src> [out.lpk]")
+    print("  pkg verify <file.lpk>")
+    print("  pkg install <file.lpk | http://...>")
+    print("  pkg remove <name>")
+
+def run_cli(raw_arg: str):
+    color.set(color.WHITE)
+    _run_cli_body(raw_arg)
+    color.reset()
+
+# ==============================================================================
+# Interactive Mode 0x13 UI
+# ==============================================================================
+
+def _compute_file_crc(full_path: str) -> int:
+    fd = fs_open(full_path, 0)
+    if fd == 0xFFFF:
+        return 0
+    crc = 0xFFFF
+    while 1:
+        got = fs_read_fd(fd, chunk_buf, 512)
+        if got == 0 or got == 0xFFFF:
+            break
+        crc = crc16_update(crc, chunk_buf, got)
+    fs_close(fd)
+    return crc
+
+def _ui_move(delta: int):
+    global sel_idx, scroll_top
+    if item_count <= 0:
+        return
+    nxt = sel_idx + delta
+    if nxt < 0:
+        nxt = 0
+    if nxt >= item_count:
+        nxt = item_count - 1
+    sel_idx = nxt
+    if sel_idx < scroll_top:
+        scroll_top = sel_idx
+    elif sel_idx >= scroll_top + VISIBLE_ROWS:
+        scroll_top = sel_idx - (VISIBLE_ROWS - 1)
+    if scroll_top < 0:
+        scroll_top = 0
+
+def _ui_do_pack():
+    global status_msg, tab_idx
+    if item_count <= 0:
+        status_msg = "No file selected to pack"
+        return
+    off = _item_off(sel_idx)
+    nm = mem.read_str(list_seg, off, 15)
+    kind = mem.read8(list_seg, off + 20)
+    if kind == 1:
+        status_msg = f"{nm} is already an .LPK archive"
+        return
+    src_p = "/BIN/" + nm
+    pkg_pack_file(src_p, "")
+
+def _ui_do_verify():
+    global status_msg
+    if item_count <= 0:
+        status_msg = "Nothing to verify"
+        return
+    off = _item_off(sel_idx)
+    nm = mem.read_str(list_seg, off, 15)
+    kind = mem.read8(list_seg, off + 20)
+    if kind == 1:
+        ok = pkg_verify_lpk("/HOME/" + nm)
+        if ok == 1:
+            mem.write16(list_seg, off + 18, lpk_crc)
+    else:
+        p = "/BIN/" + nm
+        if fs_exists(p) == 0:
+            status_msg = f"Missing {p}"
+            return
+        crc = _compute_file_crc(p)
+        mem.write16(list_seg, off + 18, crc)
+        sz = fs_size(p)
+        status_msg = f"CRC16 {nm}: {_hex4_str(crc)} ({_u16_str(sz)}B)"
+
+def _ui_do_install():
+    global status_msg
+    if item_count <= 0:
+        status_msg = "Select an .LPK in Tab 2 (/HOME) first"
+        return
+    off = _item_off(sel_idx)
+    nm = mem.read_str(list_seg, off, 15)
+    kind = mem.read8(list_seg, off + 20)
+    if kind != 1:
+        # Check if matching /HOME/<STEM>.LPK exists
+        _extract_basename_upper(nm, name_tmp)
+        lpk_cand = _default_lpk_out(name_tmp)
+        if fs_exists(lpk_cand) != 0:
+            pkg_install_lpk(lpk_cand)
+            refresh_items()
+            return
+        status_msg = "Switch to [2]/HOME .LPK tab or [P]Pack"
+        return
+    pkg_install_lpk("/HOME/" + nm)
+    refresh_items()
+
+def _ui_do_remove():
+    global status_msg
+    if item_count <= 0:
+        status_msg = "Nothing selected"
+        return
+    off = _item_off(sel_idx)
+    nm = mem.read_str(list_seg, off, 15)
+    kind = mem.read8(list_seg, off + 20)
+    if kind == 1:
+        pkg_remove_name("/HOME/" + nm)
+    else:
+        pkg_remove_name(nm)
+    refresh_items()
+
+def _ui_do_fetch():
+    global status_msg, tab_idx
+    if _vec82_ok() == 0 or net_is_up() == 0:
+        status_msg = "Repo fetch needs SYSNET + NIC UP"
+        return
+    stem = "CALC"
+    if item_count > 0:
+        off = _item_off(sel_idx)
+        nm = mem.read_str(list_seg, off, 15)
+        _extract_basename_upper(nm, name_tmp)
+        ds = cpu.ds()
+        i = 0
+        while i < 8:
+            c = mem.read8(ds, name_tmp + i)
+            if c == 0 or c == 46:
+                mem.write8(ds, name_tmp + i, 0)
+                break
+            i = i + 1
+        s = mem.read_str(ds, name_tmp, 8)
+        if len(s) > 0:
+            stem = s
+    if fs_is_dir("/HOME") == 0:
+        fs_mkdir("/HOME")
+    url = "http://10.0.2.2:3000/repo/" + stem + ".LPK"
+    dst = "/HOME/" + stem + ".LPK"
+    code = net_http_get_file(url, dst)
+    if code == 200:
+        tab_idx = 1
+        refresh_items()
+        pkg_verify_lpk(dst)
+    else:
+        status_msg = f"Fetch {stem}.LPK HTTP={code}"
+
+def draw_pkg_ui():
+    clear_screen_color(bg_col)
+    draw_Window(4, 4, 312, 192, win_col, acc_col, "LamaPkg v5.0 - Package Manager", 1)
+
+    # Top Tabs: [1]/BIN  [2]/HOME LPK  [3]PKGS.DB
+    draw_Button(10, 20, 96, 15, win_col, "1:/BIN Apps", tab_idx == 0)
+    draw_Button(110, 20, 102, 15, win_col, "2:/HOME LPK", tab_idx == 1)
+    draw_Button(216, 20, 94, 15, win_col, "3:PKGS.DB", tab_idx == 2)
+
+    # Left File/Package List (x=10, y=38, w=134, h=118)
+    draw_Beveled_Box(10, 38, 134, 118, color.WHITE, 1)
+    vis = 0
+    while vis < VISIBLE_ROWS:
+        idx = scroll_top + vis
+        if idx < item_count:
+            off = _item_off(idx)
+            nm = mem.read_str(list_seg, off, 14)
+            if len(nm) > 14:
+                nm = nm[:14]
+            ry = 41 + vis * 14
+            fg = color.BLACK
+            if idx == sel_idx:
+                fill_rect(12, ry, 130, 13, acc_col)
+                fg = color.WHITE
+            dot = color.GREEN
+            if tab_idx == 1:
+                dot = color.BLUE
+            elif tab_idx == 2:
+                dot = color.CYAN
+            fill_rect(14, ry + 4, 4, 4, dot)
+            vga.draw_text(21, ry + 2, nm, fg)
+        vis = vis + 1
+
+    ui_scrollbar(145, 38, 118, scroll_top, VISIBLE_ROWS, item_count, win_col, acc_col)
+
+    # Right Details & Action Panel (x=156, y=38, w=154, h=118)
+    draw_Beveled_Box(156, 38, 154, 118, win_col, 0)
+    draw_Beveled_Box(160, 42, 146, 61, color.BLACK, 1)
+
+    if item_count > 0:
+        off = _item_off(sel_idx)
+        nm = mem.read_str(list_seg, off, 15)
+        sz = mem.read16(list_seg, off + 16)
+        crc = mem.read16(list_seg, off + 18)
+        kind = mem.read8(list_seg, off + 20)
+        dcode = mem.read8(list_seg, off + 21)
+        ver = mem.read16(list_seg, off + 22)
+        tdir = _dir_code_path(dcode)
+
+        vga.draw_text(164, 45, nm[:17], color.YELLOW)
+        sz_line = f"Size: {_u16_str(sz)} B"
+        vga.draw_text(164, 56, sz_line[:17], color.WHITE)
+        if crc != 0:
+            vga.draw_text(164, 67, f"CRC : {_hex4_str(crc)}", color.LIGHT_GREEN)
+        else:
+            vga.draw_text(164, 67, "CRC : [Press V]", color.LIGHT_CYAN)
+        if kind == 1:
+            lpk_line = f"LPK1 v{_u16_str(ver)}->{tdir}"
+            vga.draw_text(164, 78, lpk_line[:17], color.LIGHT_CYAN)
+        elif kind == 2:
+            vga.draw_text(164, 78, "PKGS.DB Manifest", color.LIGHT_GREEN)
+        else:
+            prot = _is_protected_bin(nm)
+            if prot == 1:
+                vga.draw_text(164, 78, "Core OS Binary", color.LIGHT_RED)
+            else:
+                vga.draw_text(164, 78, "Type: /BIN App", color.LIGHT_CYAN)
+        idx_line = f"Item {_u16_str(sel_idx + 1)}/{_u16_str(item_count)}"
+        vga.draw_text(164, 90, idx_line[:17], color.LIGHT_GRAY)
+    else:
+        vga.draw_text(164, 54, "(empty list)", color.LIGHT_GRAY)
+        vga.draw_text(164, 68, "Press [P] on /BIN", color.LIGHT_CYAN)
+        vga.draw_text(164, 80, "to build .LPK", color.LIGHT_CYAN)
+
+    # Action Buttons inside right panel (uniform 71x14, generous text padding)
+    draw_Button(160, 106, 71, 14, win_col, "P:Pack", 0)
+    draw_Button(235, 106, 71, 14, win_col, "V:Check", 0)
+    draw_Button(160, 122, 71, 14, win_col, "I:Inst", 0)
+    draw_Button(235, 122, 71, 14, win_col, "D:Del", 0)
+    draw_Button(160, 138, 71, 14, win_col, "F:Fetch", 0)
+    draw_Button(235, 138, 71, 14, win_col, "R:Scan", 0)
+
+    # Bottom Status Bar + Exit Button
+    draw_Beveled_Box(10, 159, 238, 16, color.BLACK, 1)
+    st_s = status_msg
+    if len(st_s) > 28:
+        st_s = st_s[:28]
+    vga.draw_text(14, 163, st_s, color.LIGHT_GREEN)
+    draw_Button(252, 159, 58, 16, win_col, "Q:Quit", 0)
+
+    vga.draw_text(12, 179, "LPK1 32B + CRC16-CCITT (0x1021)", color.BLUE)
+
+def _wait_mouse_up():
+    while mouse.click() == 1:
+        mouse.update()
+
+def _parse_csv_col(buf_off: int, idx: int, def_v: int) -> int:
+    ds = cpu.ds()
+    cur = 0
+    val = 0
+    has = 0
+    i = 0
+    while i < 20:
+        c = mem.read8(ds, buf_off + i)
+        if c == 0 or c == 10 or c == 13 or c == 44:
+            if cur == idx:
+                if has == 1 and val <= 255:
+                    return val
+                return def_v
+            if c != 44:
+                return def_v
+            cur = cur + 1
+            val = 0
+            has = 0
+        elif c >= 48 and c <= 57 and cur == idx:
+            val = val * 10 + (c - 48)
+            has = 1
+        i = i + 1
+    return def_v
+
+def _load_theme_cols():
+    global bg_col, win_col, acc_col
+    if mem.read16(0, 0x81 * 4 + 2) != 0 and mem.read16(0x0800, 0x0000) == 0x4C4B and mem.read16(0x0800, 0x001E) == 1:
+        pk = irq.int86(0x81, 4, 0, 0, 0)
+        if pk != 0xFFFF:
+            bg_col = pk & 0xFF
+            win_col = cpu.shr(pk, 8) & 0xFF
+            acc_col = irq.bx() & 0xFF
+            return
+    tbuf = mem.buffer(24)
+    n = irq.syscall(12, mem.addr("/ETC/SYS.CFG"), tbuf, 20)
+    if n == 0 or n == 0xFFFF:
+        n = irq.syscall(12, mem.addr("SYS.CFG"), tbuf, 20)
+    if n >= 5 and n != 0xFFFF:
+        mem.write8(cpu.ds(), tbuf + n, 0)
+        bg_col = _parse_csv_col(tbuf, 0, color.CYAN)
+        win_col = _parse_csv_col(tbuf, 1, color.LIGHT_GRAY)
+        acc_col = _parse_csv_col(tbuf, 2, color.BLUE)
+
+def run_gui():
+    global tab_idx, sel_idx, scroll_top, status_msg
+
+    _load_theme_cols()
+
+    refresh_items()
+    status_msg = f"Loaded {item_count} /BIN binaries"
+
+    vga.init(0x13)
+    vga.use_buffer()
+    mouse.init()
+    mouse.update()
+    old_click = mouse.click()
+
+    draw_pkg_ui()
+    mouse.draw(mouse.x(), mouse.y())
+
+    running = 1
+    while running == 1:
+        mouse.update()
+        mx = mouse.x()
+        my = mouse.y()
+        dz = mouse.scroll()
+        cur_click = mouse.click()
+        just_clicked = 0
+        if cur_click == 1 and old_click == 0:
+            just_clicked = 1
+        old_click = cur_click
+
+        need_draw = 0
+        if dz < 0:
+            _ui_move(-1)
+            need_draw = 1
+        elif dz > 0:
+            _ui_move(1)
+            need_draw = 1
+
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            sc = cpu.shr(k, 8) & 0xFF
+            need_draw = 1
+            if ka == 27 or sc == 1 or ka == ord("q") or ka == ord("Q"):
+                running = 0
+                need_draw = 0
+            elif sc == 72:
+                _ui_move(-1)
+            elif sc == 80:
+                _ui_move(1)
+            elif sc == 73:
+                _ui_move(-VISIBLE_ROWS)
+            elif sc == 81:
+                _ui_move(VISIBLE_ROWS)
+            elif ka == 9 or sc == 77:
+                tab_idx = (tab_idx + 1) % 3
+                sel_idx = 0
+                scroll_top = 0
+                refresh_items()
+            elif sc == 75:
+                tab_idx = (tab_idx + 2) % 3
+                sel_idx = 0
+                scroll_top = 0
+                refresh_items()
+            elif ka == ord("1"):
+                tab_idx = 0
+                sel_idx = 0
+                scroll_top = 0
+                refresh_items()
+            elif ka == ord("2"):
+                tab_idx = 1
+                sel_idx = 0
+                scroll_top = 0
+                refresh_items()
+            elif ka == ord("3"):
+                tab_idx = 2
+                sel_idx = 0
+                scroll_top = 0
+                refresh_items()
+            elif ka == ord("p") or ka == ord("P"):
+                _ui_do_pack()
+            elif ka == ord("v") or ka == ord("V"):
+                _ui_do_verify()
+            elif ka == ord("i") or ka == ord("I") or ka == 13:
+                if tab_idx == 1:
+                    _ui_do_install()
+                else:
+                    _ui_do_verify()
+            elif ka == ord("d") or ka == ord("D"):
+                _ui_do_remove()
+            elif ka == ord("f") or ka == ord("F"):
+                _ui_do_fetch()
+            elif ka == ord("r") or ka == ord("R"):
+                refresh_items()
+                status_msg = f"Rescanned ({item_count} items)"
+            else:
+                need_draw = 0
+
+        if just_clicked == 1 and running == 1:
+            if ui_hit_close(mx, my, 4, 4, 312) == 1 or ui_hit_rect(mx, my, 252, 159, 58, 16) == 1:
+                _wait_mouse_up()
+                running = 0
+            elif ui_hit_rect(mx, my, 10, 20, 96, 15) == 1:
+                tab_idx = 0
+                sel_idx = 0
+                scroll_top = 0
+                refresh_items()
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+            elif ui_hit_rect(mx, my, 110, 20, 102, 15) == 1:
+                tab_idx = 1
+                sel_idx = 0
+                scroll_top = 0
+                refresh_items()
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+            elif ui_hit_rect(mx, my, 216, 20, 94, 15) == 1:
+                tab_idx = 2
+                sel_idx = 0
+                scroll_top = 0
+                refresh_items()
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+            elif ui_hit_rect(mx, my, 10, 38, 134, 118) == 1:
+                if my >= 41:
+                    row = (my - 41) // 14
+                    if row >= 0 and row < VISIBLE_ROWS and (scroll_top + row) < item_count:
+                        sel_idx = scroll_top + row
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+            elif ui_hit_rect(mx, my, 145, 38, 8, 118) == 1:
+                if my < 97:
+                    _ui_move(-VISIBLE_ROWS)
+                else:
+                    _ui_move(VISIBLE_ROWS)
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+            elif ui_hit_rect(mx, my, 160, 106, 71, 14) == 1:
+                _ui_do_pack()
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+            elif ui_hit_rect(mx, my, 235, 106, 71, 14) == 1:
+                _ui_do_verify()
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+            elif ui_hit_rect(mx, my, 160, 122, 71, 14) == 1:
+                _ui_do_install()
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+            elif ui_hit_rect(mx, my, 235, 122, 71, 14) == 1:
+                _ui_do_remove()
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+            elif ui_hit_rect(mx, my, 160, 138, 71, 14) == 1:
+                _ui_do_fetch()
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+            elif ui_hit_rect(mx, my, 235, 138, 71, 14) == 1:
+                refresh_items()
+                status_msg = f"Rescanned ({item_count} items)"
+                _wait_mouse_up()
+                old_click = 0
+                need_draw = 1
+
+        if need_draw == 1 and running == 1:
+            draw_pkg_ui()
+            mouse.draw(mouse.x(), mouse.y())
+
+        cpu.idle()
+
+    mouse.shutdown()
+    vga.reset()
+
+def main():
+    global list_seg
+    list_seg = sys_mcb_alloc(200)
+
+    raw_arg = sys_get_arg().strip()
+    sys_set_arg("")
+    if len(raw_arg) > 0:
+        run_cli(raw_arg)
+    else:
+        run_gui()
+
+    if list_seg != 0 and list_seg != 0xFFFF:
+        sys_mcb_free(list_seg)
+        list_seg = 0
+
+main()

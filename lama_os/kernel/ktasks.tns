@@ -1,0 +1,108 @@
+# ==============================================================================
+# LamaOS Kernel v5.0 - Task Control Block (TCB) & Worker Subsystem (ktasks.tns)
+# Segment 0x0800 Layout:
+#   KCB_TASK_LOCK (0x0012): Kernel TCB spinlock (2 bytes)
+#   KOFF_TCB_TABLE (0x0300): TCB Table (4 slots * 16 bytes = 64 bytes)
+#     +0: id, +2: sp, +4: ss, +6: entry_ip, +8: state (0=FREE,1=READY,2=RUNNING,3=PAUSED), +10: runs
+# ==============================================================================
+
+import cpu
+import mem
+import sync
+from kcb import KDATA_SEG, KCB_TASK_LOCK, KOFF_TCB_TABLE
+
+@mem.struct
+class TCBSlot:
+    id: u16
+    sp: u16
+    ss: u16
+    entry_ip: u16
+    state: u16
+    runs: u16
+    pad: u32
+
+def kworker_watchdog():
+    base = KOFF_TCB_TABLE
+    v = TCBSlot.get_runs(KDATA_SEG, base) + 1
+    TCBSlot.set_runs(KDATA_SEG, base, v)
+
+def kworker_telemetry():
+    base = KOFF_TCB_TABLE + 16
+    v = TCBSlot.get_runs(KDATA_SEG, base) + 1
+    TCBSlot.set_runs(KDATA_SEG, base, v)
+
+def kworker_netpoller():
+    base = KOFF_TCB_TABLE + 32
+    v = TCBSlot.get_runs(KDATA_SEG, base) + 1
+    TCBSlot.set_runs(KDATA_SEG, base, v)
+
+def kworker_idlecleaner():
+    base = KOFF_TCB_TABLE + 48
+    v = TCBSlot.get_runs(KDATA_SEG, base) + 1
+    TCBSlot.set_runs(KDATA_SEG, base, v)
+
+def ktasks_init():
+    sync.spin_init(KDATA_SEG, KCB_TASK_LOCK)
+    mem.fill(KDATA_SEG, KOFF_TCB_TABLE, 0, 64)
+
+def ktask_spawn(slot, entry_ip, stack_top):
+    sync.spin_lock(KDATA_SEG, KCB_TASK_LOCK)
+    # Place isolated kernel worker IRET frames in 0x0000:0x0800..0x1FFF (low conventional RAM above BDA/argv)
+    worker_sp = 0x0A00 + (slot & 3) * 0x0200
+    if stack_top != 0 and stack_top < 0x2000:
+        worker_sp = stack_top
+    new_sp = cpu.init_iret_frame(0x0000, worker_sp, entry_ip, 0x0202)
+    base = KOFF_TCB_TABLE + (slot & 3) * TCBSlot.SIZE
+    TCBSlot.set_id(KDATA_SEG, base, slot)
+    TCBSlot.set_sp(KDATA_SEG, base, new_sp)
+    TCBSlot.set_ss(KDATA_SEG, base, 0x0000)
+    TCBSlot.set_entry_ip(KDATA_SEG, base, entry_ip)
+    TCBSlot.set_state(KDATA_SEG, base, 1)
+    TCBSlot.set_runs(KDATA_SEG, base, 0)
+    sync.spin_unlock(KDATA_SEG, KCB_TASK_LOCK)
+    return new_sp
+
+def ktask_get_state(slot):
+    base = KOFF_TCB_TABLE + (slot & 3) * TCBSlot.SIZE
+    return TCBSlot.get_state(KDATA_SEG, base)
+
+def ktask_set_state(slot, st):
+    sync.spin_lock(KDATA_SEG, KCB_TASK_LOCK)
+    base = KOFF_TCB_TABLE + (slot & 3) * TCBSlot.SIZE
+    TCBSlot.set_state(KDATA_SEG, base, st)
+    sync.spin_unlock(KDATA_SEG, KCB_TASK_LOCK)
+
+def ktask_get_sp(slot):
+    base = KOFF_TCB_TABLE + (slot & 3) * TCBSlot.SIZE
+    return TCBSlot.get_sp(KDATA_SEG, base)
+
+def ktask_get_runs(slot):
+    base = KOFF_TCB_TABLE + (slot & 3) * TCBSlot.SIZE
+    return TCBSlot.get_runs(KDATA_SEG, base)
+
+def ktask_step_cooperative(slot):
+    sync.spin_lock(KDATA_SEG, KCB_TASK_LOCK)
+    base = KOFF_TCB_TABLE + (slot & 3) * TCBSlot.SIZE
+    st = TCBSlot.get_state(KDATA_SEG, base)
+    runs = TCBSlot.get_runs(KDATA_SEG, base)
+    if st != 3 and st != 0:
+        TCBSlot.set_state(KDATA_SEG, base, 2)
+        runs = runs + 1
+        TCBSlot.set_runs(KDATA_SEG, base, runs)
+        TCBSlot.set_state(KDATA_SEG, base, 1)
+    sync.spin_unlock(KDATA_SEG, KCB_TASK_LOCK)
+    return runs
+
+def ktask_ctl(slot, action):
+    s = slot & 3
+    if action == 0:
+        return ktask_get_state(s)
+    elif action == 1:
+        return ktask_get_runs(s)
+    elif action == 2:
+        ktask_set_state(s, 3)
+        return 3
+    elif action == 3:
+        ktask_set_state(s, 1)
+        return 1
+    return 0

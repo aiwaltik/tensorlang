@@ -1,0 +1,1263 @@
+# ==============================================================================
+# ashesed.tns - Native LamaOS GUI Asset Studio for Ashes of Sector 7
+# View & edit .SPR (SPR1/ICO1), .MAP (MAP1), .DLG (DLG1), .DAT (ITM1/FNT1/INT1),
+# and .SAV (ASV3/ASV2) directly inside LamaOS VGA Mode 13h (320x200x256).
+# Uses a 32 KB MCB far segment for loaded files (minimal .bss!).
+# ==============================================================================
+import vga
+import mouse
+import keyb
+import cpu
+import mem
+from api.sys_api import sys_mcb_alloc, sys_mcb_free
+from api.fs_api import fs_exists, fs_open, fs_read_far, fs_write_far, fs_close
+
+SHADOW_SEG = 0x8000
+VRAM_SEG   = 0xA000
+
+# Dark CRT UI Palette (indices 0..15)
+C_BLK   = 0
+C_DARK  = 1
+C_STEEL = 2
+C_GRAY  = 3
+C_WHITE = 4
+C_PHOS  = 5
+C_PHDK  = 6
+C_AMBER = 7
+C_RED   = 8
+C_CYAN  = 9
+C_OLIVE = 10
+C_BRASS = 11
+C_SLATE = 12
+C_LSLAT = 13
+C_YEL   = 14
+C_SHAD  = 15
+
+# Format IDs
+FMT_NONE = 0
+FMT_SPR1 = 1
+FMT_ICO1 = 2
+FMT_MAP1 = 3
+FMT_DLG1 = 4
+FMT_ITM1 = 5
+FMT_FNT1 = 6
+FMT_INT1 = 7
+FMT_ASV3 = 8
+FMT_ASV2 = 9
+
+HEX_DIGS = "0123456789ABCDEF"
+FILE_COUNT = 10
+
+# --- Minimal .bss state ---
+file_seg   = 0
+file_sz    = 0
+file_fmt   = 0
+file_idx   = 0
+view_hex   = 0
+show_menu  = 0
+dirty      = 0
+need_draw  = 1
+status_msg = "READY"
+
+# Editor cursor / selection state
+spr_idx   = 0
+spr_col   = 5
+spr_pal_p = 0      # palette page (0..6, 16 colors per page)
+map_brush = 2
+dlg_idx   = 0
+dlg_opt   = 0
+itm_idx   = 0
+itm_fld   = 0
+fnt_idx   = 33     # 'A'
+int_idx   = 0
+sav_fld   = 0
+hex_off   = 0
+hex_cur   = 0
+
+# Mouse cursor backup
+cur_bg    = mem.buffer(8)
+cur_saved = 0
+cur_ox    = 160
+cur_oy    = 100
+
+
+# ==============================================================================
+# Helpers
+# ==============================================================================
+
+def byte_hex(v: int) -> str:
+    v = v & 0xFF
+    return HEX_DIGS[cpu.shr(v, 4)] + HEX_DIGS[v & 15]
+
+
+def word_hex(v: int) -> str:
+    return byte_hex(cpu.shr(v, 8)) + byte_hex(v & 0xFF)
+
+
+def clamp_i(v: int, lo: int, hi: int) -> int:
+    if v < lo:
+        return lo
+    if v > hi:
+        return hi
+    return v
+
+
+def get_file_path(idx: int) -> str:
+    if idx == 0:
+        return "/ASHES/CORE.SPR"
+    if idx == 1:
+        return "/ASHES/ITEMS.SPR"
+    if idx == 2:
+        return "/ASHES/LOC00.MAP"
+    if idx == 3:
+        return "/ASHES/LOC01.MAP"
+    if idx == 4:
+        return "/ASHES/LOC02.MAP"
+    if idx == 5:
+        return "/ASHES/DLG00.DLG"
+    if idx == 6:
+        return "/ASHES/ITEMS.DAT"
+    if idx == 7:
+        return "/ASHES/FONT.DAT"
+    if idx == 8:
+        return "/ASHES/INTRO.DAT"
+    return "/ASHES/SAVE1.SAV"
+
+
+def fmt_name(f: int) -> str:
+    if f == FMT_SPR1:
+        return "SPR1"
+    if f == FMT_ICO1:
+        return "ICO1"
+    if f == FMT_MAP1:
+        return "MAP1"
+    if f == FMT_DLG1:
+        return "DLG1"
+    if f == FMT_ITM1:
+        return "ITM1"
+    if f == FMT_FNT1:
+        return "FNT1"
+    if f == FMT_INT1:
+        return "INT1"
+    if f == FMT_ASV3:
+        return "ASV3"
+    if f == FMT_ASV2:
+        return "ASV2"
+    return "RAW"
+
+
+def init_ui_palette():
+    vga.set_palette(C_BLK,   0,  0,  0)
+    vga.set_palette(C_DARK,  5,  7,  6)
+    vga.set_palette(C_STEEL, 12, 14, 13)
+    vga.set_palette(C_GRAY,  24, 26, 24)
+    vga.set_palette(C_WHITE, 56, 58, 52)
+    vga.set_palette(C_PHOS,  16, 56, 20)
+    vga.set_palette(C_PHDK,  6,  24, 9)
+    vga.set_palette(C_AMBER, 60, 42, 10)
+    vga.set_palette(C_RED,   54, 14, 12)
+    vga.set_palette(C_CYAN,  14, 38, 48)
+    vga.set_palette(C_OLIVE, 36, 52, 16)
+    vga.set_palette(C_BRASS, 46, 28, 12)
+    vga.set_palette(C_SLATE, 18, 20, 18)
+    vga.set_palette(C_LSLAT, 34, 36, 32)
+    vga.set_palette(C_YEL,   62, 54, 24)
+    vga.set_palette(C_SHAD,  8,  10, 9)
+
+
+def detect_fmt() -> int:
+    if file_sz < 4:
+        return FMT_NONE
+    m0 = mem.read16(file_seg, 0)
+    m1 = mem.read16(file_seg, 2)
+    if m0 == 0x5053 and m1 == 0x3152:
+        return FMT_SPR1
+    if m0 == 0x4349 and m1 == 0x314F:
+        return FMT_ICO1
+    if m0 == 0x414D and m1 == 0x3150:
+        return FMT_MAP1
+    if m0 == 0x4C44 and m1 == 0x3147:
+        return FMT_DLG1
+    if m0 == 0x5449 and m1 == 0x314D:
+        return FMT_ITM1
+    if m0 == 0x4E46 and m1 == 0x3154:
+        return FMT_FNT1
+    if m0 == 0x4E49 and m1 == 0x3154:
+        return FMT_INT1
+    if m0 == 0x5341 and m1 == 0x3356:
+        return FMT_ASV3
+    if m0 == 0x5341 and m1 == 0x3256:
+        return FMT_ASV2
+    return FMT_NONE
+
+
+def apply_spr1_pal():
+    pal_cnt = mem.read8(file_seg, 9)
+    i = 0
+    while i < pal_cnt and i < 112:
+        p = 140 + i * 3
+        vga.set_palette(i, mem.read8(file_seg, p), mem.read8(file_seg, p + 1), mem.read8(file_seg, p + 2))
+        i = i + 1
+
+
+def apply_int1_pal():
+    pc = mem.read8(file_seg, 7)
+    i = 0
+    while i < pc and i < 16:
+        p = 12 + i * 3
+        vga.set_palette(i, mem.read8(file_seg, p), mem.read8(file_seg, p + 1), mem.read8(file_seg, p + 2))
+        i = i + 1
+
+
+def load_file_idx(idx: int):
+    global file_idx, file_sz, file_fmt, dirty, status_msg
+    global spr_idx, dlg_idx, dlg_opt, itm_idx, fnt_idx, int_idx, sav_fld, hex_off, hex_cur, view_hex
+    file_idx = idx
+    dirty = 0
+    spr_idx = 0
+    dlg_idx = 0
+    dlg_opt = 0
+    itm_idx = 0
+    int_idx = 0
+    sav_fld = 0
+    hex_off = 0
+    hex_cur = 0
+    view_hex = 0
+    init_ui_palette()
+
+    path = get_file_path(idx)
+    if fs_exists(path) == 0:
+        file_sz = 0
+        file_fmt = FMT_NONE
+        status_msg = "MISSING: " + path
+        return
+    fd = fs_open(path, 0)
+    if fd == 0xFFFF:
+        file_sz = 0
+        file_fmt = FMT_NONE
+        status_msg = "OPEN ERR: " + path
+        return
+    got = fs_read_far(fd, file_seg, 0, 32768)
+    fs_close(fd)
+    file_sz = got
+    file_fmt = detect_fmt()
+    if file_fmt == FMT_SPR1:
+        apply_spr1_pal()
+    elif file_fmt == FMT_INT1:
+        apply_int1_pal()
+    elif file_fmt == FMT_FNT1:
+        fnt_idx = clamp_i(fnt_idx, 0, mem.read8(file_seg, 6) - 1)
+    status_msg = "OPENED " + path + " (" + str(file_sz) + "B)"
+
+
+def sav_recalc_checksum():
+    cs_off = 206
+    if file_fmt == FMT_ASV2:
+        cs_off = 190
+    cs = 0x5A
+    i = 0
+    while i < cs_off:
+        cs = (cs + mem.read8(file_seg, i)) & 0xFFFF
+        i = i + 1
+    mem.write16(file_seg, cs_off, cs)
+
+
+def save_current_file():
+    global dirty, status_msg
+    if file_sz <= 0:
+        status_msg = "NOTHING TO SAVE"
+        return
+    if file_fmt == FMT_ASV3 or file_fmt == FMT_ASV2:
+        sav_recalc_checksum()
+    path = get_file_path(file_idx)
+    fd = fs_open(path, 1)
+    if fd == 0xFFFF:
+        status_msg = "SAVE OPEN ERR"
+        return
+    w = fs_write_far(fd, file_seg, 0, file_sz)
+    fs_close(fd)
+    if w == file_sz:
+        dirty = 0
+        status_msg = "SAVED " + path + " (" + str(w) + "B)"
+    else:
+        status_msg = "SAVE ERR: " + str(w)
+
+
+def draw_btn(x: int, y: int, w: int, h: int, lbl: str, bg: int, fg: int):
+    vga.fill_rect(x, y, w, h, bg)
+    vga.draw_span(SHADOW_SEG, y, x, x + w - 1, C_GRAY)
+    vga.draw_span(SHADOW_SEG, y + h - 1, x, x + w - 1, C_BLK)
+    vga.draw_column(SHADOW_SEG, x, y, y + h - 1, C_GRAY)
+    vga.draw_column(SHADOW_SEG, x + w - 1, y, y + h - 1, C_BLK)
+    tx = x + ((w - len(lbl) * 8) // 2)
+    ty = y + ((h - 8) // 2)
+    vga.draw_text(tx, ty, lbl, fg)
+
+
+def draw_chrome():
+    vga.fill_rect(0, 0, 320, 18, C_STEEL)
+    vga.draw_span(SHADOW_SEG, 17, 0, 319, C_GRAY)
+    draw_btn(2, 2, 42, 13, "FILE", C_DARK, C_AMBER)
+    s_col = C_PHOS
+    if dirty == 1:
+        s_col = C_RED
+    draw_btn(46, 2, 42, 13, "SAVE", C_DARK, s_col)
+    h_bg = C_DARK
+    if view_hex == 1:
+        h_bg = C_PHDK
+    draw_btn(90, 2, 34, 13, "HEX", h_bg, C_WHITE)
+    draw_btn(126, 2, 42, 13, "EXIT", C_DARK, C_WHITE)
+
+    tag = fmt_name(file_fmt)
+    if dirty == 1:
+        tag = tag + "*"
+    vga.draw_text(176, 5, tag, C_AMBER)
+    vga.draw_text(224, 5, str(file_sz) + "B", C_PHOS)
+
+    vga.fill_rect(0, 184, 320, 16, C_DARK)
+    vga.draw_span(SHADOW_SEG, 184, 0, 319, C_PHDK)
+    s = status_msg
+    if len(s) > 38:
+        s = s[:38]
+    vga.draw_text(4, 188, s, C_PHOS)
+
+
+# ==============================================================================
+# Cursor (direct VRAM 5-pixel crosshair)
+# ==============================================================================
+
+def restore_cur():
+    global cur_saved
+    if cur_saved == 0:
+        return
+    ds = cpu.ds()
+    base = cur_oy * 320 + cur_ox
+    mem.write8(VRAM_SEG, base,       mem.read8(ds, cur_bg))
+    mem.write8(VRAM_SEG, base - 1,   mem.read8(ds, cur_bg + 1))
+    mem.write8(VRAM_SEG, base + 1,   mem.read8(ds, cur_bg + 2))
+    mem.write8(VRAM_SEG, base - 320, mem.read8(ds, cur_bg + 3))
+    mem.write8(VRAM_SEG, base + 320, mem.read8(ds, cur_bg + 4))
+    cur_saved = 0
+
+
+def draw_cur(mx: int, my: int):
+    global cur_saved, cur_ox, cur_oy
+    ds = cpu.ds()
+    cx = clamp_i(mx, 1, 318)
+    cy = clamp_i(my, 1, 198)
+    base = cy * 320 + cx
+    mem.write8(ds, cur_bg,     mem.read8(VRAM_SEG, base))
+    mem.write8(ds, cur_bg + 1, mem.read8(VRAM_SEG, base - 1))
+    mem.write8(ds, cur_bg + 2, mem.read8(VRAM_SEG, base + 1))
+    mem.write8(ds, cur_bg + 3, mem.read8(VRAM_SEG, base - 320))
+    mem.write8(ds, cur_bg + 4, mem.read8(VRAM_SEG, base + 320))
+    mem.write8(VRAM_SEG, base,       C_YEL)
+    mem.write8(VRAM_SEG, base - 1,   C_AMBER)
+    mem.write8(VRAM_SEG, base + 1,   C_AMBER)
+    mem.write8(VRAM_SEG, base - 320, C_AMBER)
+    mem.write8(VRAM_SEG, base + 320, C_AMBER)
+    cur_ox = cx
+    cur_oy = cy
+    cur_saved = 1
+
+
+# ==============================================================================
+# File Picker Popup
+# ==============================================================================
+
+def draw_file_menu():
+    vga.fill_rect(4, 18, 172, 134, C_STEEL)
+    vga.draw_span(SHADOW_SEG, 18, 4, 175, C_GRAY)
+    vga.draw_span(SHADOW_SEG, 151, 4, 175, C_BLK)
+    i = 0
+    while i < FILE_COUNT:
+        ry = 22 + i * 12
+        bg = C_DARK
+        fg = C_PHOS
+        if i == file_idx:
+            bg = C_PHDK
+            fg = C_AMBER
+        p = get_file_path(i)
+        if fs_exists(p) == 0:
+            fg = C_GRAY
+        vga.fill_rect(8, ry, 164, 11, bg)
+        vga.draw_text(12, ry + 2, p[7:], fg)
+        i = i + 1
+
+
+# ==============================================================================
+# 1. SPR1 / ICO1 Editor
+# ==============================================================================
+
+def spr_params_ptr(is_spr1: int) -> int:
+    if is_spr1 == 1:
+        cnt = mem.read16(file_seg, 4)
+        pc = mem.read8(file_seg, 9)
+        otbl = 140 + pc * 3
+        pbase = otbl + cnt * 2
+        return pbase + mem.read16(file_seg, otbl + spr_idx * 2)
+    return 8 + spr_idx * 120
+
+
+def draw_spr_view():
+    is_s1 = 0
+    w = 12
+    h = 10
+    cnt = mem.read8(file_seg, 6)
+    sc = 10
+    if file_fmt == FMT_SPR1:
+        is_s1 = 1
+        w = mem.read8(file_seg, 6)
+        h = mem.read8(file_seg, 7)
+        cnt = mem.read16(file_seg, 4)
+        sc = 4
+    base = spr_params_ptr(is_s1)
+
+    vga.draw_text(8, 22, "SPR " + str(spr_idx) + "/" + str(cnt - 1), C_AMBER)
+    draw_btn(108, 20, 20, 12, "<", C_DARK, C_WHITE)
+    draw_btn(130, 20, 20, 12, ">", C_DARK, C_WHITE)
+
+    ox = 12
+    oy = 40
+    vga.fill_rect(ox - 1, oy - 1, w * sc + 2, h * sc + 2, C_GRAY)
+    y = 0
+    while y < h:
+        x = 0
+        while x < w:
+            c = mem.read8(file_seg, base + y * w + x)
+            if c == 0:
+                c = C_BLK
+            vga.fill_rect(ox + x * sc, oy + y * sc, sc, sc, c)
+            x = x + 1
+        y = y + 1
+
+    # Palette picker (16 colors per page)
+    px = 166
+    py = 40
+    vga.draw_text(px, 22, "COL:" + str(spr_col) + " P" + str(spr_pal_p), C_PHOS)
+    draw_btn(274, 20, 18, 12, "<", C_DARK, C_WHITE)
+    draw_btn(294, 20, 18, 12, ">", C_DARK, C_WHITE)
+
+    p0 = spr_pal_p * 16
+    i = 0
+    while i < 16:
+        ci = p0 + i
+        gx = i & 3
+        gy = cpu.shr(i, 2)
+        sx = px + gx * 32
+        sy = py + gy * 24
+        vga.fill_rect(sx, sy, 28, 20, ci)
+        bcol = C_GRAY
+        if ci == spr_col:
+            bcol = C_YEL
+        vga.draw_span(SHADOW_SEG, sy, sx, sx + 27, bcol)
+        vga.draw_span(SHADOW_SEG, sy + 19, sx, sx + 27, bcol)
+        i = i + 1
+
+    vga.draw_text(px, 144, "L:PAINT R:ERASE", C_WHITE)
+    vga.draw_text(px, 158, "PAGE " + str(spr_pal_p) + "/6", C_GRAY)
+
+
+def click_spr(mx: int, my: int, rb: int):
+    global spr_idx, spr_col, spr_pal_p, dirty, status_msg
+    is_s1 = 0
+    w = 12
+    h = 10
+    cnt = mem.read8(file_seg, 6)
+    sc = 10
+    if file_fmt == FMT_SPR1:
+        is_s1 = 1
+        w = mem.read8(file_seg, 6)
+        h = mem.read8(file_seg, 7)
+        cnt = mem.read16(file_seg, 4)
+        sc = 4
+
+    if my >= 20 and my <= 32:
+        if mx >= 108 and mx <= 128:
+            if spr_idx > 0:
+                spr_idx = spr_idx - 1
+            else:
+                spr_idx = cnt - 1
+            return
+        if mx >= 130 and mx <= 150:
+            if spr_idx + 1 < cnt:
+                spr_idx = spr_idx + 1
+            else:
+                spr_idx = 0
+            return
+        if mx >= 274 and mx <= 292:
+            if spr_pal_p > 0:
+                spr_pal_p = spr_pal_p - 1
+            else:
+                spr_pal_p = 6
+            return
+        if mx >= 294 and mx <= 312:
+            if spr_pal_p < 6:
+                spr_pal_p = spr_pal_p + 1
+            else:
+                spr_pal_p = 0
+            return
+
+    # Palette click
+    if mx >= 166 and mx < 294 and my >= 40 and my < 136:
+        gx = (mx - 166) // 32
+        gy = (my - 40) // 24
+        ci = spr_pal_p * 16 + gy * 4 + gx
+        if ci < 112:
+            spr_col = ci
+            status_msg = "COLOR = " + str(ci)
+        return
+
+    # Pixel paint
+    ox = 12
+    oy = 40
+    if mx >= ox and mx < ox + w * sc and my >= oy and my < oy + h * sc:
+        tx = (mx - ox) // sc
+        ty = (my - oy) // sc
+        base = spr_params_ptr(is_s1)
+        val = spr_col
+        if rb == 1:
+            val = 0
+        mem.write8(file_seg, base + ty * w + tx, val)
+        dirty = 1
+        status_msg = "PX (" + str(tx) + "," + str(ty) + ")=" + str(val)
+
+
+# ==============================================================================
+# 2. MAP1 Editor
+# ==============================================================================
+
+def tile_color(t: int) -> int:
+    if t == 0:
+        return C_BRASS
+    if t == 1:
+        return C_GRAY
+    if t == 2:
+        return C_CYAN
+    if t == 3:
+        return C_RED
+    if t == 4:
+        return C_PHOS
+    if t == 5:
+        return C_SHAD
+    if t == 6:
+        return C_OLIVE
+    if t == 7:
+        return C_AMBER
+    if t == 8:
+        return C_YEL
+    return C_WHITE
+
+
+def draw_map_view():
+    mw = mem.read8(file_seg, 4)
+    mh = mem.read8(file_seg, 5)
+    nc = mem.read8(file_seg, 7)
+    oc = mem.read8(file_seg, 8)
+    tc = mem.read8(file_seg, 9)
+
+    cs = 8
+    ox = 8
+    oy = 26
+    y = 0
+    while y < mh:
+        x = 0
+        while x < mw:
+            t = mem.read8(file_seg, 12 + y * mw + x)
+            vga.fill_rect(ox + x * cs, oy + y * cs, cs - 1, cs - 1, tile_color(t))
+            x = x + 1
+        y = y + 1
+
+    # Draw NPC markers
+    off = 12 + mw * mh * 2
+    i = 0
+    while i < nc:
+        nb = off + i * 10
+        nx = mem.read8(file_seg, nb + 1)
+        ny = mem.read8(file_seg, nb + 2)
+        hos = mem.read16(file_seg, nb + 8) & 1
+        mc = C_WHITE
+        if hos == 1:
+            mc = C_RED
+        vga.fill_rect(ox + nx * cs + 2, oy + ny * cs + 2, 4, 4, mc)
+        i = i + 1
+
+    # Brush selector 0..9
+    vga.draw_text(210, 24, "TILE: " + str(map_brush), C_AMBER)
+    b = 0
+    while b < 10:
+        bx = 210 + (b & 1) * 50
+        by = 38 + (b // 2) * 18
+        bg = C_DARK
+        if b == map_brush:
+            bg = C_PHDK
+        vga.fill_rect(bx, by, 44, 15, bg)
+        vga.fill_rect(bx + 3, by + 3, 9, 9, tile_color(b))
+        vga.draw_text(bx + 16, by + 4, str(b), C_WHITE)
+        b = b + 1
+
+    vga.draw_text(210, 134, "NPC:" + str(nc), C_PHOS)
+    vga.draw_text(210, 146, "OBJ:" + str(oc), C_AMBER)
+    vga.draw_text(210, 158, "TRG:" + str(tc), C_YEL)
+
+
+def click_map(mx: int, my: int):
+    global map_brush, dirty, status_msg
+    mw = mem.read8(file_seg, 4)
+    mh = mem.read8(file_seg, 5)
+    # Brush buttons
+    b = 0
+    while b < 10:
+        bx = 210 + (b & 1) * 50
+        by = 38 + (b // 2) * 18
+        if mx >= bx and mx < bx + 44 and my >= by and my < by + 15:
+            map_brush = b
+            status_msg = "BRUSH = " + str(b)
+            return
+        b = b + 1
+    # Map grid
+    ox = 8
+    oy = 26
+    if mx >= ox and mx < ox + mw * 8 and my >= oy and my < oy + mh * 8:
+        tx = (mx - ox) // 8
+        ty = (my - oy) // 8
+        mem.write8(file_seg, 12 + ty * mw + tx, map_brush)
+        dirty = 1
+        status_msg = "TILE (" + str(tx) + "," + str(ty) + ")=" + str(map_brush)
+
+
+# ==============================================================================
+# 3. DLG1 Viewer / Action Editor
+# ==============================================================================
+
+def draw_dlg_view():
+    nc = mem.read16(file_seg, 4)
+    oc = mem.read16(file_seg, 6)
+    str_off = mem.read16(file_seg, 8)
+    str_cnt = mem.read16(file_seg, 10)
+    pool_base = str_off + str_cnt * 2
+
+    nb = 12 + dlg_idx * 10
+    nid = mem.read16(file_seg, nb)
+    spk_id = mem.read16(file_seg, nb + 2)
+    txt_id = mem.read16(file_seg, nb + 4)
+    fopt = mem.read16(file_seg, nb + 6)
+    optn = mem.read16(file_seg, nb + 8)
+
+    vga.draw_text(8, 24, "NODE " + str(dlg_idx + 1) + "/" + str(nc) + " ID:" + str(nid), C_AMBER)
+    draw_btn(200, 20, 24, 13, "<", C_DARK, C_WHITE)
+    draw_btn(228, 20, 24, 13, ">", C_DARK, C_WHITE)
+
+    spk = mem.read_str(file_seg, pool_base + mem.read16(file_seg, str_off + spk_id * 2), 28)
+    txt = mem.read_str(file_seg, pool_base + mem.read16(file_seg, str_off + txt_id * 2), 36)
+    vga.fill_rect(8, 40, 304, 30, C_BLK)
+    vga.draw_text(12, 44, spk, C_AMBER)
+    vga.draw_text(12, 56, txt, C_PHOS)
+
+    vga.draw_text(8, 76, "OPTIONS (" + str(optn) + ")  [HEX=raw text]", C_WHITE)
+    opt_base = 12 + nc * 10
+    k = 0
+    while k < optn and k < 6:
+        oi = fopt + k
+        ob = opt_base + oi * 10
+        ot_id = mem.read16(file_seg, ob)
+        at = mem.read8(file_seg, ob + 5)
+        nxt = mem.read16(file_seg, ob + 8)
+        ot = mem.read_str(file_seg, pool_base + mem.read16(file_seg, str_off + ot_id * 2), 22)
+        bg = C_DARK
+        fg = C_WHITE
+        if k == dlg_opt:
+            bg = C_PHDK
+            fg = C_AMBER
+        ry = 90 + k * 14
+        vga.fill_rect(8, ry, 304, 12, bg)
+        ns = str(nxt)
+        if nxt == 0xFFFF:
+            ns = "END"
+        vga.draw_text(12, ry + 2, str(k + 1) + ":" + ot, fg)
+        vga.draw_text(210, ry + 2, "A" + str(at) + "->" + ns, C_PHOS)
+        k = k + 1
+
+    draw_btn(8, 168, 76, 13, "ACT+", C_DARK, C_AMBER)
+    draw_btn(88, 168, 76, 13, "NEXT+", C_DARK, C_PHOS)
+
+
+def click_dlg(mx: int, my: int):
+    global dlg_idx, dlg_opt, dirty, status_msg
+    nc = mem.read16(file_seg, 4)
+    if my >= 20 and my <= 33:
+        if mx >= 200 and mx <= 224:
+            if dlg_idx > 0:
+                dlg_idx = dlg_idx - 1
+            else:
+                dlg_idx = nc - 1
+            dlg_opt = 0
+            return
+        if mx >= 228 and mx <= 252:
+            if dlg_idx + 1 < nc:
+                dlg_idx = dlg_idx + 1
+            else:
+                dlg_idx = 0
+            dlg_opt = 0
+            return
+    nb = 12 + dlg_idx * 10
+    fopt = mem.read16(file_seg, nb + 6)
+    optn = mem.read16(file_seg, nb + 8)
+    if my >= 90 and my < 90 + optn * 14:
+        dlg_opt = (my - 90) // 14
+        return
+    if my >= 168 and my <= 181 and dlg_opt < optn:
+        ob = 12 + nc * 10 + (fopt + dlg_opt) * 10
+        if mx >= 8 and mx <= 84:
+            at = (mem.read8(file_seg, ob + 5) + 1) & 7
+            mem.write8(file_seg, ob + 5, at)
+            dirty = 1
+            status_msg = "OPT ACT = " + str(at)
+        elif mx >= 88 and mx <= 164:
+            nxt = mem.read16(file_seg, ob + 8)
+            if nxt == 0xFFFF:
+                nxt = 0
+            else:
+                nxt = nxt + 1
+                if nxt >= nc:
+                    nxt = 0xFFFF
+            mem.write16(file_seg, ob + 8, nxt)
+            dirty = 1
+            status_msg = "OPT NEXT = " + str(nxt)
+
+
+# ==============================================================================
+# 4. ITM1 Item Editor
+# ==============================================================================
+
+def draw_itm_view():
+    cnt = mem.read16(file_seg, 4)
+    poff = mem.read16(file_seg, 6)
+    ob = 10 + itm_idx * 14
+    iid = mem.read8(file_seg, ob)
+    nm = mem.read_str(file_seg, poff + mem.read16(file_seg, ob + 12), 20)
+
+    vga.draw_text(8, 24, "ITEM " + str(itm_idx + 1) + "/" + str(cnt) + " ID:" + str(iid), C_AMBER)
+    draw_btn(200, 20, 24, 13, "<", C_DARK, C_WHITE)
+    draw_btn(228, 20, 24, 13, ">", C_DARK, C_WHITE)
+    vga.fill_rect(8, 38, 304, 16, C_BLK)
+    vga.draw_text(14, 42, nm, C_PHOS)
+
+    i = 0
+    while i < 7:
+        lbl = "WEIGHT"
+        val = mem.read8(file_seg, ob + 3)
+        if i == 1:
+            lbl = "VALUE"
+            val = mem.read16(file_seg, ob + 4)
+        elif i == 2:
+            lbl = "P1(MIN)"
+            val = mem.read8(file_seg, ob + 6)
+        elif i == 3:
+            lbl = "P2(MAX)"
+            val = mem.read8(file_seg, ob + 7)
+        elif i == 4:
+            lbl = "P3(RNG)"
+            val = mem.read8(file_seg, ob + 8)
+        elif i == 5:
+            lbl = "AP COST"
+            val = mem.read8(file_seg, ob + 9)
+        elif i == 6:
+            lbl = "FLAGS"
+            val = mem.read16(file_seg, ob + 10)
+        ry = 60 + i * 16
+        vga.draw_text(16, ry + 3, lbl, C_WHITE)
+        vga.draw_text(120, ry + 3, str(val), C_AMBER)
+        draw_btn(200, ry, 28, 13, "-", C_DARK, C_RED)
+        draw_btn(234, ry, 28, 13, "+", C_DARK, C_PHOS)
+        i = i + 1
+
+
+def click_itm(mx: int, my: int):
+    global itm_idx, dirty, status_msg
+    cnt = mem.read16(file_seg, 4)
+    if my >= 20 and my <= 33:
+        if mx >= 200 and mx <= 224:
+            if itm_idx > 0:
+                itm_idx = itm_idx - 1
+            else:
+                itm_idx = cnt - 1
+            return
+        if mx >= 228 and mx <= 252:
+            if itm_idx + 1 < cnt:
+                itm_idx = itm_idx + 1
+            else:
+                itm_idx = 0
+            return
+    ob = 10 + itm_idx * 14
+    i = 0
+    while i < 7:
+        ry = 60 + i * 16
+        if my >= ry and my <= ry + 13:
+            delta = 0
+            if mx >= 200 and mx <= 228:
+                delta = -1
+            elif mx >= 234 and mx <= 262:
+                delta = 1
+            if delta != 0:
+                if i == 0:
+                    mem.write8(file_seg, ob + 3, clamp_i(mem.read8(file_seg, ob + 3) + delta, 0, 255))
+                elif i == 1:
+                    mem.write16(file_seg, ob + 4, clamp_i(mem.read16(file_seg, ob + 4) + delta * 10, 0, 65000))
+                elif i == 2:
+                    mem.write8(file_seg, ob + 6, clamp_i(mem.read8(file_seg, ob + 6) + delta, 0, 255))
+                elif i == 3:
+                    mem.write8(file_seg, ob + 7, clamp_i(mem.read8(file_seg, ob + 7) + delta, 0, 255))
+                elif i == 4:
+                    mem.write8(file_seg, ob + 8, clamp_i(mem.read8(file_seg, ob + 8) + delta, 0, 255))
+                elif i == 5:
+                    mem.write8(file_seg, ob + 9, clamp_i(mem.read8(file_seg, ob + 9) + delta, 0, 255))
+                elif i == 6:
+                    mem.write16(file_seg, ob + 10, (mem.read16(file_seg, ob + 10) + delta) & 0xFFFF)
+                dirty = 1
+                status_msg = "ITEM UPDATED"
+                return
+        i = i + 1
+
+
+# ==============================================================================
+# 5. FNT1 Bitmap Font Editor
+# ==============================================================================
+
+def draw_fnt_view():
+    gw = mem.read8(file_seg, 4)
+    gh = mem.read8(file_seg, 5)
+    cnt = mem.read8(file_seg, 6)
+    vga.draw_text(8, 24, "GLYPH " + str(fnt_idx) + "/" + str(cnt - 1) + " " + str(gw) + "x" + str(gh), C_AMBER)
+    draw_btn(200, 20, 24, 13, "<", C_DARK, C_WHITE)
+    draw_btn(228, 20, 24, 13, ">", C_DARK, C_WHITE)
+    sc = 18
+    ox = 96
+    oy = 44
+    goff = 8 + fnt_idx * gh
+    ry = 0
+    while ry < gh:
+        bits = mem.read8(file_seg, goff + ry)
+        rx = 0
+        while rx < gw:
+            mask = cpu.shl(1, gw - 1 - rx)
+            col = C_DARK
+            if (bits & mask) != 0:
+                col = C_PHOS
+            vga.fill_rect(ox + rx * sc, oy + ry * sc, sc - 2, sc - 2, col)
+            rx = rx + 1
+        ry = ry + 1
+
+
+def click_fnt(mx: int, my: int):
+    global fnt_idx, dirty, status_msg
+    gw = mem.read8(file_seg, 4)
+    gh = mem.read8(file_seg, 5)
+    cnt = mem.read8(file_seg, 6)
+    if my >= 20 and my <= 33:
+        if mx >= 200 and mx <= 224:
+            if fnt_idx > 0:
+                fnt_idx = fnt_idx - 1
+            else:
+                fnt_idx = cnt - 1
+            return
+        if mx >= 228 and mx <= 252:
+            if fnt_idx + 1 < cnt:
+                fnt_idx = fnt_idx + 1
+            else:
+                fnt_idx = 0
+            return
+    sc = 18
+    ox = 96
+    oy = 44
+    if mx >= ox and mx < ox + gw * sc and my >= oy and my < oy + gh * sc:
+        rx = (mx - ox) // sc
+        ry = (my - oy) // sc
+        goff = 8 + fnt_idx * gh + ry
+        mask = cpu.shl(1, gw - 1 - rx)
+        mem.write8(file_seg, goff, mem.read8(file_seg, goff) ^ mask)
+        dirty = 1
+        status_msg = "GLYPH TOGGLE (" + str(rx) + "," + str(ry) + ")"
+
+
+# ==============================================================================
+# 6. INT1 Intro Slide Viewer
+# ==============================================================================
+
+def draw_int_view():
+    cnt = mem.read8(file_seg, 6)
+    vga.draw_text(8, 22, "SLIDE " + str(int_idx + 1) + "/" + str(cnt), C_AMBER)
+    draw_btn(130, 20, 24, 13, "<", C_DARK, C_WHITE)
+    draw_btn(158, 20, 24, 13, ">", C_DARK, C_WHITE)
+    tbase = 60 + int_idx * 4
+    doff = mem.read16(file_seg, tbase)
+    dlen = mem.read16(file_seg, tbase + 2)
+    src = doff
+    end = doff + dlen
+    px = 0
+    py = 0
+    ox = 80
+    oy = 54
+    while src + 1 < end and py < 80:
+        run = mem.read8(file_seg, src)
+        col = mem.read8(file_seg, src + 1)
+        src = src + 2
+        k = 0
+        while k < run and py < 80:
+            mem.write8(SHADOW_SEG, (oy + py) * 320 + ox + px, col)
+            px = px + 1
+            if px >= 160:
+                px = 0
+                py = py + 1
+            k = k + 1
+
+
+def click_int(mx: int, my: int):
+    global int_idx
+    cnt = mem.read8(file_seg, 6)
+    if my >= 20 and my <= 33:
+        if mx >= 130 and mx <= 154:
+            if int_idx > 0:
+                int_idx = int_idx - 1
+            else:
+                int_idx = cnt - 1
+        elif mx >= 158 and mx <= 182:
+            if int_idx + 1 < cnt:
+                int_idx = int_idx + 1
+            else:
+                int_idx = 0
+
+
+# ==============================================================================
+# 7. ASV3 / ASV2 Savegame Editor
+# ==============================================================================
+
+def draw_sav_view():
+    vga.draw_text(8, 22, "SAVEGAME " + fmt_name(file_fmt) + " (AUTO-CHECKSUM)", C_AMBER)
+    i = 0
+    while i < 8:
+        lbl = "LOC"
+        val = mem.read8(file_seg, 4)
+        if i == 1:
+            lbl = "PX"
+            val = mem.read8(file_seg, 5)
+        elif i == 2:
+            lbl = "PY"
+            val = mem.read8(file_seg, 6)
+        elif i == 3:
+            lbl = "HP"
+            val = mem.read8(file_seg, 7)
+        elif i == 4:
+            lbl = "RAD"
+            val = mem.read8(file_seg, 8)
+        elif i == 5:
+            lbl = "LVL"
+            val = mem.read8(file_seg, 14)
+        elif i == 6:
+            lbl = "XP"
+            val = mem.read16(file_seg, 12)
+        elif i == 7:
+            lbl = "CAPS"
+            val = mem.read16(file_seg, 16)
+        ry = 40 + i * 17
+        vga.draw_text(16, ry + 3, lbl, C_WHITE)
+        vga.draw_text(80, ry + 3, str(val), C_PHOS)
+        draw_btn(148, ry, 28, 13, "-", C_DARK, C_RED)
+        draw_btn(182, ry, 28, 13, "+", C_DARK, C_PHOS)
+        i = i + 1
+
+    # Show P.U.L.S.E. summary on right
+    vga.draw_text(226, 40, "PULSE:", C_AMBER)
+    s = 0
+    while s < 7:
+        vga.draw_text(226, 56 + s * 14, str(s) + ":" + str(mem.read8(file_seg, 20 + s)), C_WHITE)
+        s = s + 1
+
+
+def click_sav(mx: int, my: int):
+    global dirty, status_msg
+    i = 0
+    while i < 8:
+        ry = 40 + i * 17
+        if my >= ry and my <= ry + 13:
+            delta = 0
+            if mx >= 148 and mx <= 176:
+                delta = -1
+            elif mx >= 182 and mx <= 210:
+                delta = 1
+            if delta != 0:
+                if i == 0:
+                    mem.write8(file_seg, 4, clamp_i(mem.read8(file_seg, 4) + delta, 0, 2))
+                elif i == 1:
+                    mem.write8(file_seg, 5, clamp_i(mem.read8(file_seg, 5) + delta, 0, 23))
+                elif i == 2:
+                    mem.write8(file_seg, 6, clamp_i(mem.read8(file_seg, 6) + delta, 0, 15))
+                elif i == 3:
+                    mem.write8(file_seg, 7, clamp_i(mem.read8(file_seg, 7) + delta, 1, 250))
+                elif i == 4:
+                    mem.write8(file_seg, 8, clamp_i(mem.read8(file_seg, 8) + delta, 0, 250))
+                elif i == 5:
+                    mem.write8(file_seg, 14, clamp_i(mem.read8(file_seg, 14) + delta, 1, 99))
+                elif i == 6:
+                    mem.write16(file_seg, 12, clamp_i(mem.read16(file_seg, 12) + delta * 25, 0, 65000))
+                elif i == 7:
+                    mem.write16(file_seg, 16, clamp_i(mem.read16(file_seg, 16) + delta * 10, 0, 65000))
+                dirty = 1
+                status_msg = "SAVE FIELD UPDATED"
+                return
+        i = i + 1
+
+
+# ==============================================================================
+# 8. Built-in Universal HEX Editor (any file)
+# ==============================================================================
+
+def draw_hex_view():
+    r = 0
+    while r < 12:
+        addr = hex_off + r * 8
+        if addr < file_sz:
+            ry = 24 + r * 12
+            vga.draw_text(4, ry, word_hex(addr), C_AMBER)
+            c = 0
+            while c < 8 and addr + c < file_sz:
+                b = mem.read8(file_seg, addr + c)
+                col = C_PHOS
+                if addr + c == hex_cur:
+                    vga.fill_rect(44 + c * 22, ry - 1, 19, 10, C_PHDK)
+                    col = C_YEL
+                vga.draw_text(46 + c * 22, ry, byte_hex(b), col)
+                c = c + 1
+        r = r + 1
+    draw_btn(232, 24, 38, 14, "PG-", C_DARK, C_WHITE)
+    draw_btn(274, 24, 38, 14, "PG+", C_DARK, C_WHITE)
+    draw_btn(232, 46, 38, 14, "-1", C_DARK, C_RED)
+    draw_btn(274, 46, 38, 14, "+1", C_DARK, C_PHOS)
+    draw_btn(232, 68, 38, 14, "-16", C_DARK, C_RED)
+    draw_btn(274, 68, 38, 14, "+16", C_DARK, C_PHOS)
+    vga.draw_text(232, 94, "@" + word_hex(hex_cur), C_AMBER)
+    if hex_cur < file_sz:
+        vga.draw_text(232, 108, "=" + byte_hex(mem.read8(file_seg, hex_cur)), C_PHOS)
+
+
+def click_hex(mx: int, my: int):
+    global hex_off, hex_cur, dirty, status_msg
+    if mx >= 232 and mx <= 312:
+        if my >= 24 and my <= 38:
+            if mx < 272 and hex_off >= 96:
+                hex_off = hex_off - 96
+            elif mx >= 274 and hex_off + 96 < file_sz:
+                hex_off = hex_off + 96
+            return
+        if my >= 46 and my <= 60 and hex_cur < file_sz:
+            d = -1
+            if mx >= 274:
+                d = 1
+            mem.write8(file_seg, hex_cur, (mem.read8(file_seg, hex_cur) + d) & 0xFF)
+            dirty = 1
+            status_msg = "HEX @" + word_hex(hex_cur)
+            return
+        if my >= 68 and my <= 82 and hex_cur < file_sz:
+            d = -16
+            if mx >= 274:
+                d = 16
+            mem.write8(file_seg, hex_cur, (mem.read8(file_seg, hex_cur) + d) & 0xFF)
+            dirty = 1
+            status_msg = "HEX @" + word_hex(hex_cur)
+            return
+    if mx >= 44 and mx < 220 and my >= 24 and my < 168:
+        r = (my - 24) // 12
+        c = (mx - 44) // 22
+        if c < 8 and hex_off + r * 8 + c < file_sz:
+            hex_cur = hex_off + r * 8 + c
+
+
+# ==============================================================================
+# Frame Render & Main Loop
+# ==============================================================================
+
+def render(mx: int, my: int):
+    vga.fill_rect(0, 18, 320, 166, C_SLATE)
+    if file_sz == 0:
+        vga.draw_text(40, 88, "FILE NOT FOUND / EMPTY", C_RED)
+        vga.draw_text(40, 104, "PRESS [FILE] TO PICK", C_AMBER)
+    elif view_hex == 1:
+        draw_hex_view()
+    elif file_fmt == FMT_SPR1 or file_fmt == FMT_ICO1:
+        draw_spr_view()
+    elif file_fmt == FMT_MAP1:
+        draw_map_view()
+    elif file_fmt == FMT_DLG1:
+        draw_dlg_view()
+    elif file_fmt == FMT_ITM1:
+        draw_itm_view()
+    elif file_fmt == FMT_FNT1:
+        draw_fnt_view()
+    elif file_fmt == FMT_INT1:
+        draw_int_view()
+    elif file_fmt == FMT_ASV3 or file_fmt == FMT_ASV2:
+        draw_sav_view()
+    else:
+        draw_hex_view()
+
+    draw_chrome()
+    if show_menu == 1:
+        draw_file_menu()
+
+    vga.vsync()
+    vga.flip()
+    draw_cur(mx, my)
+
+
+def step_item(dir_d: int):
+    global spr_idx, dlg_idx, dlg_opt, itm_idx, fnt_idx, int_idx, hex_off, status_msg
+    if view_hex == 1:
+        if dir_d < 0 and hex_off >= 96:
+            hex_off = hex_off - 96
+        elif dir_d > 0 and hex_off + 96 < file_sz:
+            hex_off = hex_off + 96
+        status_msg = "HEX @" + word_hex(hex_off)
+    elif file_fmt == FMT_SPR1 or file_fmt == FMT_ICO1:
+        cnt = mem.read8(file_seg, 6)
+        if file_fmt == FMT_SPR1:
+            cnt = mem.read16(file_seg, 4)
+        if cnt > 0:
+            spr_idx = (spr_idx + dir_d + cnt) % cnt
+            status_msg = "SPR " + str(spr_idx) + "/" + str(cnt - 1)
+    elif file_fmt == FMT_DLG1:
+        nc = mem.read16(file_seg, 4)
+        if nc > 0:
+            dlg_idx = (dlg_idx + dir_d + nc) % nc
+            dlg_opt = 0
+            status_msg = "NODE " + str(dlg_idx + 1) + "/" + str(nc)
+    elif file_fmt == FMT_ITM1:
+        ic = mem.read16(file_seg, 4)
+        if ic > 0:
+            itm_idx = (itm_idx + dir_d + ic) % ic
+            status_msg = "ITEM " + str(itm_idx + 1) + "/" + str(ic)
+    elif file_fmt == FMT_FNT1:
+        fc = mem.read8(file_seg, 6)
+        if fc > 0:
+            fnt_idx = (fnt_idx + dir_d + fc) % fc
+            status_msg = "GLYPH " + str(fnt_idx) + "/" + str(fc - 1)
+    elif file_fmt == FMT_INT1:
+        sc_n = mem.read8(file_seg, 6)
+        if sc_n > 0:
+            int_idx = (int_idx + dir_d + sc_n) % sc_n
+            status_msg = "SLIDE " + str(int_idx + 1) + "/" + str(sc_n)
+
+
+def main():
+    global file_seg, show_menu, view_hex, need_draw, status_msg
+    file_seg = sys_mcb_alloc(2048)   # 32 KB far file buffer
+    if file_seg == 0:
+        return
+
+    vga.init(0x13)
+    vga.use_buffer()
+    init_ui_palette()
+    mouse.init()
+    load_file_idx(0)
+
+    mx = mouse.x()
+    my = mouse.y()
+    prev_lb = 0
+    prev_rb = 0
+    running = 1
+
+    while running == 1:
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            sc = (k >> 8) & 0xFF
+            if ka == 27 or sc == 1:
+                if show_menu == 1:
+                    show_menu = 0
+                    need_draw = 1
+                else:
+                    running = 0
+            elif ka == 115 or ka == 83:
+                save_current_file()
+                need_draw = 1
+            elif ka == 104 or ka == 72:
+                view_hex = 1 - view_hex
+                need_draw = 1
+            elif ka == 102 or ka == 70:
+                show_menu = 1 - show_menu
+                need_draw = 1
+            elif sc == 75 or sc == 77 or ka == 97 or ka == 65 or ka == 100 or ka == 68:
+                dir_d = 1
+                if sc == 75 or ka == 97 or ka == 65:
+                    dir_d = -1
+                step_item(dir_d)
+                need_draw = 1
+
+        mouse.update()
+        nmx = mouse.x()
+        nmy = mouse.y()
+        lb = mouse.click()
+        rb = mouse.rclick()
+
+        if nmx != mx or nmy != my:
+            restore_cur()
+            mx = nmx
+            my = nmy
+            draw_cur(mx, my)
+
+        if (lb == 1 and prev_lb == 0) or (rb == 1 and prev_rb == 0):
+            is_rb = 0
+            if rb == 1 and prev_rb == 0:
+                is_rb = 1
+            if show_menu == 1:
+                if mx >= 8 and mx <= 172 and my >= 22 and my < 22 + FILE_COUNT * 12:
+                    load_file_idx((my - 22) // 12)
+                show_menu = 0
+                need_draw = 1
+            elif my < 18:
+                if mx >= 2 and mx <= 44:
+                    show_menu = 1
+                elif mx >= 46 and mx <= 88:
+                    save_current_file()
+                elif mx >= 90 and mx <= 124:
+                    view_hex = 1 - view_hex
+                elif mx >= 126 and mx <= 168:
+                    running = 0
+                need_draw = 1
+            elif file_sz > 0:
+                if view_hex == 1:
+                    click_hex(mx, my)
+                elif file_fmt == FMT_SPR1 or file_fmt == FMT_ICO1:
+                    click_spr(mx, my, is_rb)
+                elif file_fmt == FMT_MAP1:
+                    click_map(mx, my)
+                elif file_fmt == FMT_DLG1:
+                    click_dlg(mx, my)
+                elif file_fmt == FMT_ITM1:
+                    click_itm(mx, my)
+                elif file_fmt == FMT_FNT1:
+                    click_fnt(mx, my)
+                elif file_fmt == FMT_INT1:
+                    click_int(mx, my)
+                elif file_fmt == FMT_ASV3 or file_fmt == FMT_ASV2:
+                    click_sav(mx, my)
+                else:
+                    click_hex(mx, my)
+                need_draw = 1
+
+        prev_lb = lb
+        prev_rb = rb
+
+        if running == 1 and need_draw == 1:
+            restore_cur()
+            render(mx, my)
+            need_draw = 0
+        else:
+            cpu.idle()
+
+    restore_cur()
+    sys_mcb_free(file_seg)
+    mouse.shutdown()
+    vga.reset()
+
+
+main()

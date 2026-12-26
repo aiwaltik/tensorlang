@@ -1,0 +1,1058 @@
+# ==============================================================================
+# LamaOS TLCC v5.0 - Structured TensorLang-to-LASM 16-bit Compiler Engine
+# (tlcc_codegen.tns)
+#
+# Emits a valid 16-byte TLX1 executable header, structured control flow
+# (if / elif / else / while with nested label stack), user procedures
+# (def fn(p1, p2): ... return expr), iterative Shunting-Yard arithmetic/bitwise
+# expressions, runtime helpers (_rt_print_str, _rt_print_int, _rt_newline),
+# string pool, and section .bss (_bss_start .. _bss_end).
+# ==============================================================================
+import cpu
+import mem
+from api.fs_api import fs_open, fs_write_fd, fs_write_far, fs_close, fs_write_buf
+from tlcc_lexer import (
+    get_assign_aug,
+    get_cond_op,
+    get_cond_lhs,
+    get_cond_rhs,
+    is_ws,
+    is_alpha,
+    is_alnum,
+    trim_str,
+    count_indent,
+    strip_comment,
+    count_top_args,
+    split_arg,
+    is_pure_quoted_str,
+    extract_quoted_str,
+    extract_call_name,
+    extract_call_inner,
+    strip_colon_header,
+    find_assign_eq,
+    parse_condition_parts,
+    classify_stmt,
+)
+
+# MCB workspace layout (32 KB = 0x8000 bytes):
+#   0x0000..0x37FF (14 KB) : MAIN_BUF (program_start body ASM)
+#   0x3800..0x57FF (8 KB)  : PROC_BUF (def procedures ASM)
+#   0x5800..0x67FF (4 KB)  : STR_BUF  (str_N: db ..., 0 ASM)
+#   0x6800..0x6DFF (1.5KB) : Global variable table (64 * 24B ASCIIZ)
+#   0x6E00..0x70FF (768 B) : Function table (32 * 24B: +0 arity:u16, +2 name)
+#   0x7100..0x72FF (512 B) : Current def parameter table (16 * 24B ASCIIZ)
+MAIN_OFF = 0x0000
+MAIN_CAP = 0x3800
+PROC_OFF = 0x3800
+PROC_CAP = 0x2000
+STR_OFF = 0x5800
+STR_CAP = 0x1000
+VAR_OFF = 0x6800
+MAX_VARS = 64
+PRM_OFF = 0x7100
+MAX_PRMS = 16
+SYM_SLOT = 24
+
+g_tlcc_seg = 0
+g_main_cap = 768
+g_proc_cap = 384
+g_str_cap = 384
+g_main_base = 0
+g_proc_base = 0
+g_str_base = 0
+g_var_base = 0
+g_prm_base = 0
+
+g_main_len = 0
+g_proc_len = 0
+g_str_len = 0
+g_var_cnt = 0
+g_str_cnt = 0
+g_prm_cnt = 0
+g_in_def = 0
+g_lbl_seq = 0
+
+# Block stack (1=IF/ELIF, 2=ELSE, 3=WHILE, 4=DEF)
+g_blk_kind = [0] * 16
+g_blk_indent = [0] * 16
+g_blk_la = [0] * 16
+g_blk_lb = [0] * 16
+g_blk_sp = 0
+
+# Shunting-Yard expression stacks (zero recursion)
+g_exp_op = [0] * 24
+g_exp_argc = [0] * 24
+g_exp_fn = [
+    "", "", "", "", "", "", "", "",
+    "", "", "", "", "", "", "", "",
+    "", "", "", "", "", "", "", "",
+]
+
+
+def init_tlcc_ws(ws_seg: int):
+    global g_tlcc_seg, g_main_cap, g_proc_cap, g_str_cap
+    global g_main_base, g_proc_base, g_str_base, g_var_base, g_prm_base
+    global g_main_len, g_proc_len, g_str_len, g_var_cnt, g_str_cnt
+    global g_prm_cnt, g_in_def, g_lbl_seq, g_blk_sp
+
+    if ws_seg != 0 and ws_seg != 0xFFFF:
+        g_tlcc_seg = ws_seg
+        g_main_base = MAIN_OFF
+        g_main_cap = MAIN_CAP
+        g_proc_base = PROC_OFF
+        g_proc_cap = PROC_CAP
+        g_str_base = STR_OFF
+        g_str_cap = STR_CAP
+        g_var_base = VAR_OFF
+        g_prm_base = PRM_OFF
+    else:
+        fb = mem.buffer(2048)
+        g_tlcc_seg = cpu.ds()
+        g_main_base = fb
+        g_main_cap = 768
+        g_proc_base = fb + 768
+        g_proc_cap = 384
+        g_str_base = fb + 1152
+        g_str_cap = 384
+        g_var_base = fb + 1536
+        g_prm_base = fb + 1792
+
+    g_main_len = 0
+    g_proc_len = 0
+    g_str_len = 0
+    g_var_cnt = 0
+    g_str_cnt = 0
+    g_prm_cnt = 0
+    g_in_def = 0
+    g_lbl_seq = 0
+    g_blk_sp = 0
+
+
+def alloc_lbl() -> int:
+    global g_lbl_seq
+    g_lbl_seq = g_lbl_seq + 1
+    return g_lbl_seq
+
+
+def int_to_dec(v: int) -> str:
+    return str(v)
+
+
+def buf_append_raw(base_off: int, cur_len: int, cap: int, text: str) -> int:
+    tlen = len(text)
+    i = 0
+    while i < tlen and cur_len < cap:
+        mem.write8(g_tlcc_seg, base_off + cur_len, ord(text[i]))
+        cur_len = cur_len + 1
+        i = i + 1
+    return cur_len
+
+
+def emit_code(line_s: str):
+    global g_main_len, g_proc_len
+    if g_in_def == 1:
+        g_proc_len = buf_append_raw(g_proc_base, g_proc_len, g_proc_cap, line_s)
+        if g_proc_len < g_proc_cap:
+            mem.write8(g_tlcc_seg, g_proc_base + g_proc_len, 10)
+            g_proc_len = g_proc_len + 1
+    else:
+        g_main_len = buf_append_raw(g_main_base, g_main_len, g_main_cap, line_s)
+        if g_main_len < g_main_cap:
+            mem.write8(g_tlcc_seg, g_main_base + g_main_len, 10)
+            g_main_len = g_main_len + 1
+
+
+def emit_code2(p1: str, p2: str):
+    emit_code(p1 + p2)
+
+
+def emit_code3(p1: str, p2: str, p3: str):
+    emit_code(p1 + p2 + p3)
+
+
+def emit_lbl_def(lbl_id: int):
+    emit_code("_tl_" + str(lbl_id) + ":")
+
+
+def emit_jmp_lbl(mnem: str, lbl_id: int):
+    emit_code(mnem + " near _tl_" + str(lbl_id))
+
+
+def slot_eq(base_off: int, idx: int, name_s: str) -> int:
+    off = base_off + idx * SYM_SLOT
+    n = len(name_s)
+    if n > 22:
+        n = 22
+    i = 0
+    while i < n:
+        if mem.read8(g_tlcc_seg, off + i) != ord(name_s[i]):
+            return 0
+        i = i + 1
+    if mem.read8(g_tlcc_seg, off + n) != 0:
+        return 0
+    return 1
+
+
+def slot_write(base_off: int, idx: int, name_s: str):
+    off = base_off + idx * SYM_SLOT
+    n = len(name_s)
+    if n > 22:
+        n = 22
+    i = 0
+    while i < n:
+        mem.write8(g_tlcc_seg, off + i, ord(name_s[i]))
+        i = i + 1
+    mem.write8(g_tlcc_seg, off + n, 0)
+
+
+def ensure_global_var(vname: str):
+    global g_var_cnt
+    k = 0
+    while k < g_var_cnt:
+        if slot_eq(g_var_base, k, vname) == 1:
+            return
+        k = k + 1
+    max_v = MAX_VARS
+    if g_main_cap < 1024:
+        max_v = 10
+    if g_var_cnt < max_v:
+        slot_write(g_var_base, g_var_cnt, vname)
+        g_var_cnt = g_var_cnt + 1
+
+
+def find_param_disp(vname: str) -> int:
+    if g_in_def == 0:
+        return 0
+    k = 0
+    while k < g_prm_cnt:
+        if slot_eq(g_prm_base, k, vname) == 1:
+            return 4 + 2 * (g_prm_cnt - 1 - k)
+        k = k + 1
+    return 0
+
+
+def _tlcc_hex_nib(c: int) -> int:
+    if 48 <= c <= 57:
+        return c - 48
+    if 65 <= c <= 70:
+        return c - 55
+    if 97 <= c <= 102:
+        return c - 87
+    return -1
+
+
+def register_str_lit(raw_msg: str) -> int:
+    global g_str_cnt, g_str_len
+    sid = g_str_cnt
+    g_str_cnt = g_str_cnt + 1
+    hdr = "str_" + str(sid) + ": db "
+    g_str_len = buf_append_raw(g_str_base, g_str_len, g_str_cap, hdr)
+
+    mlen = len(raw_msg)
+    if mlen == 0:
+        g_str_len = buf_append_raw(g_str_base, g_str_len, g_str_cap, "0")
+    else:
+        i = 0
+        first = 1
+        while i < mlen:
+            ch = ord(raw_msg[i]) & 255
+            bval = ch
+            if ch == 92 and i + 1 < mlen:
+                nxt = ord(raw_msg[i + 1]) & 255
+                if nxt == 110:
+                    bval = 10
+                    i = i + 2
+                elif nxt == 114:
+                    bval = 13
+                    i = i + 2
+                elif nxt == 116:
+                    bval = 9
+                    i = i + 2
+                elif nxt == 48:
+                    bval = 0
+                    i = i + 2
+                elif nxt == 120 and i + 3 < mlen:
+                    nhi = _tlcc_hex_nib(ord(raw_msg[i + 2]) & 255)
+                    nlo = _tlcc_hex_nib(ord(raw_msg[i + 3]) & 255)
+                    if nhi >= 0 and nlo >= 0:
+                        bval = (cpu.shl(nhi, 4) | nlo) & 255
+                        i = i + 4
+                    else:
+                        bval = nxt
+                        i = i + 2
+                else:
+                    bval = nxt
+                    i = i + 2
+            else:
+                i = i + 1
+            if first == 0:
+                g_str_len = buf_append_raw(g_str_base, g_str_len, g_str_cap, ", ")
+            g_str_len = buf_append_raw(g_str_base, g_str_len, g_str_cap, str(bval & 255))
+            first = 0
+        g_str_len = buf_append_raw(g_str_base, g_str_len, g_str_cap, ", 0")
+
+    if g_str_len < g_str_cap:
+        mem.write8(g_tlcc_seg, g_str_base + g_str_len, 10)
+        g_str_len = g_str_len + 1
+    return sid
+
+
+def is_simple_int_lit(s: str) -> int:
+    t = trim_str(s)
+    n = len(t)
+    if n == 0:
+        return 0
+    i = 0
+    if ord(t[0]) == 45 or ord(t[0]) == 43:
+        i = 1
+    if i >= n:
+        return 0
+    if i + 2 <= n and ord(t[i]) == 48 and (ord(t[i + 1]) == 120 or ord(t[i + 1]) == 88):
+        i = i + 2
+        if i >= n:
+            return 0
+        while i < n:
+            c = ord(t[i])
+            is_hd = 0
+            if (48 <= c <= 57) or (65 <= c <= 70) or (97 <= c <= 102):
+                is_hd = 1
+            if is_hd == 0:
+                return 0
+            i = i + 1
+        return 1
+    while i < n:
+        c = ord(t[i])
+        if c < 48 or c > 57:
+            return 0
+        i = i + 1
+    return 1
+
+
+def is_simple_ident(s: str) -> int:
+    t = trim_str(s)
+    n = len(t)
+    if n == 0 or is_alpha(ord(t[0])) == 0:
+        return 0
+    i = 1
+    while i < n:
+        if is_alnum(ord(t[i])) == 0:
+            return 0
+        i = i + 1
+    return 1
+
+
+def emit_var_load(vname: str):
+    disp = find_param_disp(vname)
+    if disp > 0:
+        emit_code3("mov ax, [bp+", str(disp), "]")
+    else:
+        ensure_global_var(vname)
+        emit_code3("mov ax, [var_", vname, "]")
+
+
+def emit_var_store(vname: str):
+    disp = find_param_disp(vname)
+    if disp > 0:
+        emit_code3("mov [bp+", str(disp), "], ax")
+    else:
+        ensure_global_var(vname)
+        emit_code3("mov [var_", vname, "], ax")
+
+
+def op_prec(op_id: int) -> int:
+    if op_id == 10:
+        return 1
+    if op_id == 11:
+        return 2
+    if op_id == 12:
+        return 3
+    if op_id == 13 or op_id == 14:
+        return 4
+    if op_id == 15 or op_id == 16:
+        return 5
+    if op_id == 17 or op_id == 18 or op_id == 19:
+        return 6
+    if op_id == 20 or op_id == 21:
+        return 7
+    return 0
+
+
+def emit_rpn_op(op_id: int):
+    if op_id == 20:
+        emit_code("pop ax")
+        emit_code("neg ax")
+        emit_code("push ax")
+        return
+    if op_id == 21:
+        emit_code("pop ax")
+        emit_code("not ax")
+        emit_code("push ax")
+        return
+    if op_id == 13:
+        emit_code("pop cx")
+        emit_code("pop ax")
+        emit_code("shl ax, cl")
+        emit_code("push ax")
+        return
+    if op_id == 14:
+        emit_code("pop cx")
+        emit_code("pop ax")
+        emit_code("sar ax, cl")
+        emit_code("push ax")
+        return
+    emit_code("pop bx")
+    emit_code("pop ax")
+    if op_id == 10:
+        emit_code("or ax, bx")
+    elif op_id == 11:
+        emit_code("xor ax, bx")
+    elif op_id == 12:
+        emit_code("and ax, bx")
+    elif op_id == 15:
+        emit_code("add ax, bx")
+    elif op_id == 16:
+        emit_code("sub ax, bx")
+    elif op_id == 17:
+        emit_code("imul bx")
+    elif op_id == 18:
+        emit_code("cwd")
+        emit_code("idiv bx")
+    elif op_id == 19:
+        emit_code("cwd")
+        emit_code("idiv bx")
+        emit_code("push dx")
+        return
+    emit_code("push ax")
+
+
+def emit_call_rpn(fname: str, argc: int):
+    if fname == "mem_read8" and argc == 2:
+        emit_code("pop bx")
+        emit_code("pop es")
+        emit_code("xor ax, ax")
+        emit_code("mov al, [es:bx]")
+        emit_code("push cs")
+        emit_code("pop es")
+        emit_code("push ax")
+        return
+    if fname == "mem_read16" and argc == 2:
+        emit_code("pop bx")
+        emit_code("pop es")
+        emit_code("mov ax, [es:bx]")
+        emit_code("push cs")
+        emit_code("pop es")
+        emit_code("push ax")
+        return
+    if fname == "mem_write8" and argc == 3:
+        emit_code("pop ax")
+        emit_code("pop bx")
+        emit_code("pop es")
+        emit_code("mov [es:bx], al")
+        emit_code("push cs")
+        emit_code("pop es")
+        emit_code("push ax")
+        return
+    if fname == "mem_write16" and argc == 3:
+        emit_code("pop ax")
+        emit_code("pop bx")
+        emit_code("pop es")
+        emit_code("mov [es:bx], ax")
+        emit_code("push cs")
+        emit_code("pop es")
+        emit_code("push ax")
+        return
+    if fname == "beep" and argc == 2:
+        emit_code("pop cx")
+        emit_code("pop bx")
+        emit_code("mov ax, 7")
+        emit_code("int 0x80")
+        emit_code("push ax")
+        return
+    if fname == "syscall":
+        if argc >= 4:
+            emit_code("pop dx")
+        else:
+            emit_code("xor dx, dx")
+        if argc >= 3:
+            emit_code("pop cx")
+        else:
+            emit_code("xor cx, cx")
+        if argc >= 2:
+            emit_code("pop bx")
+        else:
+            emit_code("xor bx, bx")
+        if argc >= 1:
+            emit_code("pop ax")
+        else:
+            emit_code("xor ax, ax")
+        emit_code("int 0x80")
+        emit_code("push ax")
+        return
+
+    emit_code2("call fn_", fname)
+    if argc > 0:
+        emit_code2("add sp, ", str(argc * 2))
+    emit_code("push ax")
+
+
+def emit_expr(expr_raw: str):
+    s = trim_str(expr_raw)
+    n = len(s)
+    if n == 0:
+        emit_code("xor ax, ax")
+        return
+    if is_simple_int_lit(s) == 1:
+        if s == "0":
+            emit_code("xor ax, ax")
+        else:
+            emit_code2("mov ax, ", s)
+        return
+    if is_simple_ident(s) == 1:
+        emit_var_load(s)
+        return
+    if is_pure_quoted_str(s) == 1:
+        sid_q = register_str_lit(extract_quoted_str(s))
+        emit_code2("mov ax, str_", str(sid_q))
+        return
+
+    sp = 0
+    expect_atom = 1
+    i = 0
+    while i < n:
+        while i < n and is_ws(ord(s[i])) == 1:
+            i = i + 1
+        if i >= n:
+            break
+        c = ord(s[i])
+
+        if expect_atom == 1:
+            if c == 43:
+                i = i + 1
+            elif c == 45:
+                if sp < 24:
+                    g_exp_op[sp] = 20
+                    sp = sp + 1
+                i = i + 1
+            elif c == 126:
+                if sp < 24:
+                    g_exp_op[sp] = 21
+                    sp = sp + 1
+                i = i + 1
+            elif c == 40:
+                if sp < 24:
+                    g_exp_op[sp] = 1
+                    sp = sp + 1
+                i = i + 1
+            elif c == 34 or c == 39:
+                q_c = c
+                j_q = i + 1
+                while j_q < n:
+                    cq = ord(s[j_q])
+                    if cq == 92 and j_q + 1 < n:
+                        j_q = j_q + 2
+                    elif cq == q_c:
+                        break
+                    else:
+                        j_q = j_q + 1
+                sid_e = register_str_lit(s[i + 1:j_q])
+                emit_code2("mov ax, str_", str(sid_e))
+                emit_code("push ax")
+                if j_q < n:
+                    i = j_q + 1
+                else:
+                    i = n
+                expect_atom = 0
+            elif 48 <= c <= 57:
+                j_num = i
+                while j_num < n and is_alnum(ord(s[j_num])) == 1:
+                    j_num = j_num + 1
+                emit_code2("mov ax, ", s[i:j_num])
+                emit_code("push ax")
+                i = j_num
+                expect_atom = 0
+            elif is_alpha(c) == 1:
+                j_id = i
+                while j_id < n and is_alnum(ord(s[j_id])) == 1:
+                    j_id = j_id + 1
+                id_tok = s[i:j_id]
+                k_ws = j_id
+                while k_ws < n and is_ws(ord(s[k_ws])) == 1:
+                    k_ws = k_ws + 1
+                if k_ws < n and ord(s[k_ws]) == 40:
+                    k_in = k_ws + 1
+                    while k_in < n and is_ws(ord(s[k_in])) == 1:
+                        k_in = k_in + 1
+                    if k_in < n and ord(s[k_in]) == 41:
+                        emit_call_rpn(id_tok, 0)
+                        i = k_in + 1
+                        expect_atom = 0
+                    else:
+                        if sp < 24:
+                            g_exp_op[sp] = 2
+                            g_exp_fn[sp] = id_tok
+                            g_exp_argc[sp] = 1
+                            sp = sp + 1
+                        i = k_ws + 1
+                        expect_atom = 1
+                else:
+                    emit_var_load(id_tok)
+                    emit_code("push ax")
+                    i = j_id
+                    expect_atom = 0
+            else:
+                i = i + 1
+        else:
+            if c == 44:
+                while sp > 0 and g_exp_op[sp - 1] >= 10:
+                    sp = sp - 1
+                    emit_rpn_op(g_exp_op[sp])
+                if sp > 0 and g_exp_op[sp - 1] == 2:
+                    g_exp_argc[sp - 1] = g_exp_argc[sp - 1] + 1
+                expect_atom = 1
+                i = i + 1
+            elif c == 41:
+                while sp > 0 and g_exp_op[sp - 1] >= 10:
+                    sp = sp - 1
+                    emit_rpn_op(g_exp_op[sp])
+                if sp > 0:
+                    top_t = g_exp_op[sp - 1]
+                    sp = sp - 1
+                    if top_t == 2:
+                        emit_call_rpn(g_exp_fn[sp], g_exp_argc[sp])
+                i = i + 1
+            else:
+                new_op = 0
+                step = 1
+                nxt = 0
+                if i + 1 < n:
+                    nxt = ord(s[i + 1])
+                if c == 124:
+                    new_op = 10
+                elif c == 94:
+                    new_op = 11
+                elif c == 38:
+                    new_op = 12
+                elif c == 60 and nxt == 60:
+                    new_op = 13
+                    step = 2
+                elif c == 62 and nxt == 62:
+                    new_op = 14
+                    step = 2
+                elif c == 43:
+                    new_op = 15
+                elif c == 45:
+                    new_op = 16
+                elif c == 42:
+                    new_op = 17
+                elif c == 47:
+                    new_op = 18
+                    if nxt == 47:
+                        step = 2
+                elif c == 37:
+                    new_op = 19
+
+                if new_op > 0:
+                    np = op_prec(new_op)
+                    while sp > 0 and g_exp_op[sp - 1] >= 10 and op_prec(g_exp_op[sp - 1]) >= np:
+                        sp = sp - 1
+                        emit_rpn_op(g_exp_op[sp])
+                    if sp < 24:
+                        g_exp_op[sp] = new_op
+                        sp = sp + 1
+                    expect_atom = 1
+                i = i + step
+
+    while sp > 0:
+        sp = sp - 1
+        if g_exp_op[sp] >= 10:
+            emit_rpn_op(g_exp_op[sp])
+    emit_code("pop ax")
+
+
+def emit_cond_false_jmp(cond_s: str, false_lbl: int):
+    parse_condition_parts(cond_s)
+    cop = get_cond_op()
+    clhs = get_cond_lhs()
+    crhs = get_cond_rhs()
+    if cop == 0:
+        emit_expr(clhs)
+        emit_code("test ax, ax")
+        emit_jmp_lbl("jz", false_lbl)
+        return
+    emit_expr(clhs)
+    emit_code("push ax")
+    emit_expr(crhs)
+    emit_code("mov bx, ax")
+    emit_code("pop ax")
+    emit_code("cmp ax, bx")
+    if cop == 1:
+        emit_jmp_lbl("jne", false_lbl)
+    elif cop == 2:
+        emit_jmp_lbl("je", false_lbl)
+    elif cop == 3:
+        emit_jmp_lbl("jge", false_lbl)
+    elif cop == 4:
+        emit_jmp_lbl("jg", false_lbl)
+    elif cop == 5:
+        emit_jmp_lbl("jle", false_lbl)
+    elif cop == 6:
+        emit_jmp_lbl("jl", false_lbl)
+
+
+def close_top_block():
+    global g_blk_sp, g_in_def, g_prm_cnt
+    if g_blk_sp <= 0:
+        return
+    g_blk_sp = g_blk_sp - 1
+    k = g_blk_kind[g_blk_sp]
+    la = g_blk_la[g_blk_sp]
+    lb = g_blk_lb[g_blk_sp]
+    if k == 1:
+        emit_lbl_def(la)
+        emit_lbl_def(lb)
+    elif k == 2:
+        emit_lbl_def(lb)
+    elif k == 3:
+        emit_jmp_lbl("jmp", la)
+        emit_lbl_def(lb)
+    elif k == 4:
+        emit_code("xor ax, ax")
+        emit_code("mov sp, bp")
+        emit_code("pop bp")
+        emit_code("ret")
+        g_in_def = 0
+        g_prm_cnt = 0
+
+
+def unwind_blocks_for(cur_indent: int, stmt_kind: int):
+    while g_blk_sp > 0 and g_blk_indent[g_blk_sp - 1] > cur_indent:
+        close_top_block()
+
+    if stmt_kind == 3 or stmt_kind == 4:
+        if g_blk_sp > 0 and g_blk_indent[g_blk_sp - 1] == cur_indent and g_blk_kind[g_blk_sp - 1] == 1:
+            return
+
+    while g_blk_sp > 0 and g_blk_indent[g_blk_sp - 1] >= cur_indent:
+        close_top_block()
+
+
+def compile_call_stmt(clean_line: str):
+    cname = extract_call_name(clean_line)
+    inner = extract_call_inner(clean_line)
+    argc = count_top_args(inner)
+
+    if cname == "print":
+        if argc == 0:
+            emit_code("call _rt_newline")
+            return
+        idx = 0
+        while idx < argc:
+            arg_s = split_arg(inner, idx)
+            if idx > 0:
+                emit_code("mov ah, 0x0E")
+                emit_code("xor bx, bx")
+                emit_code("mov al, 32")
+                emit_code("int 0x10")
+            if is_pure_quoted_str(arg_s) == 1:
+                sid = register_str_lit(extract_quoted_str(arg_s))
+                emit_code2("mov si, str_", str(sid))
+                emit_code("call _rt_print_str")
+            else:
+                emit_expr(arg_s)
+                emit_code("call _rt_print_int")
+            idx = idx + 1
+        emit_code("call _rt_newline")
+        return
+
+    if cname == "ipc_send":
+        ch_s = split_arg(inner, 0)
+        msg_s = split_arg(inner, 1)
+        if is_pure_quoted_str(msg_s) == 1:
+            sid_ipc = register_str_lit(extract_quoted_str(msg_s))
+            emit_expr(ch_s)
+            emit_code("mov bx, ax")
+            emit_code2("mov cx, str_", str(sid_ipc))
+        else:
+            emit_expr(ch_s)
+            emit_code("push ax")
+            emit_expr(msg_s)
+            emit_code("mov cx, ax")
+            emit_code("pop bx")
+        emit_code("xor dx, dx")
+        emit_code("mov ax, 25")
+        emit_code("int 0x80")
+        return
+
+    if cname == "asm":
+        emit_code(extract_quoted_str(inner))
+        return
+
+    # All other calls (beep, syscall, mem_write8/16, mem_read8/16, user fn)
+    emit_expr(clean_line)
+
+
+def compile_tns_line(raw_line: str):
+    global g_blk_sp, g_in_def, g_prm_cnt
+    clean = strip_comment(raw_line)
+    if len(clean) == 0:
+        return
+
+    ind = count_indent(raw_line)
+    kind = classify_stmt(clean)
+    if kind == 0:
+        return
+
+    unwind_blocks_for(ind, kind)
+
+    if kind == 1:
+        # def fn(p1, p2):
+        sig = strip_colon_header(clean, 3)
+        fname = extract_call_name(sig)
+        p_inner = extract_call_inner(sig)
+        pcnt = count_top_args(p_inner)
+        if pcnt > MAX_PRMS:
+            pcnt = MAX_PRMS
+        g_prm_cnt = pcnt
+        pi = 0
+        while pi < pcnt:
+            slot_write(g_prm_base, pi, split_arg(p_inner, pi))
+            pi = pi + 1
+        g_in_def = 1
+        emit_code3("fn_", fname, ":")
+        emit_code("push bp")
+        emit_code("mov bp, sp")
+        if g_blk_sp < 16:
+            g_blk_kind[g_blk_sp] = 4
+            g_blk_indent[g_blk_sp] = ind
+            g_blk_la[g_blk_sp] = 0
+            g_blk_lb[g_blk_sp] = 0
+            g_blk_sp = g_blk_sp + 1
+        return
+
+    if kind == 2:
+        cond_if = strip_colon_header(clean, 2)
+        la_if = alloc_lbl()
+        lb_if = alloc_lbl()
+        emit_cond_false_jmp(cond_if, la_if)
+        if g_blk_sp < 16:
+            g_blk_kind[g_blk_sp] = 1
+            g_blk_indent[g_blk_sp] = ind
+            g_blk_la[g_blk_sp] = la_if
+            g_blk_lb[g_blk_sp] = lb_if
+            g_blk_sp = g_blk_sp + 1
+        return
+
+    if kind == 3:
+        if g_blk_sp > 0 and g_blk_kind[g_blk_sp - 1] == 1:
+            top_i = g_blk_sp - 1
+            old_la = g_blk_la[top_i]
+            end_lb = g_blk_lb[top_i]
+            emit_jmp_lbl("jmp", end_lb)
+            emit_lbl_def(old_la)
+            new_la = alloc_lbl()
+            cond_el = strip_colon_header(clean, 4)
+            emit_cond_false_jmp(cond_el, new_la)
+            g_blk_la[top_i] = new_la
+        return
+
+    if kind == 4:
+        if g_blk_sp > 0 and g_blk_kind[g_blk_sp - 1] == 1:
+            top_e = g_blk_sp - 1
+            emit_jmp_lbl("jmp", g_blk_lb[top_e])
+            emit_lbl_def(g_blk_la[top_e])
+            g_blk_kind[top_e] = 2
+        return
+
+    if kind == 5:
+        cond_wh = strip_colon_header(clean, 5)
+        l_top = alloc_lbl()
+        l_end = alloc_lbl()
+        emit_lbl_def(l_top)
+        emit_cond_false_jmp(cond_wh, l_end)
+        if g_blk_sp < 16:
+            g_blk_kind[g_blk_sp] = 3
+            g_blk_indent[g_blk_sp] = ind
+            g_blk_la[g_blk_sp] = l_top
+            g_blk_lb[g_blk_sp] = l_end
+            g_blk_sp = g_blk_sp + 1
+        return
+
+    if kind == 6:
+        ret_expr = ""
+        if clean != "ret" and clean != "return":
+            ret_expr = trim_str(clean[6:])
+        if len(ret_expr) == 0:
+            emit_code("xor ax, ax")
+        else:
+            emit_expr(ret_expr)
+        if g_in_def == 1:
+            emit_code("mov sp, bp")
+            emit_code("pop bp")
+            emit_code("ret")
+        else:
+            emit_code("retf")
+        return
+
+    if kind == 7 or kind == 8:
+        wi = g_blk_sp - 1
+        while wi >= 0:
+            if g_blk_kind[wi] == 3:
+                if kind == 7:
+                    emit_jmp_lbl("jmp", g_blk_lb[wi])
+                else:
+                    emit_jmp_lbl("jmp", g_blk_la[wi])
+                return
+            wi = wi - 1
+        return
+
+    if kind == 9:
+        eq_p = find_assign_eq(clean)
+        aug = get_assign_aug()
+        vname = trim_str(clean[:eq_p])
+        rhs_s = ""
+        if aug == 0:
+            rhs_s = trim_str(clean[eq_p + 1:])
+        else:
+            rhs_s = trim_str(clean[eq_p + 2:])
+        if aug == 0:
+            emit_expr(rhs_s)
+            emit_var_store(vname)
+        else:
+            emit_var_load(vname)
+            emit_code("push ax")
+            emit_expr(rhs_s)
+            emit_code("mov bx, ax")
+            emit_code("pop ax")
+            if aug == 1:
+                emit_code("add ax, bx")
+            elif aug == 2:
+                emit_code("sub ax, bx")
+            elif aug == 3:
+                emit_code("imul bx")
+            elif aug == 4:
+                emit_code("and ax, bx")
+            elif aug == 5:
+                emit_code("or ax, bx")
+            elif aug == 6:
+                emit_code("xor ax, bx")
+            emit_var_store(vname)
+        return
+
+    if kind == 10:
+        compile_call_stmt(clean)
+
+
+def finish_tlcc_unit():
+    while g_blk_sp > 0:
+        close_top_block()
+
+
+def fd_puts(fd: int, text: str):
+    tlen = len(text)
+    if tlen > 0:
+        fs_write_fd(fd, mem.addr(text), tlen)
+
+
+def get_tlx1_header_asm() -> str:
+    return "org 0x0000\x0ajmp short program_start\x0adb \"TLX1\"\x0adw _bss_start\x0adw _bss_end\x0adw 0x1000\x0adw 0x0000\x0adw 0x0500\x0aprogram_start:\x0apush cs\x0apop ds\x0apush cs\x0apop es\x0acld\x0a"
+
+
+def emit_runtime_helpers_fd(fd: int):
+    fd_puts(fd, "_rt_print_str:\x0apush ax\x0apush bx\x0apush si\x0amov ah, 0x0E\x0amov bx, 0x000F\x0a")
+    fd_puts(fd, ".ps_lp:\x0alodsb\x0atest al, al\x0ajz short .ps_dn\x0aint 0x10\x0ajmp short .ps_lp\x0a")
+    fd_puts(fd, ".ps_dn:\x0apop si\x0apop bx\x0apop ax\x0aret\x0a")
+    fd_puts(fd, "_rt_newline:\x0apush ax\x0apush bx\x0amov ah, 0x0E\x0amov bx, 0x000F\x0a")
+    fd_puts(fd, "mov al, 13\x0aint 0x10\x0amov al, 10\x0aint 0x10\x0apop bx\x0apop ax\x0aret\x0a")
+    fd_puts(fd, "_rt_print_int:\x0apush ax\x0apush bx\x0apush cx\x0apush dx\x0atest ax, ax\x0a")
+    fd_puts(fd, "jns short .pi_p\x0apush ax\x0amov ah, 0x0E\x0amov bx, 0x000F\x0amov al, 45\x0aint 0x10\x0apop ax\x0aneg ax\x0a")
+    fd_puts(fd, ".pi_p:\x0axor cx, cx\x0amov bx, 10\x0a.pi_d:\x0axor dx, dx\x0adiv bx\x0apush dx\x0ainc cx\x0a")
+    fd_puts(fd, "test ax, ax\x0ajnz short .pi_d\x0amov ah, 0x0E\x0amov bx, 0x000F\x0a")
+    fd_puts(fd, ".pi_o:\x0apop dx\x0amov al, dl\x0aadd al, 48\x0aint 0x10\x0aloop .pi_o\x0a")
+    fd_puts(fd, "pop dx\x0apop cx\x0apop bx\x0apop ax\x0aret\x0a")
+
+
+def write_compiled_asm_file(out_name: str) -> int:
+    wfd = fs_open(out_name, 1)
+    if wfd >= 0 and wfd < 16:
+        total = 0
+        try:
+            hdr = get_tlx1_header_asm()
+            fd_puts(wfd, hdr)
+            total = total + len(hdr)
+            if g_main_len > 0:
+                fs_write_far(wfd, g_tlcc_seg, g_main_base, g_main_len)
+                total = total + g_main_len
+            ep = "xor ax, ax\x0aretf\x0a"
+            fd_puts(wfd, ep)
+            total = total + len(ep)
+            if g_proc_len > 0:
+                fs_write_far(wfd, g_tlcc_seg, g_proc_base, g_proc_len)
+                total = total + g_proc_len
+            emit_runtime_helpers_fd(wfd)
+            total = total + 410
+            if g_str_len > 0:
+                fs_write_far(wfd, g_tlcc_seg, g_str_base, g_str_len)
+                total = total + g_str_len
+            fd_puts(wfd, "section .bss\x0a_bss_start:\x0a")
+            vk = 0
+            while vk < g_var_cnt:
+                v_str = mem.read_str(g_tlcc_seg, g_var_base + vk * SYM_SLOT, 22)
+                vline = "var_" + v_str + ": resw 1\x0a"
+                fd_puts(wfd, vline)
+                total = total + len(vline)
+                vk = vk + 1
+            fd_puts(wfd, "_bss_end:\x0a")
+            total = total + 35
+        finally:
+            fs_close(wfd)
+        return total
+
+    # Fallback buffer write if VFS FD unavailable
+    fbuf = mem.buffer(2048)
+    ds_s = cpu.ds()
+    pos = 0
+    hdr_f = get_tlx1_header_asm()
+    h_len = len(hdr_f)
+    mem.copy(ds_s, fbuf, ds_s, mem.addr(hdr_f), h_len)
+    pos = pos + h_len
+    if g_main_len > 0 and pos + g_main_len < 1500:
+        mem.copy(ds_s, fbuf + pos, g_tlcc_seg, g_main_base, g_main_len)
+        pos = pos + g_main_len
+    ep_f = "xor ax, ax\x0aretf\x0a_bss_start:\x0a_bss_end:\x0a"
+    mem.copy(ds_s, fbuf + pos, ds_s, mem.addr(ep_f), len(ep_f))
+    pos = pos + len(ep_f)
+    fs_write_buf(out_name, fbuf, pos)
+    return pos
+
+
+def compile_tns_source(src_name: str, raw_src: str) -> str:
+    if g_tlcc_seg == 0:
+        init_tlcc_ws(0)
+    pos = 0
+    slen = len(raw_src)
+    while pos <= slen:
+        nl = raw_src.find("\x0a", pos)
+        if nl < 0:
+            nl = slen
+        compile_tns_line(raw_src[pos:nl])
+        pos = nl + 1
+    finish_tlcc_unit()
+
+    pbuf = mem.buffer(248)
+    ds_s = cpu.ds()
+    hdr = get_tlx1_header_asm()
+    hlen = len(hdr)
+    mem.copy(ds_s, pbuf, ds_s, mem.addr(hdr), hlen)
+    take = g_main_len
+    if hlen + take > 220:
+        take = 220 - hlen
+    if take > 0:
+        mem.copy(ds_s, pbuf + hlen, g_tlcc_seg, g_main_base, take)
+    tail = "xor ax, ax\x0aretf\x0a"
+    tlen = len(tail)
+    if hlen + take + tlen < 246:
+        mem.copy(ds_s, pbuf + hlen + take, ds_s, mem.addr(tail), tlen)
+        mem.write8(ds_s, pbuf + hlen + take + tlen, 0)
+    else:
+        mem.write8(ds_s, pbuf + hlen + take, 0)
+    return mem.read_str(ds_s, pbuf, 246)

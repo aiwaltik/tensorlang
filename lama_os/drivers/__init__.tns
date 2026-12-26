@@ -1,0 +1,11 @@
+from .drv_disk import *
+from .drv_pci import *
+from .drv_rtc import *
+from .drv_serial import *
+from .drv_sound import *
+from .drv_video import *
+
+def init_all_drivers():
+    video_init()
+    disk_init(0)
+    return 0x007F

@@ -1,0 +1,43 @@
+# ==============================================================================
+# world/fov.tns - Fog of War update
+# ==============================================================================
+import mem
+from render.spr import spr_seg_get
+from core.state import (
+    ptr_map_fog, st_map_w, st_map_h, st_px, st_py, clamp_i, abs_i
+)
+from gameplay.rpg import rpg_fov_radius
+
+
+def update_fov():
+    fseg = spr_seg_get()
+    if fseg == 0:
+        return
+    mw = st_map_w()
+    mh = st_map_h()
+    fog = ptr_map_fog()
+    sz = mw * mh
+    i = 0
+    while i < sz:
+        v = mem.read8(fseg, fog + i)
+        mem.write8(fseg, fog + i, v & 1)
+        i = i + 1
+
+    px = st_px()
+    py = st_py()
+    rad_v = rpg_fov_radius()
+    y0 = clamp_i(py - rad_v, 0, mh - 1)
+    y1 = clamp_i(py + rad_v, 0, mh - 1)
+    x0 = clamp_i(px - rad_v, 0, mw - 1)
+    x1 = clamp_i(px + rad_v, 0, mw - 1)
+    manh = rad_v + rad_v // 2
+    y = y0
+    while y <= y1:
+        x = x0
+        while x <= x1:
+            dx = abs_i(x - px)
+            dy = abs_i(y - py)
+            if dx + dy <= manh:
+                mem.write8(fseg, fog + y * mw + x, 3)
+            x = x + 1
+        y = y + 1

@@ -1,0 +1,269 @@
+# ==============================================================================
+# ui/overlays.tns - Dialogue, P.U.L.S.E. Inventory, Barter, Victory & Death UI
+# ==============================================================================
+import vga
+import cpu
+import mem
+from core.cfg import (
+    SHADOW_SEG, MAX_INV,
+    C_BLACK, C_DARK, C_STEEL, C_GRAY, C_WHITE, C_PHOS, C_PHOS_DK, C_AMBER, C_RED,
+    DLG_X, DLG_Y, DLG_W, DLG_H,
+    RPG_X, RPG_Y, RPG_W, RPG_H
+)
+from gameplay.dlg import (
+    dlg_is_active, dlg_close, dlg_choose, dlg_cur_node_off, dlg_opt_off,
+    dlg_opt_idx_ptr, dlg_str_ptr, dlg_vis_cnt_get, dlg_set_vis_cnt, dlg_option_locked
+)
+from gameplay.rpg import (
+    ptr_stats, ptr_inv_id, ptr_inv_qty,
+    rpg_is_open, rpg_items_loaded, rpg_lvl_get, rpg_xp_get, rpg_caps_get,
+    rpg_eq_weap_get, rpg_eq_arm_get, rpg_total_weight, rpg_carry_max,
+    rpg_weap_dmg_min, rpg_weap_dmg_max, rpg_weap_range, rpg_weap_ap,
+    rpg_crit_chance, rpg_armor_ac, rpg_ammo_count, rpg_item_name
+)
+from render.font import draw_mini_text
+from render.spr import blit_item_icon, spr_seg_get
+
+
+# --- Dialogue Overlay ---
+
+def dlg_draw_wrapped(x: int, y: int, s: str, max_chars: int, col: int):
+    n = len(s)
+    if n <= max_chars:
+        draw_mini_text(x, y, s, col)
+        return
+    line = 0
+    pos = 0
+    while pos < n and line < 3:
+        rem = n - pos
+        if rem <= max_chars:
+            draw_mini_text(x, y + line * 8, s[pos:], col)
+            return
+        cut = max_chars
+        i = max_chars
+        while i > 0:
+            if s[pos + i] == " ":
+                cut = i
+                break
+            i = i - 1
+        draw_mini_text(x, y + line * 8, s[pos:pos + cut], col)
+        pos = pos + cut + 1
+        line = line + 1
+
+
+def dlg_draw(player_speech: int, mx: int, my: int):
+    if dlg_is_active() == 0:
+        return
+    ds = cpu.ds()
+    dseg = spr_seg_get()
+    nb = dlg_cur_node_off()
+    spk_id    = mem.read16(dseg, nb + 2)
+    txt_id    = mem.read16(dseg, nb + 4)
+    first_opt = mem.read16(dseg, nb + 6)
+    opt_cnt   = mem.read16(dseg, nb + 8)
+
+    vga.fill_rect(DLG_X, DLG_Y, DLG_W, DLG_H, C_STEEL)
+    vga.draw_span(SHADOW_SEG, DLG_Y, DLG_X, DLG_X + DLG_W - 1, C_GRAY)
+    vga.draw_span(SHADOW_SEG, DLG_Y + DLG_H - 1, DLG_X, DLG_X + DLG_W - 1, C_BLACK)
+    vga.draw_column(SHADOW_SEG, DLG_X, DLG_Y, DLG_Y + DLG_H - 1, C_GRAY)
+    vga.draw_column(SHADOW_SEG, DLG_X + DLG_W - 1, DLG_Y, DLG_Y + DLG_H - 1, C_BLACK)
+
+    spk = mem.read_str(dseg, dlg_str_ptr(spk_id), 32)
+    draw_mini_text(DLG_X + 8, DLG_Y + 7, spk, C_AMBER)
+    draw_mini_text(DLG_X + DLG_W - 76, DLG_Y + 7, "[1-5] [ESC]", C_GRAY)
+
+    vga.fill_rect(DLG_X + 6, DLG_Y + 18, DLG_W - 12, 34, C_BLACK)
+    vga.draw_span(SHADOW_SEG, DLG_Y + 18, DLG_X + 6, DLG_X + DLG_W - 7, C_PHOS_DK)
+    vga.draw_span(SHADOW_SEG, DLG_Y + 51, DLG_X + 6, DLG_X + DLG_W - 7, C_GRAY)
+    txt = mem.read_str(dseg, dlg_str_ptr(txt_id), 120)
+    dlg_draw_wrapped(DLG_X + 10, DLG_Y + 22, txt, 44, C_PHOS)
+
+    vis = 0
+    oy = DLG_Y + 58
+    opt_idx = dlg_opt_idx_ptr()
+    k = 0
+    while k < opt_cnt and vis < 5:
+        oi = first_opt + k
+        ob = dlg_opt_off(oi)
+        otxt_id = mem.read16(dseg, ob)
+        ctype   = mem.read8(dseg, ob + 2)
+        cval    = mem.read8(dseg, ob + 4)
+        atype   = mem.read8(dseg, ob + 5)
+
+        if dlg_option_locked(ctype, cval, atype, player_speech) == 0:
+            otxt = mem.read_str(dseg, dlg_str_ptr(otxt_id), 48)
+            mem.write8(ds, opt_idx + vis, oi)
+            if len(otxt) > 42:
+                otxt = otxt[:42]
+            bg_c = C_DARK
+            fg_c = C_WHITE
+            if mx >= DLG_X + 6 and mx <= DLG_X + DLG_W - 6 and my >= oy and my < oy + 11:
+                bg_c = C_PHOS_DK
+                fg_c = C_AMBER
+            vga.fill_rect(DLG_X + 6, oy, DLG_W - 12, 11, bg_c)
+            draw_mini_text(DLG_X + 10, oy + 2, str(vis + 1) + ". " + otxt, fg_c)
+            oy = oy + 12
+            vis = vis + 1
+        k = k + 1
+    dlg_set_vis_cnt(vis)
+
+
+def dlg_handle_key(ka: int, sc: int) -> int:
+    if dlg_is_active() == 0:
+        return 0
+    if ka == 27 or sc == 1:
+        dlg_close()
+        return 1
+    if ka >= 49 and ka <= 53:
+        return dlg_choose(ka - 49)
+    return 1
+
+
+def dlg_handle_click(mx: int, my: int) -> int:
+    if dlg_is_active() == 0:
+        return 0
+    if mx < DLG_X + 6 or mx > DLG_X + DLG_W - 6:
+        return 1
+    oy = DLG_Y + 58
+    vc = dlg_vis_cnt_get()
+    i = 0
+    while i < vc:
+        if my >= oy and my < oy + 11:
+            return dlg_choose(i)
+        oy = oy + 12
+        i = i + 1
+    return 1
+
+
+# --- P.U.L.S.E. & Inventory Overlay ---
+
+def rpg_handle_click(mx: int, my: int) -> int:
+    if rpg_is_open() == 0:
+        return 0
+    if mx < RPG_X or mx > RPG_X + RPG_W or my < RPG_Y or my > RPG_Y + RPG_H:
+        return -1
+    if mx >= RPG_X + 106 and mx <= RPG_X + 292:
+        sy = RPG_Y + 19
+        i = 0
+        while i < MAX_INV:
+            if my >= sy and my < sy + 11:
+                return i + 1
+            sy = sy + 11
+            i = i + 1
+    if my >= RPG_Y + 120 and my <= RPG_Y + 133:
+        if mx >= RPG_X + 186 and mx <= RPG_X + 236:
+            return 9
+        if mx >= RPG_X + 242 and mx <= RPG_X + 292:
+            return 10
+    return 0
+
+
+def rpg_draw(hp: int, hp_max: int, mx: int, my: int):
+    if rpg_is_open() == 0:
+        return
+    ds = cpu.ds()
+    st = ptr_stats()
+    inv_id = ptr_inv_id()
+    inv_qty = ptr_inv_qty()
+    eq_w = rpg_eq_weap_get()
+    eq_a = rpg_eq_arm_get()
+
+    vga.fill_rect(RPG_X, RPG_Y, RPG_W, RPG_H, C_STEEL)
+    vga.draw_span(SHADOW_SEG, RPG_Y, RPG_X, RPG_X + RPG_W - 1, C_GRAY)
+    vga.draw_span(SHADOW_SEG, RPG_Y + RPG_H - 1, RPG_X, RPG_X + RPG_W - 1, C_BLACK)
+    vga.draw_column(SHADOW_SEG, RPG_X, RPG_Y, RPG_Y + RPG_H - 1, C_GRAY)
+    vga.draw_column(SHADOW_SEG, RPG_X + RPG_W - 1, RPG_Y, RPG_Y + RPG_H - 1, C_BLACK)
+
+    src_tag = "ITM1"
+    if rpg_items_loaded() == 0:
+        src_tag = "БАЗ"
+    draw_mini_text(RPG_X + 8, RPG_Y + 6, "ПЕРСОНАЖ [" + src_tag + "]  УР:" + str(rpg_lvl_get()) + " ОП:" + str(rpg_xp_get()), C_AMBER)
+    draw_mini_text(RPG_X + RPG_W - 104, RPG_Y + 6, "ВЕС:" + str(rpg_total_weight()) + "/" + str(rpg_carry_max()), C_WHITE)
+
+    vga.fill_rect(RPG_X + 6, RPG_Y + 17, 102, 98, C_BLACK)
+    vga.draw_span(SHADOW_SEG, RPG_Y + 17, RPG_X + 6, RPG_X + 107, C_PHOS_DK)
+    draw_mini_text(RPG_X + 10, RPG_Y + 20, "СИЛА:  " + str(mem.read8(ds, st + 0)), C_PHOS)
+    draw_mini_text(RPG_X + 10, RPG_Y + 28, "ВОСПР: " + str(mem.read8(ds, st + 1)), C_PHOS)
+    draw_mini_text(RPG_X + 10, RPG_Y + 36, "ВЫНОС: " + str(mem.read8(ds, st + 2)), C_PHOS)
+    draw_mini_text(RPG_X + 10, RPG_Y + 44, "ХАРИЗ: " + str(mem.read8(ds, st + 3)), C_PHOS)
+    draw_mini_text(RPG_X + 10, RPG_Y + 52, "ИНТЕЛ: " + str(mem.read8(ds, st + 4)), C_PHOS)
+    draw_mini_text(RPG_X + 10, RPG_Y + 60, "ЛОВК:  " + str(mem.read8(ds, st + 5)), C_PHOS)
+    draw_mini_text(RPG_X + 10, RPG_Y + 68, "УДАЧА: " + str(mem.read8(ds, st + 6)), C_PHOS)
+    draw_mini_text(RPG_X + 10, RPG_Y + 79, "УРОН:  " + str(rpg_weap_dmg_min()) + "-" + str(rpg_weap_dmg_max()), C_AMBER)
+    draw_mini_text(RPG_X + 10, RPG_Y + 87, "ДАЛ:" + str(rpg_weap_range()) + " ОД:" + str(rpg_weap_ap()) + " КР:" + str(rpg_crit_chance()) + "%", C_AMBER)
+    draw_mini_text(RPG_X + 10, RPG_Y + 95, "БРОНЯ: " + str(rpg_armor_ac()) + " ПАТ:" + str(rpg_ammo_count()), C_WHITE)
+    draw_mini_text(RPG_X + 10, RPG_Y + 104, "ЖЕТОНЫ:" + str(rpg_caps_get()), C_AMBER)
+
+    vga.fill_rect(RPG_X + 112, RPG_Y + 17, 182, 98, C_BLACK)
+    vga.draw_span(SHADOW_SEG, RPG_Y + 17, RPG_X + 112, RPG_X + 293, C_PHOS_DK)
+    sy = RPG_Y + 20
+    i = 0
+    while i < MAX_INV:
+        iid = mem.read8(ds, inv_id + i)
+        qty = mem.read8(ds, inv_qty + i)
+        col = C_PHOS_DK
+        txt = str(i + 1) + ". ---"
+        if iid != 0 and qty > 0:
+            col = C_WHITE
+            mark = ""
+            if iid == eq_w or iid == eq_a:
+                mark = "*"
+                col = C_AMBER
+            txt = str(i + 1) + "." + mark + rpg_item_name(iid)
+            if qty > 1:
+                txt = txt + " x" + str(qty)
+            if len(txt) > 25:
+                txt = txt[:25]
+        if mx >= RPG_X + 113 and mx <= RPG_X + 292 and my >= sy - 1 and my < sy + 10:
+            vga.fill_rect(RPG_X + 113, sy - 1, 179, 11, C_PHOS_DK)
+            col = C_AMBER
+        if iid != 0 and qty > 0:
+            blit_item_icon(RPG_X + 115, sy - 1, iid)
+        draw_mini_text(RPG_X + 130, sy + 1, txt, col)
+        sy = sy + 11
+        i = i + 1
+
+    vga.draw_text(RPG_X + 8, RPG_Y + 122, "ОЗ:" + str(hp) + "/" + str(hp_max) + " [1-8]", C_PHOS)
+    s_bg = C_DARK
+    if my >= RPG_Y + 120 and my <= RPG_Y + 132 and mx >= RPG_X + 186 and mx <= RPG_X + 236:
+        s_bg = C_PHOS_DK
+    vga.fill_rect(RPG_X + 186, RPG_Y + 120, 50, 12, s_bg)
+    vga.draw_span(SHADOW_SEG, RPG_Y + 120, RPG_X + 186, RPG_X + 235, C_GRAY)
+    vga.draw_text(RPG_X + 195, RPG_Y + 122, "СОХР", C_AMBER)
+
+    l_bg = C_DARK
+    if my >= RPG_Y + 120 and my <= RPG_Y + 132 and mx >= RPG_X + 242 and mx <= RPG_X + 292:
+        l_bg = C_PHOS_DK
+    vga.fill_rect(RPG_X + 242, RPG_Y + 120, 50, 12, l_bg)
+    vga.draw_span(SHADOW_SEG, RPG_Y + 120, RPG_X + 242, RPG_X + 291, C_GRAY)
+    vga.draw_text(RPG_X + 251, RPG_Y + 122, "ЗАГР", C_PHOS)
+
+
+# --- Barter / Victory / Death Overlays ---
+
+def draw_barter_box():
+    vga.fill_rect(42, 34, 236, 92, C_STEEL)
+    vga.draw_span(SHADOW_SEG, 34, 42, 277, C_GRAY)
+    vga.draw_span(SHADOW_SEG, 125, 42, 277, C_BLACK)
+    vga.fill_rect(48, 48, 224, 62, C_BLACK)
+    draw_mini_text(50, 39, "ТОРГОВЕЦ   ЖЕТОНЫ: " + str(rpg_caps_get()), C_AMBER)
+    draw_mini_text(54, 54, "1. СТИМПАК (+14 ОЗ)   -30 ЖЕТ.", C_PHOS)
+    draw_mini_text(54, 68, "2. ПАТРОНЫ 9ММ x12    -20 ЖЕТ.", C_PHOS)
+    draw_mini_text(54, 82, "3. ПРОДАТЬ СТИМПАК    +15 ЖЕТ.", C_WHITE)
+    draw_mini_text(54, 114, "[1-3] ОБМЕН   [ESC] ЗАКРЫТЬ", C_GRAY)
+
+
+def draw_victory_box():
+    vga.fill_rect(36, 44, 248, 72, C_STEEL)
+    vga.fill_rect(42, 50, 236, 60, C_BLACK)
+    draw_mini_text(56, 62, "ПОБЕДА! БУНКЕР СЕКТОР-7 СПАСЁН!", C_PHOS)
+    draw_mini_text(56, 76, "МОДУЛЬ МФС ДОСТАВЛЕН СМОТРИТЕЛЮ.", C_AMBER)
+    draw_mini_text(56, 94, "[R] НАЧАТЬ ЗАНОВО   [ESC] ВЫЙТИ", C_WHITE)
+
+
+def draw_death_box():
+    vga.fill_rect(36, 44, 248, 72, C_STEEL)
+    vga.fill_rect(42, 50, 236, 60, C_BLACK)
+    draw_mini_text(56, 62, "ВЫ ПОГИБЛИ В ПУСТОШАХ СЕКТОРА-7", C_RED)
+    draw_mini_text(56, 76, "[L] ЗАГРУЗИТЬ SAVE1.SAV", C_AMBER)
+    draw_mini_text(56, 94, "[R] НАЧАТЬ ЗАНОВО   [ESC] ВЫЙТИ", C_WHITE)

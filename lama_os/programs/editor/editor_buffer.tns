@@ -1,0 +1,786 @@
+# ==============================================================================
+# LamaEdit v5.0 - MCB Far-Segment Gap-Buffer & VFS Streaming Engine
+# (lama_os/programs/editor/editor_buffer.tns)
+# ==============================================================================
+
+import cpu
+import mem
+import vga
+import color
+from library import fill_rect
+from lib.syntax import classify_code_word, is_digit_char, is_word_char
+from api.sys_api import sys_mcb_alloc_named, sys_mcb_free
+from api.fs_api import fs_open, fs_read_far, fs_write_far, fs_close
+from api.ipc_api import clip_set, clip_get
+from api.drv_api import sys_beep
+
+buf_seg = 0
+buf_cap = 0
+gap_start = 0
+gap_end = 0
+
+buf_cx = 0
+buf_cy = 0
+buf_scroll_y = 0
+buf_scroll_x = 0
+buf_num_lines = 1
+is_dirty = 0
+
+gap_tmp_buf = mem.buffer(256)
+tok_buf = mem.buffer(48)
+draw_tok_buf = mem.buffer(44)
+line_clip_buf = mem.buffer(248)
+
+
+def gb_init() -> int:
+    global buf_seg, buf_cap, gap_start, gap_end, is_dirty
+    if buf_seg != 0:
+        return buf_seg
+    seg = sys_mcb_alloc_named(3072, "GAPBUF")
+    if seg != 0:
+        buf_seg = seg
+        buf_cap = 49152
+    else:
+        seg = sys_mcb_alloc_named(2048, "GAPBUF")
+        if seg != 0:
+            buf_seg = seg
+            buf_cap = 32768
+        else:
+            seg = sys_mcb_alloc_named(1024, "GAPBUF")
+            if seg != 0:
+                buf_seg = seg
+                buf_cap = 16384
+    gap_start = 0
+    gap_end = buf_cap
+    is_dirty = 0
+    return buf_seg
+
+
+def gb_free():
+    global buf_seg, buf_cap, gap_start, gap_end
+    if buf_seg != 0:
+        sys_mcb_free(buf_seg)
+        buf_seg = 0
+        buf_cap = 0
+        gap_start = 0
+        gap_end = 0
+
+
+def gb_doc_len() -> int:
+    return gap_start + (buf_cap - gap_end)
+
+
+def gb_gap_free() -> int:
+    return gap_end - gap_start
+
+
+def gb_reset_empty():
+    global gap_start, gap_end, buf_cx, buf_cy, buf_scroll_y, buf_scroll_x, buf_num_lines, is_dirty
+    gap_start = 0
+    gap_end = buf_cap
+    buf_cx = 0
+    buf_cy = 0
+    buf_scroll_y = 0
+    buf_scroll_x = 0
+    buf_num_lines = 1
+    is_dirty = 0
+
+
+def gb_char_at(pos: int) -> int:
+    if cpu.ult(pos, gap_start):
+        return mem.read8(buf_seg, pos)
+    return mem.read8(buf_seg, (gap_end - gap_start) + pos)
+
+
+def gb_move_gap(target_pos: int):
+    global gap_start, gap_end
+    dlen = gb_doc_len()
+    if cpu.ugt(target_pos, dlen):
+        target_pos = dlen
+    if target_pos == gap_start:
+        return
+    if cpu.ugt(target_pos, gap_start):
+        delta = target_pos - gap_start
+        mem.copy(buf_seg, gap_start, buf_seg, gap_end, delta)
+        gap_start = gap_start + delta
+        gap_end = gap_end + delta
+        return
+    rem = gap_start - target_pos
+    gsize = gap_end - gap_start
+    if gsize == 0:
+        gap_start = target_pos
+        gap_end = target_pos
+        return
+    if cpu.uge(gsize, 256):
+        while cpu.ugt(rem, 0):
+            step = rem
+            if cpu.ugt(step, gsize):
+                step = gsize
+            gap_start = gap_start - step
+            gap_end = gap_end - step
+            mem.copy(buf_seg, gap_end, buf_seg, gap_start, step)
+            rem = rem - step
+    else:
+        while cpu.ugt(rem, 0):
+            step = rem
+            if cpu.ugt(step, 256):
+                step = 256
+            gap_start = gap_start - step
+            gap_end = gap_end - step
+            mem.copy(cpu.ds(), gap_tmp_buf, buf_seg, gap_start, step)
+            mem.copy(buf_seg, gap_end, cpu.ds(), gap_tmp_buf, step)
+            rem = rem - step
+
+
+def gb_count_lines() -> int:
+    lines = 1
+    off = 0
+    while cpu.ult(off, gap_start):
+        rem = gap_start - off
+        if rem == 0xFFFF:
+            rem = 0xFFFE
+        rel = mem.find8(buf_seg, off, 10, rem)
+        if rel == 0xFFFF:
+            break
+        lines = lines + 1
+        off = off + rel + 1
+    soff = gap_end
+    while cpu.ult(soff, buf_cap):
+        rem = buf_cap - soff
+        if rem == 0xFFFF:
+            rem = 0xFFFE
+        rel = mem.find8(buf_seg, soff, 10, rem)
+        if rel == 0xFFFF:
+            break
+        lines = lines + 1
+        soff = soff + rel + 1
+    return lines
+
+
+def gb_line_to_pos(target_line: int) -> int:
+    if target_line <= 0:
+        return 0
+    rem_lines = target_line
+    off = 0
+    while rem_lines > 0 and cpu.ult(off, gap_start):
+        rem = gap_start - off
+        if rem == 0xFFFF:
+            rem = 0xFFFE
+        rel = mem.find8(buf_seg, off, 10, rem)
+        if rel == 0xFFFF:
+            off = gap_start
+            break
+        off = off + rel + 1
+        rem_lines = rem_lines - 1
+    if rem_lines == 0:
+        return off
+    soff = gap_end
+    while rem_lines > 0 and cpu.ult(soff, buf_cap):
+        rem = buf_cap - soff
+        if rem == 0xFFFF:
+            rem = 0xFFFE
+        rel = mem.find8(buf_seg, soff, 10, rem)
+        if rel == 0xFFFF:
+            return gap_start + (buf_cap - gap_end)
+        soff = soff + rel + 1
+        rem_lines = rem_lines - 1
+    return gap_start + (soff - gap_end)
+
+
+def gb_line_len_at(line_start_pos: int) -> int:
+    dlen = gb_doc_len()
+    if cpu.uge(line_start_pos, dlen):
+        return 0
+    if cpu.ult(line_start_pos, gap_start):
+        rem_p = gap_start - line_start_pos
+        rel = mem.find8(buf_seg, line_start_pos, 10, rem_p)
+        if rel != 0xFFFF:
+            return rel
+        if cpu.ult(gap_end, buf_cap):
+            rem_s = buf_cap - gap_end
+            rel2 = mem.find8(buf_seg, gap_end, 10, rem_s)
+            if rel2 != 0xFFFF:
+                return rem_p + rel2
+            return rem_p + rem_s
+        return rem_p
+    soff = (gap_end - gap_start) + line_start_pos
+    if cpu.uge(soff, buf_cap):
+        return 0
+    rem_s = buf_cap - soff
+    rel = mem.find8(buf_seg, soff, 10, rem_s)
+    if rel != 0xFFFF:
+        return rel
+    return rem_s
+
+
+def gb_compute_col_before(prefix_pos: int) -> int:
+    p = prefix_pos
+    col = 0
+    while cpu.ugt(p, 0):
+        if mem.read8(buf_seg, p - 1) == 10:
+            break
+        p = p - 1
+        col = col + 1
+    return col
+
+
+def gb_cur_line_tail_len() -> int:
+    if cpu.uge(gap_end, buf_cap):
+        return 0
+    rem = buf_cap - gap_end
+    if rem == 0xFFFF:
+        rem = 0xFFFE
+    rel = mem.find8(buf_seg, gap_end, 10, rem)
+    if rel == 0xFFFF:
+        return rem
+    return rel
+
+
+def gb_cur_line_len() -> int:
+    return buf_cx + gb_cur_line_tail_len()
+
+
+def gb_pos_to_line_col(target_pos: int):
+    global buf_cy, buf_cx
+    dlen = gb_doc_len()
+    if cpu.ugt(target_pos, dlen):
+        target_pos = dlen
+    gb_move_gap(target_pos)
+    ln = 0
+    off = 0
+    last_nl_after = 0
+    while cpu.ult(off, gap_start):
+        rem = gap_start - off
+        if rem == 0xFFFF:
+            rem = 0xFFFE
+        rel = mem.find8(buf_seg, off, 10, rem)
+        if rel == 0xFFFF:
+            break
+        ln = ln + 1
+        off = off + rel + 1
+        last_nl_after = off
+    buf_cy = ln
+    buf_cx = gap_start - last_nl_after
+
+
+def gb_load_file(path_str: str) -> int:
+    global gap_start, gap_end, buf_num_lines, is_dirty
+    gb_reset_empty()
+    if buf_seg == 0:
+        return 0
+    fd = fs_open(path_str, 0)
+    if fd == 0xFFFF:
+        is_dirty = 0
+        return 0
+    max_load = buf_cap - 512
+    raw_len = 0
+    while cpu.ult(raw_len, max_load):
+        rem = max_load - raw_len
+        chunk = 4096
+        if cpu.ult(rem, chunk):
+            chunk = rem
+        got = fs_read_far(fd, buf_seg, raw_len, chunk)
+        if got == 0 or got == 0xFFFF:
+            break
+        raw_len = raw_len + got
+    fs_close(fd)
+
+    clean_len = raw_len
+    if cpu.ugt(raw_len, 0):
+        first_cr = mem.find8(buf_seg, 0, 13, raw_len)
+        if first_cr != 0xFFFF:
+            rd = first_cr
+            wr = first_cr
+            while cpu.ult(rd, raw_len):
+                b = mem.read8(buf_seg, rd)
+                if b == 13:
+                    rd = rd + 1
+                    if cpu.ult(rd, raw_len) and mem.read8(buf_seg, rd) == 10:
+                        rd = rd + 1
+                    mem.write8(buf_seg, wr, 10)
+                    wr = wr + 1
+                else:
+                    rem_s = raw_len - rd
+                    rel_cr = mem.find8(buf_seg, rd, 13, rem_s)
+                    span = rem_s
+                    if rel_cr != 0xFFFF:
+                        span = rel_cr
+                    if wr != rd and cpu.ugt(span, 0):
+                        mem.copy(buf_seg, wr, buf_seg, rd, span)
+                    wr = wr + span
+                    rd = rd + span
+            clean_len = wr
+
+    gap_start = clean_len
+    gap_end = buf_cap
+    gb_move_gap(0)
+    buf_num_lines = gb_count_lines()
+    is_dirty = 0
+    return 1
+
+
+def gb_save_file(path_str: str) -> int:
+    global is_dirty
+    if buf_seg == 0:
+        return 0
+    fd = fs_open(path_str, 1)
+    if fd == 0xFFFF:
+        return 0
+    ok = 1
+    if cpu.ugt(gap_start, 0):
+        w1 = fs_write_far(fd, buf_seg, 0, gap_start)
+        if w1 == 0xFFFF or w1 != gap_start:
+            ok = 0
+    suf_len = buf_cap - gap_end
+    if ok == 1 and cpu.ugt(suf_len, 0):
+        w2 = fs_write_far(fd, buf_seg, gap_end, suf_len)
+        if w2 == 0xFFFF or w2 != suf_len:
+            ok = 0
+    if fs_close(fd) != 0:
+        ok = 0
+    if ok == 1:
+        is_dirty = 0
+        sys_beep(784, 1)
+    return ok
+
+
+def gb_scroll_ensure_visible(vis_rows: int, vis_cols: int):
+    global buf_scroll_y, buf_scroll_x
+    if buf_cy < buf_scroll_y:
+        buf_scroll_y = buf_cy
+    elif buf_cy >= buf_scroll_y + vis_rows:
+        buf_scroll_y = buf_cy - vis_rows + 1
+    if buf_scroll_y < 0:
+        buf_scroll_y = 0
+
+    if cpu.ult(buf_cx, buf_scroll_x):
+        buf_scroll_x = buf_cx
+    elif cpu.uge(buf_cx, buf_scroll_x + vis_cols):
+        buf_scroll_x = (buf_cx - vis_cols) + 1
+
+
+def gb_move_left():
+    global gap_start, gap_end, buf_cx, buf_cy
+    if cpu.ugt(buf_cx, 0):
+        ch = mem.read8(buf_seg, gap_start - 1)
+        gap_start = gap_start - 1
+        gap_end = gap_end - 1
+        mem.write8(buf_seg, gap_end, ch)
+        buf_cx = buf_cx - 1
+    elif cpu.ugt(gap_start, 0):
+        gap_start = gap_start - 1
+        gap_end = gap_end - 1
+        mem.write8(buf_seg, gap_end, 10)
+        if buf_cy > 0:
+            buf_cy = buf_cy - 1
+        buf_cx = gb_compute_col_before(gap_start)
+
+
+def gb_move_right():
+    global gap_start, gap_end, buf_cx, buf_cy
+    if cpu.ult(gap_end, buf_cap):
+        ch = mem.read8(buf_seg, gap_end)
+        mem.write8(buf_seg, gap_start, ch)
+        gap_start = gap_start + 1
+        gap_end = gap_end + 1
+        if ch == 10:
+            buf_cy = buf_cy + 1
+            buf_cx = 0
+        else:
+            buf_cx = buf_cx + 1
+
+
+def gb_move_home():
+    global buf_cx
+    if cpu.ugt(buf_cx, 0):
+        gb_move_gap(gap_start - buf_cx)
+        buf_cx = 0
+
+
+def gb_move_end():
+    global buf_cx
+    tail = gb_cur_line_tail_len()
+    if cpu.ugt(tail, 0):
+        gb_move_gap(gap_start + tail)
+        buf_cx = buf_cx + tail
+
+
+def gb_move_up():
+    global buf_cy, buf_cx
+    if buf_cy <= 0:
+        return
+    cur_line_start = gap_start - buf_cx
+    if cur_line_start == 0:
+        return
+    prev_end = cur_line_start - 1
+    prev_len = gb_compute_col_before(prev_end)
+    prev_start = prev_end - prev_len
+    new_cx = buf_cx
+    if cpu.ugt(new_cx, prev_len):
+        new_cx = prev_len
+    gb_move_gap(prev_start + new_cx)
+    buf_cy = buf_cy - 1
+    buf_cx = new_cx
+
+
+def gb_move_down():
+    global buf_cy, buf_cx
+    if buf_cy + 1 >= buf_num_lines:
+        return
+    tail = gb_cur_line_tail_len()
+    next_suf = gap_end + tail + 1
+    next_len = 0
+    if cpu.ult(next_suf, buf_cap):
+        rem = buf_cap - next_suf
+        rel = mem.find8(buf_seg, next_suf, 10, rem)
+        if rel == 0xFFFF:
+            next_len = rem
+        else:
+            next_len = rel
+    new_cx = buf_cx
+    if cpu.ugt(new_cx, next_len):
+        new_cx = next_len
+    gb_move_gap(gap_start + tail + 1 + new_cx)
+    buf_cy = buf_cy + 1
+    buf_cx = new_cx
+
+
+def gb_goto_line_col(target_line: int, target_col: int):
+    global buf_cy, buf_cx
+    if target_line < 0:
+        target_line = 0
+    if target_line >= buf_num_lines:
+        target_line = buf_num_lines - 1
+    lstart = gb_line_to_pos(target_line)
+    llen = gb_line_len_at(lstart)
+    if target_col < 0:
+        target_col = 0
+    if cpu.ugt(target_col, llen):
+        target_col = llen
+    gb_move_gap(lstart + target_col)
+    buf_cy = target_line
+    buf_cx = target_col
+
+
+def gb_insert_char(ch_code: int) -> int:
+    global gap_start, buf_cx, buf_cy, buf_num_lines, is_dirty
+    if cpu.uge(gap_start, gap_end):
+        sys_beep(220, 2)
+        return 0
+    mem.write8(buf_seg, gap_start, ch_code)
+    gap_start = gap_start + 1
+    if ch_code == 10:
+        buf_cy = buf_cy + 1
+        buf_cx = 0
+        buf_num_lines = buf_num_lines + 1
+    else:
+        buf_cx = buf_cx + 1
+    is_dirty = 1
+    return 1
+
+
+def gb_insert_newline(auto_indent: int) -> int:
+    indent = 0
+    if auto_indent == 1:
+        lstart = gap_start - buf_cx
+        scan = 0
+        while cpu.ult(scan, buf_cx) and scan < 24:
+            if mem.read8(buf_seg, lstart + scan) == 32:
+                indent = indent + 1
+                scan = scan + 1
+            else:
+                break
+        if cpu.ugt(buf_cx, 0) and mem.read8(buf_seg, gap_start - 1) == 58:
+            if indent + 4 <= 24:
+                indent = indent + 4
+    if gb_insert_char(10) == 0:
+        return 0
+    i = 0
+    while i < indent:
+        gb_insert_char(32)
+        i = i + 1
+    return 1
+
+
+def gb_backspace(tab_sz: int) -> int:
+    global gap_start, buf_cx, buf_cy, buf_num_lines, is_dirty
+    if gap_start == 0:
+        return 0
+    if cpu.ugt(buf_cx, 0):
+        if tab_sz > 1 and cpu.uge(buf_cx, tab_sz):
+            lstart = gap_start - buf_cx
+            all_sp = 1
+            chk = 0
+            while cpu.ult(chk, buf_cx):
+                if mem.read8(buf_seg, lstart + chk) != 32:
+                    all_sp = 0
+                    break
+                chk = chk + 1
+            if all_sp == 1:
+                step = ((buf_cx - 1) % tab_sz) + 1
+                gap_start = gap_start - step
+                buf_cx = buf_cx - step
+                is_dirty = 1
+                return 1
+        gap_start = gap_start - 1
+        buf_cx = buf_cx - 1
+        is_dirty = 1
+        return 1
+    gap_start = gap_start - 1
+    if buf_cy > 0:
+        buf_cy = buf_cy - 1
+    if buf_num_lines > 1:
+        buf_num_lines = buf_num_lines - 1
+    buf_cx = gb_compute_col_before(gap_start)
+    is_dirty = 1
+    return 2
+
+
+def gb_delete_forward() -> int:
+    global gap_end, buf_num_lines, is_dirty
+    if cpu.uge(gap_end, buf_cap):
+        return 0
+    ch = mem.read8(buf_seg, gap_end)
+    gap_end = gap_end + 1
+    is_dirty = 1
+    if ch == 10:
+        if buf_num_lines > 1:
+            buf_num_lines = buf_num_lines - 1
+        return 2
+    return 1
+
+
+def gb_copy_line() -> int:
+    lstart = gap_start - buf_cx
+    tail = gb_cur_line_tail_len()
+    total = buf_cx + tail
+    limit = total
+    if cpu.ugt(limit, 236):
+        limit = 236
+    i = 0
+    while i < limit:
+        mem.write8(cpu.ds(), line_clip_buf + i, gb_char_at(lstart + i))
+        i = i + 1
+    mem.write8(cpu.ds(), line_clip_buf + limit, 0)
+    clip_set(mem.read_str(cpu.ds(), line_clip_buf, 236))
+    return limit
+
+
+def gb_cut_line() -> int:
+    global gap_end, buf_cx, buf_num_lines, is_dirty
+    gb_copy_line()
+    if gb_doc_len() == 0:
+        return 0
+    gb_move_home()
+    tail = gb_cur_line_tail_len()
+    eat = tail
+    has_nl = 0
+    if cpu.ult(gap_end + tail, buf_cap) and mem.read8(buf_seg, gap_end + tail) == 10:
+        eat = eat + 1
+        has_nl = 1
+    if eat == 0 and has_nl == 0:
+        return 0
+    gap_end = gap_end + eat
+    if has_nl == 1 and buf_num_lines > 1:
+        buf_num_lines = buf_num_lines - 1
+    buf_cx = 0
+    is_dirty = 1
+    return 1
+
+
+def gb_paste() -> int:
+    kclip = clip_get()
+    clen = mem.copy_str(cpu.ds(), line_clip_buf, cpu.ds(), mem.addr(kclip), 238)
+    if clen == 0:
+        return 0
+    inserted = 0
+    i = 0
+    while i < clen:
+        b = mem.read8(cpu.ds(), line_clip_buf + i)
+        if b == 10:
+            if gb_insert_char(10) == 1:
+                inserted = inserted + 1
+        elif b == 9:
+            sp = 0
+            while sp < 4:
+                if gb_insert_char(32) == 1:
+                    inserted = inserted + 1
+                sp = sp + 1
+        elif (b >= 32 and b <= 126) or (b >= 128 and b <= 254):
+            if gb_insert_char(b) == 1:
+                inserted = inserted + 1
+        i = i + 1
+    return inserted
+
+
+def _upper_ascii(b: int) -> int:
+    if b >= 97 and b <= 122:
+        return b - 32
+    if b >= 160 and b <= 175:
+        return b - 32
+    if b >= 224 and b <= 239:
+        return b - 80
+    if b == 241:
+        return 240
+    return b
+
+
+def _match_at(pos: int, q_off: int, q_len: int) -> int:
+    j = 0
+    while j < q_len:
+        b_doc = _upper_ascii(gb_char_at(pos + j))
+        b_q = _upper_ascii(mem.read8(cpu.ds(), q_off + j))
+        if b_doc != b_q:
+            return 0
+        j = j + 1
+    return 1
+
+
+def gb_find_next(q_off: int, q_len: int) -> int:
+    if q_len <= 0:
+        return 0
+    dlen = gb_doc_len()
+    if cpu.ult(dlen, q_len):
+        return 0
+    limit = dlen - q_len
+    start_p = gap_start + 1
+    if cpu.ule(start_p, limit):
+        p = start_p
+        while cpu.ule(p, limit):
+            if _match_at(p, q_off, q_len) == 1:
+                gb_pos_to_line_col(p)
+                return 1
+            p = p + 1
+    wrap_end = gap_start
+    if cpu.ugt(wrap_end, limit):
+        wrap_end = limit
+    p = 0
+    while cpu.ule(p, wrap_end):
+        if _match_at(p, q_off, q_len) == 1:
+            gb_pos_to_line_col(p)
+            return 1
+        p = p + 1
+    return 0
+
+
+def _token_color(first_ch: int, tok_off: int, syntax_on: int) -> int:
+    if syntax_on == 0:
+        return color.BLACK
+    if is_digit_char(first_ch):
+        return color.MAGENTA
+    cat = classify_code_word(mem.read_str(cpu.ds(), tok_off, 42))
+    if cat == 1:
+        return color.BLUE
+    if cat == 2:
+        return color.BROWN
+    if cat == 3:
+        return color.MAGENTA
+    return color.BLACK
+
+
+def ed_draw_off(x: int, y: int, s_off: int, col: int):
+    vga.draw_text(x, y, mem.read_str(cpu.ds(), s_off, 48), col)
+
+
+def _emit_clipped_span(line_start: int, c0: int, c1: int, scroll_x: int, vis_cols: int, x_px: int, y_px: int, col_fg: int):
+    vis_end = scroll_x + vis_cols
+    d0 = c0
+    if cpu.ult(d0, scroll_x):
+        d0 = scroll_x
+    d1 = c1
+    if cpu.ugt(d1, vis_end):
+        d1 = vis_end
+    if cpu.uge(d0, d1):
+        return
+    cnt = d1 - d0
+    if cnt > 40:
+        cnt = 40
+    k = 0
+    while k < cnt:
+        b = gb_char_at(line_start + d0 + k)
+        if b < 32 or b == 127 or b == 255:
+            b = 32
+        mem.write8(cpu.ds(), draw_tok_buf + k, b)
+        k = k + 1
+    mem.write8(cpu.ds(), draw_tok_buf + cnt, 0)
+    dx = x_px + ((d0 - scroll_x) * 8)
+    ed_draw_off(dx, y_px, draw_tok_buf, col_fg)
+
+
+def gb_render_viewport(gutter_x: int, gutter_w: int, text_x: int, text_w: int, top_y: int, vis_rows: int, vis_cols: int, syntax_on: int):
+    pos = 0
+    if buf_scroll_y < buf_num_lines:
+        pos = gb_line_to_pos(buf_scroll_y)
+    dlen = gb_doc_len()
+    vis_end = buf_scroll_x + vis_cols
+
+    r = 0
+    while r < vis_rows:
+        y_pos = top_y + (r * 9)
+        doc_y = buf_scroll_y + r
+        fill_rect(gutter_x, y_pos - 1, gutter_w, 9, color.LIGHT_GRAY)
+        row_bg = color.WHITE
+        if doc_y == buf_cy:
+            row_bg = color.LIGHT_CYAN
+        fill_rect(text_x - 2, y_pos - 1, text_w + 2, 9, row_bg)
+
+        if doc_y < buf_num_lines:
+            ln_col = color.DARK_GRAY
+            if doc_y == buf_cy:
+                ln_col = color.BLUE
+            ed_draw_off(gutter_x + 2, y_pos, mem.addr(ustr(doc_y + 1)), ln_col)
+
+            llen = gb_line_len_at(pos)
+            col_i = 0
+            while cpu.ult(col_i, llen) and cpu.ult(col_i, vis_end):
+                ch = gb_char_at(pos + col_i)
+                start_c = col_i
+                if syntax_on == 1 and (ch == 59 or ch == 35):
+                    col_i = llen
+                    _emit_clipped_span(pos, start_c, col_i, buf_scroll_x, vis_cols, text_x, y_pos, color.GREEN)
+                elif syntax_on == 1 and (ch == 34 or ch == 39):
+                    q_ch = ch
+                    col_i = col_i + 1
+                    while cpu.ult(col_i, llen):
+                        c = gb_char_at(pos + col_i)
+                        col_i = col_i + 1
+                        if c == q_ch:
+                            break
+                    _emit_clipped_span(pos, start_c, col_i, buf_scroll_x, vis_cols, text_x, y_pos, color.RED)
+                elif is_word_char(ch):
+                    ti = 0
+                    while cpu.ult(col_i, llen) and is_word_char(gb_char_at(pos + col_i)):
+                        if ti < 42:
+                            mem.write8(cpu.ds(), tok_buf + ti, gb_char_at(pos + col_i))
+                            ti = ti + 1
+                        col_i = col_i + 1
+                    mem.write8(cpu.ds(), tok_buf + ti, 0)
+                    tcol = _token_color(ch, tok_buf, syntax_on)
+                    _emit_clipped_span(pos, start_c, col_i, buf_scroll_x, vis_cols, text_x, y_pos, tcol)
+                elif ch >= 128 and ch <= 254:
+                    run_n = 0
+                    while cpu.ult(col_i, llen) and run_n < 40:
+                        cb = gb_char_at(pos + col_i)
+                        if cb < 128 or cb > 254:
+                            break
+                        col_i = col_i + 1
+                        run_n = run_n + 1
+                    _emit_clipped_span(pos, start_c, col_i, buf_scroll_x, vis_cols, text_x, y_pos, color.BLACK)
+                else:
+                    col_i = col_i + 1
+                    if ch != 32:
+                        _emit_clipped_span(pos, start_c, col_i, buf_scroll_x, vis_cols, text_x, y_pos, color.BLACK)
+
+            if doc_y == buf_cy:
+                if cpu.uge(buf_cx, buf_scroll_x) and cpu.ult(buf_cx, vis_end):
+                    cpx = text_x + ((buf_cx - buf_scroll_x) * 8)
+                    fill_rect(cpx, y_pos - 1, 2, 9, color.RED)
+
+            if cpu.ule(pos + llen + 1, dlen):
+                pos = pos + llen + 1
+            else:
+                pos = dlen
+        else:
+            ed_draw_off(gutter_x + 2, y_pos, mem.addr("~"), color.DARK_GRAY)
+
+        r = r + 1

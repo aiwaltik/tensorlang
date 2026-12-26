@@ -1,0 +1,412 @@
+# ==============================================================================
+# LamaOS v5.0 - System Control Panel & Theme/Audio/User Config (settings.tns)
+# Configures syscall 27 mute, desktop theme (/ETC/SETTINGS.CFG + SYS.CFG),
+# and USER / HOSTNAME kenv + /ETC/ENV.CFG persistence!
+# ==============================================================================
+import vga
+import color
+import cpu
+import keyb
+import mem
+import mouse
+import os
+from api.gfx_primitives import clear_screen_color, draw_Window, draw_Beveled_Box, draw_Button, fill_rect
+from api.keyb_api import key_get_layout, key_poll_layout, key_toggle_layout, key_is_f12, key_translate_cp866
+from api.ui_api import load_theme, ui_save_theme
+from api.sys_api import env_get, env_set, env_line
+from api.fs_api import fs_open, fs_write_fd, fs_close
+from api.sound_api import sound_is_muted, sound_toggle_mute, sound_freq, sfx_click, sfx_save
+from lib.input_ctl import MouseController
+
+THEME_NAMES = ("Cyan Classic", "Midnight Dark", "Matrix Green", "Royal Plum")
+THEME_BTN = ("1:Cyan", "2:Dark", "3:Green", "4:Plum")
+THEME_BG = (3, 0, 2, 5)
+THEME_WIN = (7, 7, 7, 7)
+THEME_ACC = (1, 4, 0, 5)
+
+def modal_prompt(title: str, label: str, init_str: str, max_len: int, win_col: int, acc_col: int, mc: MouseController, ok_off: int) -> str:
+    ds = cpu.ds()
+    mem.write8(ds, ok_off, 0)
+    val = init_str
+    if len(val) > max_len:
+        val = val[:max_len]
+    lang = key_get_layout()
+    need = 1
+    while 1:
+        cur_lang = key_poll_layout()
+        if cur_lang != lang:
+            lang = cur_lang
+            need = 1
+
+        if need == 1:
+            mc.erase()
+            draw_Window(36, 56, 248, 84, win_col, acc_col, title, 0)
+            vga.draw_text(46, 73, label[:23], color.BLACK)
+            l_lbl = "EN"
+            if lang == 1:
+                l_lbl = "RU"
+            draw_Button(242, 70, 32, 13, win_col, l_lbl, lang)
+            draw_Beveled_Box(46, 86, 228, 16, color.WHITE, 1)
+            disp = val
+            if len(disp) > 26:
+                disp = disp[len(disp) - 26:]
+            vga.draw_text(50, 90, disp + "_", color.BLACK)
+            draw_Button(80, 108, 72, 16, win_col, "OK [Ent]", 0)
+            draw_Button(168, 108, 72, 16, win_col, "Cancel", 0)
+            mc.draw()
+            vga.flip()
+            need = 0
+
+        k = check_key()
+        if k != 0:
+            if key_is_f12(k) == 1:
+                lang = key_toggle_layout()
+                need = 1
+            else:
+                ka = key_translate_cp866(k)
+                if k == keyb.ESC or ka == 27:
+                    return ""
+                elif k == keyb.ENTER or ka == 13:
+                    mem.write8(ds, ok_off, 1)
+                    return val
+                elif k == keyb.BACKSPACE or ka == 8:
+                    if len(val) > 0:
+                        val = val[:len(val) - 1]
+                        need = 1
+                elif (32 <= ka <= 126) or ka >= 128:
+                    if len(val) < max_len:
+                        val = val + chr(ka)
+                        need = 1
+
+        mc.poll()
+        if mc.just_clicked:
+            mx = mc.x
+            my = mc.y
+            if 242 <= mx <= 274 and 70 <= my <= 83:
+                lang = key_toggle_layout()
+                need = 1
+            elif 80 <= mx <= 152 and 108 <= my <= 124:
+                mem.write8(ds, ok_off, 1)
+                return val
+            elif 168 <= mx <= 240 and 108 <= my <= 124:
+                return ""
+        cpu.idle()
+
+def persist_settings(bg_c: int, win_c: int, acc_c: int, user_s: str, host_s: str, sens_v: int, font_id: int, kbd_lang: int) -> str:
+    ui_save_theme(bg_c, win_c, acc_c)
+    env_set("USER", user_s)
+    env_set("HOSTNAME", host_s)
+    env_set("HOST", host_s)
+    env_set("THEME", f"{bg_c},{win_c},{acc_c}")
+    env_set("FONT", str(font_id))
+    lang_s = "EN"
+    if kbd_lang == 1:
+        lang_s = "RU"
+    env_set("LANG", lang_s)
+
+    muted = sound_is_muted()
+    cfg_txt = f"THEME={bg_c},{win_c},{acc_c}\nMUTE={muted}\nSENS={sens_v}\nFONT={font_id}\nLANG={lang_s}\nUSER={user_s}\nHOSTNAME={host_s}\n"
+
+    fd = fs_open("A:\\ETC\\SETTINGS.CFG", 1)
+    if fd != 0xFFFF:
+        fs_write_fd(fd, mem.addr(cfg_txt), len(cfg_txt))
+        fs_close(fd)
+    fd2 = fs_open("SETTINGS.CFG", 1)
+    if fd2 != 0xFFFF:
+        fs_write_fd(fd2, mem.addr(cfg_txt), len(cfg_txt))
+        fs_close(fd2)
+
+    efd = fs_open("A:\\ETC\\ENV.CFG", 1)
+    if efd != 0xFFFF:
+        s = 0
+        while s < 16:
+            kv = env_line(s)
+            if len(kv) > 0:
+                ln = kv + "\n"
+                fs_write_fd(efd, mem.addr(ln), len(ln))
+            s = s + 1
+        fs_close(efd)
+
+    sfx_save()
+    return "Saved -> /ETC/SETTINGS.CFG & kenv"
+
+def render_panel(t_idx: int, bg_c: int, win_c: int, acc_c: int, user_s: str, host_s: str, sens_v: int, font_id: int, kbd_lang: int, status: str):
+    muted = sound_is_muted()
+    clear_screen_color(bg_c)
+    draw_Window(6, 4, 308, 192, win_c, acc_c, "LamaOS v5.0 Control Panel", 1)
+
+    # Section 1: Desktop Theme
+    draw_Beveled_Box(12, 20, 296, 36, win_c, 1)
+    vga.draw_text(16, 23, f"Desktop Theme [T]: {THEME_NAMES[t_idx]}", color.BLACK)
+    i = 0
+    while i < 4:
+        bx = 16 + i * 72
+        draw_Button(bx, 35, 68, 16, win_c, THEME_BTN[i], i == t_idx)
+        i = i + 1
+
+    # Section 2: Audio & PC Speaker (Syscall 27)
+    draw_Beveled_Box(12, 59, 296, 33, win_c, 1)
+    vga.draw_text(16, 63, "PC Speaker Audio:", color.BLACK)
+    draw_Beveled_Box(160, 61, 142, 12, color.BLACK, 1)
+    if muted == 1:
+        vga.draw_text(175, 63, "MUTED (Silent)", color.LIGHT_RED)
+    else:
+        vga.draw_text(167, 63, "ACTIVE (Unmuted)", color.LIGHT_GREEN)
+    draw_Button(16, 75, 136, 14, win_c, "Toggle Mute [M]", muted == 1)
+    draw_Button(160, 75, 142, 14, win_c, "Test Tone [B]", 0)
+
+    # Section 3: Identity (kenv USER & HOSTNAME)
+    draw_Beveled_Box(12, 95, 296, 34, win_c, 1)
+    vga.draw_text(16, 99, f"User: {user_s[:11]}", color.BLACK)
+    vga.draw_text(160, 99, f"Host: {host_s[:11]}", color.BLACK)
+    draw_Button(16, 111, 136, 14, win_c, "Edit User [U]", 0)
+    draw_Button(160, 111, 142, 14, win_c, "Edit Host [H]", 0)
+
+    # Section 4: Mouse Sensitivity, CP866 Font (Regular/Bold) & Layout (EN/RU)
+    draw_Beveled_Box(12, 132, 296, 25, win_c, 1)
+    draw_Button(16, 136, 76, 17, win_c, f"Sens:{sens_v}", 0)
+    f_lbl = "Font:Regular"
+    if font_id == 1:
+        f_lbl = "Font:Bold"
+    draw_Button(95, 136, 110, 17, win_c, f_lbl, font_id)
+    l_lbl = "Lang:EN [L]"
+    if kbd_lang == 1:
+        l_lbl = "Lang:RU [L]"
+    draw_Button(208, 136, 95, 17, win_c, l_lbl, kbd_lang)
+
+    # Save & Exit Footer + Sunken Dynamic Status Bar
+    draw_Button(12, 160, 190, 16, win_c, "Save Settings [S]", 0)
+    draw_Button(208, 160, 100, 16, win_c, "Close [ESC]", 0)
+    draw_Beveled_Box(12, 178, 296, 13, win_c, 1)
+    vga.draw_text(16, 181, status[:36], color.BLACK)
+
+def main():
+    theme = load_theme()
+    ok_buf = mem.buffer(4)
+    ds = cpu.ds()
+
+    bg_c = theme.bg_col
+    win_c = theme.win_col
+    acc_c = theme.acc_col
+    t_idx = 0
+    i = 0
+    while i < 4:
+        if THEME_BG[i] == bg_c:
+            t_idx = i
+        i = i + 1
+
+    user_s = env_get("USER")
+    if len(user_s) == 0:
+        user_s = "root"
+    host_s = env_get("HOSTNAME")
+    if len(host_s) == 0:
+        host_s = env_get("HOST")
+    if len(host_s) == 0:
+        host_s = "lama-pc"
+
+    sens_v = mouse.get_sens()
+    if sens_v < 4 or sens_v > 16:
+        sens_v = 8
+    font_id = vga.get_font() & 1
+    kbd_lang = key_get_layout()
+
+    vga.init(0x13)
+    vga.use_buffer()
+    mc = MouseController()
+    mc.init()
+
+    status = "Configure system & press [S] to save"
+    need_draw = 1
+    running = 1
+
+    while running == 1:
+        cur_lang = key_poll_layout()
+        if cur_lang != kbd_lang:
+            kbd_lang = cur_lang
+            if kbd_lang == 1:
+                status = "Keyboard layout -> RU (CP866)"
+            else:
+                status = "Keyboard layout -> EN (ASCII)"
+            need_draw = 1
+
+        if need_draw == 1:
+            mc.erase()
+            render_panel(t_idx, bg_c, win_c, acc_c, user_s, host_s, sens_v, font_id, kbd_lang, status)
+            mc.draw()
+            vga.flip()
+            need_draw = 0
+
+        k = check_key()
+        if k != 0:
+            ka = k & 0xFF
+            if key_is_f12(k) == 1 or ka == ord("l") or ka == ord("L"):
+                kbd_lang = key_toggle_layout()
+                sfx_click()
+                if kbd_lang == 1:
+                    status = "Keyboard layout -> RU (CP866)"
+                else:
+                    status = "Keyboard layout -> EN (ASCII)"
+                need_draw = 1
+            elif k == keyb.ESC or ka == 27 or ka == ord("q") or ka == ord("Q"):
+                running = 0
+            elif ka >= ord("1") and ka <= ord("4"):
+                t_idx = ka - ord("1")
+                bg_c = THEME_BG[t_idx]
+                win_c = THEME_WIN[t_idx]
+                acc_c = THEME_ACC[t_idx]
+                ui_save_theme(bg_c, win_c, acc_c)
+                sfx_click()
+                status = "Applied theme: " + THEME_NAMES[t_idx]
+                need_draw = 1
+            elif ka == ord("t") or ka == ord("T"):
+                t_idx = (t_idx + 1) & 3
+                bg_c = THEME_BG[t_idx]
+                win_c = THEME_WIN[t_idx]
+                acc_c = THEME_ACC[t_idx]
+                ui_save_theme(bg_c, win_c, acc_c)
+                sfx_click()
+                status = "Applied theme: " + THEME_NAMES[t_idx]
+                need_draw = 1
+            elif ka == ord("f") or ka == ord("F"):
+                font_id = 1 - font_id
+                vga.set_font(font_id)
+                sfx_click()
+                if font_id == 1:
+                    status = "CP866 Console Font -> Bold"
+                else:
+                    status = "CP866 Console Font -> Regular"
+                need_draw = 1
+            elif ka == ord("v") or ka == ord("V"):
+                if sens_v == 4:
+                    sens_v = 8
+                elif sens_v == 8:
+                    sens_v = 12
+                else:
+                    sens_v = 4
+                mouse.set_sens(sens_v)
+                sfx_click()
+                status = f"Mouse sensitivity -> {sens_v}"
+                need_draw = 1
+            elif ka == ord("m") or ka == ord("M"):
+                sound_toggle_mute()
+                status = "Toggled PC speaker mute (Syscall 27)"
+                need_draw = 1
+            elif ka == ord("b") or ka == ord("B"):
+                sound_freq(660, 80)
+                sound_freq(880, 90)
+                status = "Played test chime (660Hz -> 880Hz)"
+                need_draw = 1
+            elif ka == ord("u") or ka == ord("U"):
+                u_in = modal_prompt("Edit User", "Username (USER):", user_s, 18, win_c, acc_c, mc, ok_buf)
+                kbd_lang = key_get_layout()
+                if mem.read8(ds, ok_buf) == 1 and len(u_in.strip()) > 0:
+                    user_s = u_in.strip()
+                    env_set("USER", user_s)
+                    status = "Updated USER=" + user_s
+                need_draw = 1
+            elif ka == ord("h") or ka == ord("H"):
+                h_in = modal_prompt("Edit Hostname", "Hostname (HOSTNAME):", host_s, 18, win_c, acc_c, mc, ok_buf)
+                kbd_lang = key_get_layout()
+                if mem.read8(ds, ok_buf) == 1 and len(h_in.strip()) > 0:
+                    host_s = h_in.strip()
+                    env_set("HOSTNAME", host_s)
+                    env_set("HOST", host_s)
+                    status = "Updated HOSTNAME=" + host_s
+                need_draw = 1
+            elif ka == ord("s") or ka == ord("S"):
+                status = persist_settings(bg_c, win_c, acc_c, user_s, host_s, sens_v, font_id, kbd_lang)
+                need_draw = 1
+
+        mc.poll()
+        if mc.just_clicked:
+            mx = mc.x
+            my = mc.y
+            if 300 <= mx <= 310 and 7 <= my <= 17:
+                running = 0
+            elif 35 <= my <= 51:
+                i = 0
+                while i < 4:
+                    bx = 16 + i * 72
+                    if bx <= mx <= bx + 68:
+                        t_idx = i
+                        bg_c = THEME_BG[t_idx]
+                        win_c = THEME_WIN[t_idx]
+                        acc_c = THEME_ACC[t_idx]
+                        ui_save_theme(bg_c, win_c, acc_c)
+                        sfx_click()
+                        status = "Applied theme: " + THEME_NAMES[t_idx]
+                        need_draw = 1
+                    i = i + 1
+            elif 75 <= my <= 89:
+                if 16 <= mx <= 152:
+                    sound_toggle_mute()
+                    status = "Toggled PC speaker mute"
+                    need_draw = 1
+                elif 160 <= mx <= 302:
+                    sound_freq(660, 80)
+                    sound_freq(880, 90)
+                    status = "Played test chime"
+                    need_draw = 1
+            elif 111 <= my <= 125:
+                if 16 <= mx <= 152:
+                    u_in = modal_prompt("Edit User", "Username (USER):", user_s, 18, win_c, acc_c, mc, ok_buf)
+                    kbd_lang = key_get_layout()
+                    if mem.read8(ds, ok_buf) == 1 and len(u_in.strip()) > 0:
+                        user_s = u_in.strip()
+                        env_set("USER", user_s)
+                        status = "Updated USER=" + user_s
+                    need_draw = 1
+                elif 160 <= mx <= 302:
+                    h_in = modal_prompt("Edit Hostname", "Hostname (HOSTNAME):", host_s, 18, win_c, acc_c, mc, ok_buf)
+                    kbd_lang = key_get_layout()
+                    if mem.read8(ds, ok_buf) == 1 and len(h_in.strip()) > 0:
+                        host_s = h_in.strip()
+                        env_set("HOSTNAME", host_s)
+                        env_set("HOST", host_s)
+                        status = "Updated HOSTNAME=" + host_s
+                    need_draw = 1
+            elif 136 <= my <= 153:
+                if 16 <= mx <= 92:
+                    if sens_v == 4:
+                        sens_v = 8
+                    elif sens_v == 8:
+                        sens_v = 12
+                    else:
+                        sens_v = 4
+                    mouse.set_sens(sens_v)
+                    sfx_click()
+                    status = f"Mouse sensitivity -> {sens_v}"
+                    need_draw = 1
+                elif 95 <= mx <= 205:
+                    font_id = 1 - font_id
+                    vga.set_font(font_id)
+                    sfx_click()
+                    if font_id == 1:
+                        status = "CP866 Console Font -> Bold"
+                    else:
+                        status = "CP866 Console Font -> Regular"
+                    need_draw = 1
+                elif 208 <= mx <= 303:
+                    kbd_lang = key_toggle_layout()
+                    sfx_click()
+                    if kbd_lang == 1:
+                        status = "Keyboard layout -> RU (CP866)"
+                    else:
+                        status = "Keyboard layout -> EN (ASCII)"
+                    need_draw = 1
+            elif 160 <= my <= 176:
+                if 12 <= mx <= 202:
+                    status = persist_settings(bg_c, win_c, acc_c, user_s, host_s, sens_v, font_id, kbd_lang)
+                    need_draw = 1
+                elif 208 <= mx <= 308:
+                    running = 0
+
+        cpu.idle()
+
+    mouse.shutdown()
+    vga.reset()
+    color.reset()
+    color.set(color.WHITE)
+    os.clear()
+
+main()

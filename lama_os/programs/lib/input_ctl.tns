@@ -1,0 +1,78 @@
+import mouse
+import vga
+import color
+
+class MouseController:
+    def __init__(self):
+        self.x = 160
+        self.y = 100
+        self.old_x = 160
+        self.old_y = 100
+        self.click = 0
+        self.old_click = 0
+        self.rclick = 0
+        self.old_rclick = 0
+        self.scroll_delta = 0
+
+    def init(self):
+        mouse.init()
+        mouse.update()
+        self.x = mouse.x()
+        self.y = mouse.y()
+        self.old_x = self.x
+        self.old_y = self.y
+        self.click = mouse.click()
+        self.old_click = self.click
+        self.rclick = mouse.rclick()
+        self.old_rclick = self.rclick
+        self.scroll_delta = 0
+
+    def poll(self):
+        self.old_x = self.x
+        self.old_y = self.y
+        self.old_click = self.click
+        self.old_rclick = self.rclick
+        mouse.update()
+        self.x = mouse.x()
+        self.y = mouse.y()
+        self.click = mouse.click()
+        self.rclick = mouse.rclick()
+        self.scroll_delta = mouse.scroll()
+
+    @property
+    def just_clicked(self):
+        return self.click == 1 and self.old_click == 0
+
+    @property
+    def just_right_clicked(self):
+        return self.rclick == 1 and self.old_rclick == 0
+
+    @property
+    def moved(self):
+        return self.x != self.old_x or self.y != self.old_y
+
+    def erase(self):
+        mouse.erase(self.old_x, self.old_y)
+
+    def draw(self):
+        mouse.draw(self.x, self.y)
+
+    def refresh_cursor(self):
+        pass
+
+    def wait_release(self):
+        while mouse.click() == 1:
+            mouse.update()
+        self.click = 0
+        self.old_click = 0
+
+def vga_app(func):
+    def wrapper():
+        vga.init(0x13)
+        vga.use_buffer()
+        try:
+            func()
+        except Exception as err:
+            vga.init(0x03)
+        vga.init(0x03)
+    return wrapper

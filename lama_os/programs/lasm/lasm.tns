@@ -1,0 +1,206 @@
+# ==============================================================================
+# LamaOS v5.0 LASM - 2-Pass 16-bit x86 Real-Mode Assembler (lasm.tns)
+# Streams >1,000-line sources from VFS and assembles up to 24 KB binaries
+# inside a 32 KB MCB far segment (0x0000..0x5FFF code, 0x6000..0x7FFF symbols).
+# ==============================================================================
+import cpu
+import color
+import irq
+import mem
+from api.sys_api import sys_mcb_alloc, sys_mcb_free, sys_get_arg
+from api.fs_api import (
+    fs_exists,
+    fs_open,
+    fs_read_fd,
+    fs_write_far,
+    fs_close,
+    fs_read_into,
+    fs_write_buf,
+)
+from lasm_tables import AsmSyntaxError, syntax_err, syntax_err_tok, trim_ws, split_first_word, to_hex_word_be
+from lasm_codegen import (
+    init_lasm_ws,
+    begin_pass,
+    process_asm_line,
+    get_output_len,
+    get_final_pc,
+    get_symbol_count,
+)
+
+g_src_name = ""
+g_out_name = ""
+g_io_buf = mem.buffer(512)
+
+
+def parse_cli_args(raw_arg: str):
+    global g_src_name, g_out_name
+    s = trim_ws(raw_arg)
+    if len(s) == 0:
+        g_src_name = "MAIN.ASM"
+        g_out_name = "OUT.BIN"
+        return
+
+    w0 = split_first_word(s, 0).upper()
+    rest = split_first_word(s, 1)
+    g_src_name = w0
+
+    if len(rest) > 0:
+        r0 = split_first_word(rest, 0)
+        if r0.lower() == "-o":
+            out_arg = split_first_word(rest, 1).upper()
+            if len(out_arg) > 0:
+                g_out_name = split_first_word(out_arg, 0)
+                return
+        else:
+            g_out_name = r0.upper()
+            return
+
+    dot_pos = g_src_name.find(".")
+    if dot_pos > 0:
+        g_out_name = g_src_name[:dot_pos] + ".BIN"
+    else:
+        g_out_name = g_src_name + ".BIN"
+
+
+def stream_pass(src_name: str, pass_num: int) -> int:
+    begin_pass(pass_num)
+    chunk_buf = g_io_buf
+    line_buf = mem.buffer(240)
+    ds_seg = cpu.ds()
+    line_len = 0
+    line_no = 0
+
+    fd = fs_open(src_name, 0)
+    if fd >= 0 and fd < 16:
+        try:
+            while 1:
+                got = fs_read_fd(fd, chunk_buf, 512)
+                if got == 0 or got == 0xFFFF or got < 0:
+                    break
+                i = 0
+                while i < got:
+                    b = mem.read8(ds_seg, chunk_buf + i)
+                    if b == 10:
+                        mem.write8(ds_seg, line_buf + line_len, 0)
+                        line_no = line_no + 1
+                        cur_s = mem.read_str(ds_seg, line_buf, 239)
+                        process_asm_line(pass_num, line_no, cur_s)
+                        line_len = 0
+                    elif b != 13:
+                        if line_len < 238:
+                            mem.write8(ds_seg, line_buf + line_len, b)
+                            line_len = line_len + 1
+                    i = i + 1
+            if line_len > 0:
+                mem.write8(ds_seg, line_buf + line_len, 0)
+                line_no = line_no + 1
+                tail_s = mem.read_str(ds_seg, line_buf, 239)
+                process_asm_line(pass_num, line_no, tail_s)
+        finally:
+            fs_close(fd)
+        if line_no == 0:
+            syntax_err_tok(0, "Empty source file", src_name)
+        return line_no
+
+    if fs_exists(src_name) == 0:
+        syntax_err_tok(0, "File not found", src_name)
+
+    fb_len = fs_read_into(src_name, chunk_buf, 511)
+    if fb_len <= 0 or fb_len == 0xFFFF:
+        syntax_err_tok(0, "Unreadable source file", src_name)
+
+    p = 0
+    while p < fb_len:
+        ch = mem.read8(ds_seg, chunk_buf + p)
+        if ch == 0:
+            break
+        if ch == 10:
+            mem.write8(ds_seg, line_buf + line_len, 0)
+            line_no = line_no + 1
+            s_ln = mem.read_str(ds_seg, line_buf, 239)
+            process_asm_line(pass_num, line_no, s_ln)
+            line_len = 0
+        elif ch != 13:
+            if line_len < 238:
+                mem.write8(ds_seg, line_buf + line_len, ch)
+                line_len = line_len + 1
+        p = p + 1
+
+    if line_len > 0:
+        mem.write8(ds_seg, line_buf + line_len, 0)
+        line_no = line_no + 1
+        s_last = mem.read_str(ds_seg, line_buf, 239)
+        process_asm_line(pass_num, line_no, s_last)
+    return line_no
+
+
+def write_output_bin(out_name: str, ws_seg: int, out_len: int):
+    wfd = fs_open(out_name, 1)
+    if wfd >= 0 and wfd < 16:
+        try:
+            if out_len > 0:
+                wrote = fs_write_far(wfd, ws_seg, 0, out_len)
+                if wrote != out_len:
+                    syntax_err_tok(0, "Disk write failed", out_name)
+        finally:
+            fs_close(wfd)
+        return
+
+    if out_len > 512:
+        syntax_err_tok(0, "VFS descriptor unavailable for >512B output", out_name)
+    local_out = g_io_buf
+    if out_len > 0:
+        mem.copy(cpu.ds(), local_out, ws_seg, 0, out_len)
+    fs_write_buf(out_name, local_out, out_len)
+
+
+def main():
+    color.set(color.LIGHT_CYAN)
+    print("==================================================")
+    print("  LamaOS LASM Assembler v5.0 (16-bit x86 / 2-Pass)")
+    print("==================================================")
+    color.set(color.WHITE)
+    raw_arg = sys_get_arg()
+    parse_cli_args(raw_arg)
+
+    ws_seg = sys_mcb_alloc(2048)
+    if ws_seg == 0 or ws_seg == 0xFFFF:
+        color.set(color.LIGHT_RED)
+        print("[!] Error: MCB allocation failed (need 32 KB workspace)")
+        color.reset()
+        color.set(color.WHITE)
+        return
+
+    try:
+        init_lasm_ws(ws_seg)
+        color.set(color.WHITE)
+        print(f"[*] Pass 1: Streaming '{g_src_name}' & resolving symbols...")
+        total_lines = stream_pass(g_src_name, 1)
+        sym_cnt = get_symbol_count()
+        print(f"[*] Pass 2: Encoding {total_lines} lines ({sym_cnt} symbols)...")
+        stream_pass(g_src_name, 2)
+
+        out_len = get_output_len()
+        end_pc = to_hex_word_be(get_final_pc())
+        print(f"[*] Writing {out_len} B (End PC=0x{end_pc}) -> '{g_out_name}'...")
+        write_output_bin(g_out_name, ws_seg, out_len)
+
+        ok_msg = "LASM_OK"
+        irq.syscall(25, 0, mem.addr(ok_msg), 0)
+        color.set(color.LIGHT_GREEN)
+        print(f"[+] Assembled '{g_out_name}' cleanly ({out_len} bytes).")
+    except AsmSyntaxError as err:
+        color.set(color.LIGHT_RED)
+        print("[!] Syntax Error: ", end="")
+        print(err)
+    except Exception as ex:
+        color.set(color.LIGHT_RED)
+        print("[!] Assembler Error: ", end="")
+        print(ex)
+    finally:
+        sys_mcb_free(ws_seg)
+        color.reset()
+        color.set(color.WHITE)
+
+
+main()

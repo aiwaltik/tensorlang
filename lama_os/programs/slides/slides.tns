@@ -1,0 +1,523 @@
+# ==============================================================================
+# LamaSlides v5.0 - Presentation Deck Viewer (.SLD)
+# Loads CLI arg or /DOC/INTRO.SLD, splits by '---', renders '# ' titles,
+# '- ' bullets, '!bar' charts & '!rect' diagrams, transition wipe, N/M counter
+# ==============================================================================
+
+import vga
+import color
+import mouse
+import keyb
+import cpu
+import mem
+import irq
+from api.sys_api import sys_get_arg
+from api.fs_api import fs_exists, fs_open, fs_read_fd, fs_close
+
+MAX_SLIDES = 16
+
+FALLBACK_DECK = "# LamaOS v5.0 Deck\n- Pure 16-bit Real Mode OS\n- Hierarchical FAT12 + MCB\n!bar Kernel 48 64 9\n!bar FreeRAM 60 64 10\n---\n# Visual Directives\n- Supports # - !bar !rect\n!rect 24 88 82 32 1 Kernel\n!rect 118 88 82 32 3 Drivers\n!rect 212 88 82 32 2 Apps\n"
+
+# .bss zero-disk buffers
+deck_buf = mem.buffer(4096)
+slide_start = mem.buffer(32)
+slide_end = mem.buffer(32)
+line_buf = mem.buffer(160)
+wrap_buf = mem.buffer(44)
+tok_buf = mem.buffer(36)
+num_tmp = mem.buffer(12)
+
+bg_col = 3
+win_col = 7
+acc_col = 1
+
+deck_len = 0
+slide_count = 0
+cur_slide = 0
+p_cursor = 0
+active_path = "/DOC/INTRO.SLD"
+
+
+def load_sys_theme():
+    global bg_col, win_col, acc_col
+    if mem.read16(0x0800, 0x001E) == 1:
+        packed = irq.int86(0x81, 4, 0, 0, 0)
+        if packed != 0xFFFF:
+            bg_col = packed & 0xFF
+            win_col = cpu.shr(packed, 8) & 0xFF
+            acc_col = irq.bx() & 0xFF
+
+
+def ui_box(x: int, y: int, w: int, h: int, bg: int, sunken: int):
+    vga.fill_rect(x, y, w, h, bg)
+    tl = color.WHITE
+    br = color.DARK_GRAY
+    if sunken == 1:
+        tl = color.DARK_GRAY
+        br = color.WHITE
+    vga.hline(x, y, w, tl)
+    vga.vline(x, y, h, tl)
+    vga.hline(x, y + h - 1, w, br)
+    vga.vline(x + w - 1, y, h, br)
+
+
+def ui_btn(x: int, y: int, w: int, h: int, lbl: str):
+    ui_box(x, y, w, h, win_col, 0)
+    slen = mem.str_len(cpu.ds(), mem.addr(lbl), 10)
+    tx = x + ((w - slen * 8) // 2)
+    ty = y + ((h - 8) // 2)
+    vga.draw_text(tx, ty, lbl, color.BLACK)
+
+
+def fmt_int_buf(val: int, dst_off: int):
+    ds = cpu.ds()
+    mem.fill(ds, dst_off, 0, 8)
+    if val <= 0:
+        mem.write8(ds, dst_off, 48)
+        return
+    v = val
+    n = 0
+    while v > 0 and n < 6:
+        mem.write8(ds, num_tmp + n, 48 + (v % 10))
+        v = v // 10
+        n = n + 1
+    pos = 0
+    while n > 0:
+        n = n - 1
+        mem.write8(ds, dst_off + pos, mem.read8(ds, num_tmp + n))
+        pos = pos + 1
+
+
+# ==============================================================================
+# .SLD Deck Splitter ('---' Slide Delimiters) & Directive Parser
+# ==============================================================================
+
+def index_slides(n: int):
+    global deck_len, slide_count, cur_slide
+    ds = cpu.ds()
+    deck_len = n
+    slide_count = 0
+    cur_slide = 0
+
+    cur_s = 0
+    i = 0
+    while i < n and slide_count < MAX_SLIDES:
+        ls = i
+        while i < n and mem.read8(ds, deck_buf + i) != 10 and mem.read8(ds, deck_buf + i) != 13:
+            i = i + 1
+        le = i
+        while i < n and (mem.read8(ds, deck_buf + i) == 10 or mem.read8(ds, deck_buf + i) == 13):
+            i = i + 1
+
+        # Trim trailing spaces on line to check '---'
+        te = le
+        while te > ls and mem.read8(ds, deck_buf + te - 1) == 32:
+            te = te - 1
+
+        is_delim = 0
+        if te - ls == 3:
+            if mem.read8(ds, deck_buf + ls) == 45 and mem.read8(ds, deck_buf + ls + 1) == 45 and mem.read8(ds, deck_buf + ls + 2) == 45:
+                is_delim = 1
+
+        if is_delim == 1:
+            mem.write16(ds, slide_start + slide_count * 2, cur_s)
+            mem.write16(ds, slide_end + slide_count * 2, ls)
+            slide_count = slide_count + 1
+            cur_s = i
+
+    if cur_s < n and slide_count < MAX_SLIDES:
+        mem.write16(ds, slide_start + slide_count * 2, cur_s)
+        mem.write16(ds, slide_end + slide_count * 2, n)
+        slide_count = slide_count + 1
+
+    if slide_count == 0:
+        mem.write16(ds, slide_start, 0)
+        mem.write16(ds, slide_end, 0)
+        slide_count = 1
+
+
+def load_sld_file(path: str) -> int:
+    if fs_exists(path) == 0:
+        return 0
+    fd = fs_open(path, 0)
+    if fd == 0xFFFF:
+        return 0
+    mem.fill(cpu.ds(), deck_buf, 0, 4096)
+    n = fs_read_fd(fd, deck_buf, 4090)
+    fs_close(fd)
+    if n == 0 or n == 0xFFFF:
+        return 0
+    index_slides(n)
+    return 1
+
+
+def seed_fallback_deck():
+    ds = cpu.ds()
+    mem.fill(ds, deck_buf, 0, 512)
+    n = mem.str_len(ds, mem.addr(FALLBACK_DECK), 500)
+    mem.copy(ds, deck_buf, ds, mem.addr(FALLBACK_DECK), n)
+    index_slides(n)
+
+
+def skip_spaces_in_line(limit: int):
+    global p_cursor
+    ds = cpu.ds()
+    while p_cursor < limit and mem.read8(ds, line_buf + p_cursor) == 32:
+        p_cursor = p_cursor + 1
+
+
+def next_int_in_line(limit: int, def_val: int) -> int:
+    global p_cursor
+    ds = cpu.ds()
+    skip_spaces_in_line(limit)
+    if p_cursor >= limit:
+        return def_val
+    neg = 0
+    if mem.read8(ds, line_buf + p_cursor) == 45:
+        neg = 1
+        p_cursor = p_cursor + 1
+    digits = 0
+    val = 0
+    while p_cursor < limit:
+        b = mem.read8(ds, line_buf + p_cursor)
+        if b >= 48 and b <= 57:
+            val = val * 10 + (b - 48)
+            digits = digits + 1
+            p_cursor = p_cursor + 1
+        else:
+            break
+    while p_cursor < limit and mem.read8(ds, line_buf + p_cursor) != 32:
+        p_cursor = p_cursor + 1
+    if digits == 0:
+        return def_val
+    if neg == 1:
+        val = 0 - val
+    return val
+
+
+def next_word_in_line(limit: int):
+    global p_cursor
+    ds = cpu.ds()
+    mem.fill(ds, tok_buf, 0, 36)
+    skip_spaces_in_line(limit)
+    pos = 0
+    while p_cursor < limit:
+        b = mem.read8(ds, line_buf + p_cursor)
+        if b == 0 or b == 32 or b == 9:
+            break
+        if pos < 32:
+            if b == 95:
+                b = 32
+            if (b >= 32 and b <= 126) or b >= 128:
+                mem.write8(ds, tok_buf + pos, b)
+                pos = pos + 1
+        p_cursor = p_cursor + 1
+
+
+# ==============================================================================
+# Word-Wrapping Helper + Slide Stage Renderer + VSync Curtain Wipe Transition
+# ==============================================================================
+
+def draw_wrapped_text(src_off: int, max_cols: int, x_pos: int, start_y: int, line_h: int, fg1: int, fg2: int) -> int:
+    ds = cpu.ds()
+    slen = mem.str_len(ds, src_off, 152)
+    idx = 0
+    while idx < slen and mem.read8(ds, src_off + idx) == 32:
+        idx = idx + 1
+    cy = start_y
+    line_no = 0
+    while idx < slen and cy + 8 <= 168:
+        if line_no > 0:
+            while idx < slen and mem.read8(ds, src_off + idx) == 32:
+                idx = idx + 1
+            if idx >= slen:
+                break
+        rem = slen - idx
+        take = rem
+        next_idx = slen
+        if rem > max_cols:
+            sp = idx + max_cols
+            while sp > idx:
+                if mem.read8(ds, src_off + sp) == 32:
+                    break
+                sp = sp - 1
+            if sp > idx:
+                take = sp - idx
+                next_idx = sp + 1
+            else:
+                take = max_cols
+                next_idx = idx + max_cols
+        mem.fill(ds, wrap_buf, 0, 44)
+        if take > 0:
+            mem.copy(ds, wrap_buf, ds, src_off + idx, take)
+        col_fg = fg1
+        if line_no > 0:
+            col_fg = fg2
+        vga.draw_text(x_pos, cy, mem.read_str(ds, wrap_buf, max_cols), col_fg)
+        cy = cy + line_h
+        line_no = line_no + 1
+        idx = next_idx
+    return cy
+
+
+def render_slide_stage():
+    global p_cursor
+    ds = cpu.ds()
+    vga.fill_rect(0, 0, 320, 200, bg_col)
+    ui_box(2, 2, 316, 196, win_col, 0)
+    vga.fill_rect(4, 4, 312, 12, acc_col)
+    vga.draw_text(8, 6, "LamaSlides v5.0", color.WHITE)
+    mem.fill(ds, wrap_buf, 0, 24)
+    mem.copy_str(ds, wrap_buf, ds, mem.addr(active_path), 19)
+    vga.draw_text(140, 6, mem.read_str(ds, wrap_buf, 19), color.YELLOW)
+    ui_box(302, 5, 12, 10, win_col, 0)
+    vga.draw_text(304, 6, "X", color.BLACK)
+
+    # Crisp Presentation Stage Card (x=8, y=19, w=304, h=154 -> x=8..311, y=19..172)
+    vga.fill_rect(10, 21, 304, 154, color.BLACK)
+    ui_box(8, 19, 304, 154, color.WHITE, 0)
+    vga.fill_rect(9, 20, 302, 4, acc_col)
+
+    s_beg = mem.read16(ds, slide_start + cur_slide * 2)
+    s_end = mem.read16(ds, slide_end + cur_slide * 2)
+
+    cy = 30
+    bar_idx = 0
+    pos = s_beg
+
+    while pos < s_end:
+        while pos < s_end and (mem.read8(ds, deck_buf + pos) == 10 or mem.read8(ds, deck_buf + pos) == 13):
+            pos = pos + 1
+        if pos >= s_end:
+            break
+
+        ls = pos
+        while pos < s_end and mem.read8(ds, deck_buf + pos) != 10 and mem.read8(ds, deck_buf + pos) != 13:
+            pos = pos + 1
+        le = pos
+
+        # Copy line preserving full Russian CP866 (>= 128) & printable ASCII
+        mem.fill(ds, line_buf, 0, 160)
+        llen = 0
+        k = ls
+        while k < le and llen < 154:
+            ch = mem.read8(ds, deck_buf + k)
+            if ch == 9:
+                ch = 32
+            if (ch >= 32 and ch <= 126) or ch >= 128:
+                mem.write8(ds, line_buf + llen, ch)
+                llen = llen + 1
+            k = k + 1
+
+        b0 = mem.read8(ds, line_buf)
+        b1 = mem.read8(ds, line_buf + 1)
+
+        # '# ' Slide Title Banner
+        if b0 == 35 and b1 == 32:
+            vga.fill_rect(14, 28, 292, 22, acc_col)
+            vga.hline(14, 50, 292, color.CYAN)
+            t_off = line_buf + 2
+            while mem.read8(ds, t_off) == 32:
+                t_off = t_off + 1
+            mem.fill(ds, wrap_buf, 0, 40)
+            mem.copy_str(ds, wrap_buf, ds, t_off, 34)
+            vga.draw_text(21, 36, mem.read_str(ds, wrap_buf, 34), color.BLACK)
+            vga.draw_text(20, 35, mem.read_str(ds, wrap_buf, 34), color.YELLOW)
+            cy = 58
+
+        # '## ' Subtitle (word-wrapped inside stage)
+        elif b0 == 35 and b1 == 35:
+            sub_off = line_buf + 2
+            while mem.read8(ds, sub_off) == 35 or mem.read8(ds, sub_off) == 32:
+                sub_off = sub_off + 1
+            cy = draw_wrapped_text(sub_off, 35, 18, cy, 12, color.BLUE, color.BLUE) + 2
+
+        # '- ' or '* ' Bullet Item (hanging-indent word-wrapping inside 320x200 stage)
+        elif (b0 == 45 or b0 == 42) and b1 == 32:
+            if cy + 8 <= 168:
+                vga.fill_rect(18, cy + 2, 4, 4, acc_col)
+                cy = draw_wrapped_text(line_buf + 2, 34, 28, cy, 12, color.BLACK, color.DARK_GRAY) + 3
+
+        # '!bar Label Val [Max] [Col]' Chart Directive
+        elif b0 == 33 and b1 == 98 and mem.read8(ds, line_buf + 2) == 97 and mem.read8(ds, line_buf + 3) == 114:
+            if cy + 12 <= 168:
+                p_cursor = 4
+                next_word_in_line(llen)
+                b_val = next_int_in_line(llen, 50)
+                b_max = next_int_in_line(llen, 100)
+                def_c = 9 + (bar_idx % 5)
+                b_col = next_int_in_line(llen, def_c) & 255
+                bar_idx = bar_idx + 1
+                if b_max <= 0:
+                    b_max = 100
+                if b_val < 0:
+                    b_val = 0
+                bw = (b_val * 160) // b_max
+                if bw > 160:
+                    bw = 160
+                mem.write8(ds, tok_buf + 9, 0)
+                vga.draw_text(18, cy + 2, mem.read_str(ds, tok_buf, 9), color.BLACK)
+                ui_box(96, cy, 164, 12, color.LIGHT_GRAY, 1)
+                if bw > 0:
+                    vga.fill_rect(98, cy + 2, bw, 8, b_col)
+                fmt_int_buf(b_val, tok_buf)
+                vga.draw_text(264, cy + 2, mem.read_str(ds, tok_buf, 5), color.BLUE)
+                cy = cy + 16
+
+        # '!rect x y w h col [Label]' Diagram Directive
+        elif b0 == 33 and b1 == 114 and mem.read8(ds, line_buf + 2) == 101 and mem.read8(ds, line_buf + 3) == 99:
+            p_cursor = 5
+            rx = next_int_in_line(llen, 24)
+            ry = next_int_in_line(llen, cy)
+            rw = next_int_in_line(llen, 72)
+            rh = next_int_in_line(llen, 28)
+            rc = next_int_in_line(llen, acc_col) & 255
+            skip_spaces_in_line(llen)
+            if rx < 12:
+                rx = 12
+            if ry < 24:
+                ry = 24
+            if rx + rw > 308:
+                rw = 308 - rx
+            if ry + rh > 168:
+                rh = 168 - ry
+            if rw > 4 and rh > 4:
+                ui_box(rx, ry, rw, rh, rc, 0)
+                max_lbl = (rw - 6) // 8
+                if p_cursor < llen and max_lbl > 0:
+                    if max_lbl > 32:
+                        max_lbl = 32
+                    mem.fill(ds, wrap_buf, 0, 36)
+                    mem.copy_str(ds, wrap_buf, ds, line_buf + p_cursor, max_lbl)
+                    lbl_len = mem.str_len(ds, wrap_buf, max_lbl)
+                    lx = rx + ((rw - lbl_len * 8) // 2)
+                    ly = ry + ((rh - 8) // 2)
+                    vga.draw_text(lx, ly, mem.read_str(ds, wrap_buf, max_lbl), color.WHITE)
+
+        # Plain Body Line (word-wrapped inside stage)
+        elif llen > 0 and cy + 8 <= 168:
+            cy = draw_wrapped_text(line_buf, 35, 18, cy, 12, color.DARK_GRAY, color.DARK_GRAY) + 1
+
+    # Bottom Navigation & Slide Counter "1 / N" + Progress Bar (y=178, h=14)
+    ui_btn(8, 178, 48, 14, "<Prev")
+    ui_btn(58, 178, 48, 14, "Next>")
+
+    # Progress bar (x=108, y=178, w=94, h=14)
+    ui_box(108, 178, 94, 14, color.BLACK, 1)
+    pw = ((cur_slide + 1) * 90) // slide_count
+    vga.fill_rect(110, 180, pw, 10, acc_col)
+
+    # Counter "1 / N" centered inside x=204..267 (w=64)
+    ui_box(204, 178, 64, 14, color.WHITE, 1)
+    vga.fill_rect(205, 179, 62, 12, color.WHITE)
+    mem.fill(ds, tok_buf, 0, 16)
+    fmt_int_buf(cur_slide + 1, tok_buf)
+    l1 = mem.str_len(ds, tok_buf, 4)
+    mem.write8(ds, tok_buf + l1, 32)
+    mem.write8(ds, tok_buf + l1 + 1, 47)
+    mem.write8(ds, tok_buf + l1 + 2, 32)
+    fmt_int_buf(slide_count, tok_buf + l1 + 3)
+    clen = mem.str_len(ds, tok_buf, 9)
+    cx_cnt = 204 + ((64 - clen * 8) // 2)
+    vga.draw_text(cx_cnt, 181, mem.read_str(ds, tok_buf, 9), color.BLACK)
+
+    ui_btn(270, 178, 42, 14, "Exit")
+
+
+def transition_wipe():
+    # Smooth 8-step horizontal curtain wipe from shadow 0x8000 to live 0xA000
+    mouse.erase()
+    step = 0
+    while step < 8:
+        x0 = step * 40
+        vga.vsync()
+        ry = 19
+        while ry < 174:
+            row_off = ry * 320 + x0
+            mem.copy_far(0xA000, row_off, 0x8000, row_off, 40)
+            ry = ry + 1
+        step = step + 1
+
+
+def go_to_slide(target: int, mx: int, my: int):
+    global cur_slide
+    if target < 0 or target >= slide_count or target == cur_slide:
+        return
+    cur_slide = target
+    render_slide_stage()
+    transition_wipe()
+    mouse.draw(mx, my)
+
+
+def main():
+    global active_path
+
+    load_sys_theme()
+    arg = sys_get_arg()
+    if arg != "":
+        active_path = arg
+
+    if load_sld_file(active_path) == 0:
+        if active_path != "/DOC/INTRO.SLD" and load_sld_file("/DOC/INTRO.SLD") == 1:
+            active_path = "/DOC/INTRO.SLD"
+        else:
+            seed_fallback_deck()
+
+    vga.init(0x13)
+    vga.use_buffer()
+    mouse.init()
+
+    mx = mouse.x()
+    my = mouse.y()
+    prev_btn = mouse.click()
+
+    render_slide_stage()
+    mouse.draw(mx, my)
+
+    running = 1
+    while running == 1:
+        mouse.update()
+        mx = mouse.x()
+        my = mouse.y()
+        btn = mouse.click()
+        just_clicked = 0
+        if btn == 1 and prev_btn == 0:
+            just_clicked = 1
+        prev_btn = btn
+
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            if k == keyb.ESC or ka == 27:
+                running = 0
+            elif k == keyb.RIGHT or k == keyb.DOWN or k == keyb.SPACE or ka == 32 or k == keyb.ENTER or ka == 13 or k == keyb.PAGE_DOWN:
+                go_to_slide(cur_slide + 1, mx, my)
+            elif k == keyb.LEFT or k == keyb.UP or k == keyb.BACKSPACE or ka == 8 or k == keyb.PAGE_UP:
+                go_to_slide(cur_slide - 1, mx, my)
+            elif k == keyb.HOME:
+                go_to_slide(0, mx, my)
+            elif k == keyb.END:
+                go_to_slide(slide_count - 1, mx, my)
+
+        if just_clicked == 1:
+            if (mx >= 302 and mx < 314 and my >= 5 and my < 15) or (mx >= 270 and mx < 312 and my >= 178 and my < 192):
+                running = 0
+            elif mx >= 8 and mx < 56 and my >= 178 and my < 192:
+                go_to_slide(cur_slide - 1, mx, my)
+            elif mx >= 58 and mx < 106 and my >= 178 and my < 192:
+                go_to_slide(cur_slide + 1, mx, my)
+            elif mx >= 8 and mx < 312 and my >= 19 and my < 173:
+                if mx < 100:
+                    go_to_slide(cur_slide - 1, mx, my)
+                else:
+                    go_to_slide(cur_slide + 1, mx, my)
+
+        cpu.idle()
+
+    while mouse.click() == 1:
+        mouse.update()
+    mouse.shutdown()
+    vga.reset()
+
+
+main()

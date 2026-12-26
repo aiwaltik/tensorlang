@@ -1,0 +1,19 @@
+import cpu
+import boot
+import bios
+
+kernel_seg = 0x2000
+
+boot.begin(0x7C00)
+
+bios.set_mode(0x03)
+bios.println("[Tiger OS] Bootloader started...", 0x0E)
+
+err = boot.load(16, 1, kernel_seg)
+if err != 0:
+    bios.println("Disk read error!", 0x0C)
+    cpu.cli()
+    cpu.hlt()
+
+boot.exec(kernel_seg)
+boot.end()

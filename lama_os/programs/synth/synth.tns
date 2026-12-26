@@ -1,0 +1,965 @@
+# ==============================================================================
+# LamaSynth v5.0 - PC Speaker (PIT Ch.2) Synthesizer & MML Sequencer
+# Parses real MML: T<bpm>, O<oct>, L<len>, <, >, C..B (#/+/-), R, '.' dotted
+# Accurate kticks() (18.2 Hz) non-blocking playback + Live Z..M / Q..U Piano,
+# Octave / Waveform-Gate (SQR/STC/LEG) / Mute indicators, clean MML truncation,
+# and guaranteed PIT Ch.2 + Port 0x61 silence on ESC / window exit!
+# ==============================================================================
+
+import vga
+import color
+import mouse
+import keyb
+import cpu
+import mem
+import irq
+from api.sys_api import kticks, sys_get_arg
+from api.fs_api import fs_exists, fs_open, fs_read_fd, fs_write_fd, fs_close, fs_mkdir
+
+DEFAULT_MML = "T128 O4 E4 E4 F4 G4 G4 F4 E4 D4 C4 C4 D4 E4 E4. D8 D2 R8 E4 E4 F4 G4 G4 F4 E4 D4 C4 C4 D4 E4 D4. C8 C2"
+ARPEG_MML = "T150 O3 L8 C E G > C E G > C4 < G E C < G E C2"
+
+NOTE_NAMES = "C C#D D#E F F#G G#A A#B "
+
+# .bss zero-disk buffers
+mml_buf = mem.buffer(512)
+div_o4_tbl = mem.buffer(24)
+hz_o4_tbl = mem.buffer(24)
+white_semi_tbl = mem.buffer(8)
+line_buf = mem.buffer(44)
+disp_buf = mem.buffer(24)
+num_tmp = mem.buffer(10)
+
+bg_col = 3
+win_col = 7
+acc_col = 1
+
+mml_len = 0
+edit_mode = 0
+
+# Sequencer state
+seq_playing = 0
+seq_pos = 0
+seq_bpm = 120
+seq_oct = 4
+seq_def_len = 4
+seq_start_tick = 0
+seq_dur_ticks = 0
+seq_gate_ticks = 0
+seq_gate_closed = 0
+
+# Synth articulation/waveform gate (0=SQR normal, 1=STC staccato, 2=LEG legato) & mute
+wave_mode = 0
+local_mute = 0
+
+# Live note state (for Piano + Sequencer visualizer)
+active_semi = -1
+active_oct = 4
+active_hz = 0
+live_note_until = 0
+live_base_oct = 4
+
+active_path = "/HOME/ODE_JOY.MML"
+status_msg = "Ready"
+
+
+def init_pitch_tables():
+    ds = cpu.ds()
+    # Exact PIT 1,193,180 Hz divisors for Octave 4 (C4..B4)
+    mem.write16(ds, div_o4_tbl + 0, 4560)
+    mem.write16(ds, div_o4_tbl + 2, 4304)
+    mem.write16(ds, div_o4_tbl + 4, 4063)
+    mem.write16(ds, div_o4_tbl + 6, 3835)
+    mem.write16(ds, div_o4_tbl + 8, 3620)
+    mem.write16(ds, div_o4_tbl + 10, 3417)
+    mem.write16(ds, div_o4_tbl + 12, 3225)
+    mem.write16(ds, div_o4_tbl + 14, 3044)
+    mem.write16(ds, div_o4_tbl + 16, 2873)
+    mem.write16(ds, div_o4_tbl + 18, 2712)
+    mem.write16(ds, div_o4_tbl + 20, 2560)
+    mem.write16(ds, div_o4_tbl + 22, 2416)
+
+    # Display frequencies in Hz for Octave 4
+    mem.write16(ds, hz_o4_tbl + 0, 262)
+    mem.write16(ds, hz_o4_tbl + 2, 277)
+    mem.write16(ds, hz_o4_tbl + 4, 294)
+    mem.write16(ds, hz_o4_tbl + 6, 311)
+    mem.write16(ds, hz_o4_tbl + 8, 330)
+    mem.write16(ds, hz_o4_tbl + 10, 349)
+    mem.write16(ds, hz_o4_tbl + 12, 370)
+    mem.write16(ds, hz_o4_tbl + 14, 392)
+    mem.write16(ds, hz_o4_tbl + 16, 415)
+    mem.write16(ds, hz_o4_tbl + 18, 440)
+    mem.write16(ds, hz_o4_tbl + 20, 466)
+    mem.write16(ds, hz_o4_tbl + 22, 494)
+
+    # White keys C D E F G A B -> semitones 0, 2, 4, 5, 7, 9, 11
+    mem.write8(ds, white_semi_tbl + 0, 0)
+    mem.write8(ds, white_semi_tbl + 1, 2)
+    mem.write8(ds, white_semi_tbl + 2, 4)
+    mem.write8(ds, white_semi_tbl + 3, 5)
+    mem.write8(ds, white_semi_tbl + 4, 7)
+    mem.write8(ds, white_semi_tbl + 5, 9)
+    mem.write8(ds, white_semi_tbl + 6, 11)
+
+
+def load_sys_theme():
+    global bg_col, win_col, acc_col
+    if mem.read16(0x0800, 0x001E) == 1:
+        packed = irq.int86(0x81, 4, 0, 0, 0)
+        if packed != 0xFFFF:
+            bg_col = packed & 0xFF
+            win_col = cpu.shr(packed, 8) & 0xFF
+            acc_col = irq.bx() & 0xFF
+
+
+def ui_box(x: int, y: int, w: int, h: int, bg: int, sunken: int):
+    vga.fill_rect(x, y, w, h, bg)
+    tl = color.WHITE
+    br = color.DARK_GRAY
+    if sunken == 1:
+        tl = color.DARK_GRAY
+        br = color.WHITE
+    vga.hline(x, y, w, tl)
+    vga.vline(x, y, h, tl)
+    vga.hline(x, y + h - 1, w, br)
+    vga.vline(x + w - 1, y, h, br)
+
+
+def ui_btn(x: int, y: int, w: int, h: int, lbl: str, tx: int):
+    ui_box(x, y, w, h, win_col, 0)
+    ty = y + ((h - 8) // 2)
+    vga.draw_text(x + tx, ty, lbl, color.BLACK)
+
+
+def fmt_int_buf(val: int, dst_off: int):
+    ds = cpu.ds()
+    mem.fill(ds, dst_off, 0, 8)
+    if val <= 0:
+        mem.write8(ds, dst_off, 48)
+        return
+    v = val
+    n = 0
+    while v > 0 and n < 6:
+        mem.write8(ds, num_tmp + n, 48 + (v % 10))
+        v = v // 10
+        n = n + 1
+    pos = 0
+    while n > 0:
+        n = n - 1
+        mem.write8(ds, dst_off + pos, mem.read8(ds, num_tmp + n))
+        pos = pos + 1
+
+
+# ==============================================================================
+# Hardware PC Speaker PIT Channel 2 Driver (Ports 0x43, 0x42, 0x61)
+# ==============================================================================
+
+def is_muted() -> int:
+    if local_mute == 1:
+        return 1
+    if irq.syscall(27, 0, 0, 2) == 1:
+        return 1
+    return 0
+
+
+def speaker_off():
+    # Disconnect speaker data + PIT Ch.2 gate first
+    tmp = cpu.inb(0x61)
+    cpu.outb(0x61, tmp & 0xFC)
+
+
+def hard_silence_speaker():
+    # Guaranteed exit silence: disable Port 0x61 gate/speaker AND park PIT Ch.2
+    speaker_off()
+    cpu.outb(0x43, 0xB0)
+    cpu.outb(0x42, 0x00)
+    cpu.outb(0x42, 0x00)
+    speaker_off()
+
+
+def speaker_note_on(oct: int, semi: int):
+    global active_semi, active_oct, active_hz
+    o = oct
+    s = semi
+    while s < 0:
+        s = s + 12
+        o = o - 1
+    while s >= 12:
+        s = s - 12
+        o = o + 1
+    if o < 1:
+        o = 1
+    if o > 7:
+        o = 7
+
+    ds = cpu.ds()
+    div = mem.read16(ds, div_o4_tbl + s * 2)
+    hz = mem.read16(ds, hz_o4_tbl + s * 2)
+    if o < 4:
+        sh = 4 - o
+        div = cpu.shl(div, sh)
+        hz = cpu.shr(hz, sh)
+    elif o > 4:
+        sh = o - 4
+        div = cpu.shr(div, sh)
+        hz = cpu.shl(hz, sh)
+
+    active_semi = s
+    active_oct = o
+    active_hz = hz
+
+    if is_muted() == 1:
+        speaker_off()
+        return
+
+    cpu.outb(0x43, 0xB6)
+    cpu.outb(0x42, div & 0xFF)
+    cpu.outb(0x42, cpu.shr(div, 8) & 0xFF)
+    tmp = cpu.inb(0x61)
+    if (tmp & 3) != 3:
+        cpu.outb(0x61, tmp | 3)
+
+
+def stop_all_audio():
+    global seq_playing, seq_gate_closed, active_semi, active_hz, live_note_until
+    seq_playing = 0
+    seq_gate_closed = 1
+    active_semi = -1
+    active_hz = 0
+    live_note_until = 0
+    speaker_off()
+
+
+# ==============================================================================
+# Real MML Parser & PIT kticks() (18.2 Hz) Sequencer
+# ==============================================================================
+
+def to_upper(ch: int) -> int:
+    if ch >= 97 and ch <= 122:
+        return ch - 32
+    return ch
+
+
+def mml_read_uint(def_val: int) -> int:
+    global seq_pos
+    ds = cpu.ds()
+    digits = 0
+    val = 0
+    while seq_pos < mml_len:
+        b = mem.read8(ds, mml_buf + seq_pos)
+        if b >= 48 and b <= 57:
+            val = val * 10 + (b - 48)
+            digits = digits + 1
+            seq_pos = seq_pos + 1
+        else:
+            break
+    if digits == 0:
+        return def_val
+    return val
+
+
+def calc_note_ticks(denom: int, dotted: int) -> int:
+    d = denom
+    if d < 1:
+        d = 1
+    if d > 64:
+        d = 64
+    whole = 4368 // seq_bpm
+    if whole < 4:
+        whole = 4
+    ticks = (whole + (d // 2)) // d
+    if dotted == 1:
+        ticks = ticks + (ticks // 2)
+    if ticks < 1:
+        ticks = 1
+    return ticks
+
+
+def calc_gate_ticks(dur_ticks: int) -> int:
+    if wave_mode == 2:
+        return dur_ticks
+    if wave_mode == 1:
+        gt = dur_ticks // 2
+        if gt < 1:
+            gt = 1
+        return gt
+    if dur_ticks >= 3:
+        return dur_ticks - 1
+    return dur_ticks
+
+
+def seq_advance_next_event() -> int:
+    global seq_pos, seq_bpm, seq_oct, seq_def_len
+    global seq_start_tick, seq_dur_ticks, seq_gate_ticks, seq_gate_closed
+    global active_semi, active_hz
+
+    ds = cpu.ds()
+    while seq_pos < mml_len:
+        ch = to_upper(mem.read8(ds, mml_buf + seq_pos))
+        seq_pos = seq_pos + 1
+
+        if ch <= 32 or ch == 44 or ch == 59:
+            continue
+
+        if ch == 84:
+            bpm = mml_read_uint(120)
+            if bpm < 32:
+                bpm = 32
+            if bpm > 255:
+                bpm = 255
+            seq_bpm = bpm
+        elif ch == 79:
+            oc = mml_read_uint(4)
+            if oc < 1:
+                oc = 1
+            if oc > 7:
+                oc = 7
+            seq_oct = oc
+        elif ch == 76:
+            ln = mml_read_uint(4)
+            if ln < 1:
+                ln = 1
+            if ln > 64:
+                ln = 64
+            seq_def_len = ln
+        elif ch == 60:
+            if seq_oct > 1:
+                seq_oct = seq_oct - 1
+        elif ch == 62:
+            if seq_oct < 7:
+                seq_oct = seq_oct + 1
+        elif ch == 82 or ch == 80:
+            rlen = mml_read_uint(seq_def_len)
+            dot = 0
+            while seq_pos < mml_len and mem.read8(ds, mml_buf + seq_pos) == 46:
+                dot = 1
+                seq_pos = seq_pos + 1
+            speaker_off()
+            active_semi = -1
+            active_hz = 0
+            seq_dur_ticks = calc_note_ticks(rlen, dot)
+            seq_gate_ticks = seq_dur_ticks
+            seq_gate_closed = 1
+            seq_start_tick = kticks()
+            return 1
+        elif ch >= 65 and ch <= 71:
+            semi = 0
+            if ch == 67:
+                semi = 0
+            elif ch == 68:
+                semi = 2
+            elif ch == 69:
+                semi = 4
+            elif ch == 70:
+                semi = 5
+            elif ch == 71:
+                semi = 7
+            elif ch == 65:
+                semi = 9
+            elif ch == 66:
+                semi = 11
+
+            if seq_pos < mml_len:
+                acc = mem.read8(ds, mml_buf + seq_pos)
+                if acc == 35 or acc == 43:
+                    semi = semi + 1
+                    seq_pos = seq_pos + 1
+                elif acc == 45:
+                    semi = semi - 1
+                    seq_pos = seq_pos + 1
+
+            nlen = mml_read_uint(seq_def_len)
+            dot = 0
+            while seq_pos < mml_len and mem.read8(ds, mml_buf + seq_pos) == 46:
+                dot = 1
+                seq_pos = seq_pos + 1
+
+            speaker_note_on(seq_oct, semi)
+            seq_dur_ticks = calc_note_ticks(nlen, dot)
+            seq_gate_ticks = calc_gate_ticks(seq_dur_ticks)
+            seq_gate_closed = 0
+            seq_start_tick = kticks()
+            return 1
+
+    return 0
+
+
+def start_mml_playback():
+    global seq_playing, seq_pos, seq_bpm, seq_oct, seq_def_len, live_note_until
+    live_note_until = 0
+    seq_pos = 0
+    seq_bpm = 120
+    seq_oct = 4
+    seq_def_len = 4
+    if seq_advance_next_event() == 1:
+        seq_playing = 1
+    else:
+        stop_all_audio()
+
+
+# ==============================================================================
+# .MML File Load & Save (/HOME/ODE_JOY.MML)
+# ==============================================================================
+
+def set_mml_from_addr(src_off: int):
+    global mml_len
+    ds = cpu.ds()
+    mem.fill(ds, mml_buf, 0, 512)
+    mml_len = mem.str_len(ds, src_off, 496)
+    mem.copy(ds, mml_buf, ds, src_off, mml_len)
+
+
+def load_mml_file(path: str) -> int:
+    global mml_len
+    if fs_exists(path) == 0:
+        return 0
+    fd = fs_open(path, 0)
+    if fd == 0xFFFF:
+        return 0
+    ds = cpu.ds()
+    mem.fill(ds, mml_buf, 0, 512)
+    n = fs_read_fd(fd, mml_buf, 496)
+    fs_close(fd)
+    if n == 0 or n == 0xFFFF:
+        return 0
+    k = 0
+    out = 0
+    while k < n:
+        b = mem.read8(ds, mml_buf + k)
+        if b == 10 or b == 13 or b == 9:
+            b = 32
+        if b >= 32 and b <= 126:
+            mem.write8(ds, mml_buf + out, b)
+            out = out + 1
+        k = k + 1
+    mem.write8(ds, mml_buf + out, 0)
+    mml_len = out
+    return 1
+
+
+def save_mml_file(path: str) -> int:
+    fd = fs_open(path, 1)
+    if fd == 0xFFFF:
+        fs_mkdir("/HOME")
+        fd = fs_open(path, 1)
+        if fd == 0xFFFF:
+            return 0
+    ds = cpu.ds()
+    mem.write8(ds, mml_buf + mml_len, 10)
+    w = fs_write_fd(fd, mml_buf, mml_len + 1)
+    mem.write8(ds, mml_buf + mml_len, 0)
+    fs_close(fd)
+    if w == 0xFFFF:
+        return 0
+    return 1
+
+
+# ==============================================================================
+# Live Keyboard Piano Mapping (Z..M lower octave, Q..U upper octave)
+# ==============================================================================
+
+def map_piano_key(ch: int) -> int:
+    u = to_upper(ch)
+    if u == 90:
+        return 0
+    if u == 83:
+        return 1
+    if u == 88:
+        return 2
+    if u == 68:
+        return 3
+    if u == 67:
+        return 4
+    if u == 86:
+        return 5
+    if u == 71:
+        return 6
+    if u == 66:
+        return 7
+    if u == 72:
+        return 8
+    if u == 78:
+        return 9
+    if u == 74:
+        return 10
+    if u == 77:
+        return 11
+
+    if u == 81:
+        return 16 + 0
+    if ch == 50:
+        return 16 + 1
+    if u == 87:
+        return 16 + 2
+    if ch == 51:
+        return 16 + 3
+    if u == 69:
+        return 16 + 4
+    if u == 82:
+        return 16 + 5
+    if ch == 53:
+        return 16 + 6
+    if u == 84:
+        return 16 + 7
+    if ch == 54:
+        return 16 + 8
+    if u == 89:
+        return 16 + 9
+    if ch == 55:
+        return 16 + 10
+    if u == 85:
+        return 16 + 11
+    if u == 73:
+        return 32 + 0
+    return -1
+
+
+# ==============================================================================
+# Mode 0x13 Synthesizer UI: Telemetry + 2-Octave Piano + Truncated MML Editor
+# ==============================================================================
+
+def render_synth():
+    ds = cpu.ds()
+    vga.fill_rect(0, 0, 320, 200, bg_col)
+    ui_box(2, 2, 316, 196, win_col, 0)
+    vga.fill_rect(4, 4, 312, 12, acc_col)
+    vga.draw_text(8, 6, "LamaSynth v5.0 - PIT MML", color.WHITE)
+    ui_box(303, 5, 11, 10, win_col, 0)
+    vga.draw_text(305, 6, "X", color.BLACK)
+
+    # Top Telemetry & Indicators Box (x=8, y=19, w=150, h=22)
+    ui_box(8, 19, 150, 22, color.BLACK, 1)
+    vga.fill_rect(9, 20, 148, 20, color.BLACK)
+
+    # Row 1 (y=21): Active Note + Hz + Tempo
+    if active_semi >= 0:
+        mem.fill(ds, disp_buf, 0, 12)
+        nsrc = mem.addr(NOTE_NAMES) + active_semi * 2
+        mem.write8(ds, disp_buf, mem.read8(ds, nsrc))
+        b2 = mem.read8(ds, nsrc + 1)
+        p = 1
+        if b2 != 32:
+            mem.write8(ds, disp_buf + 1, b2)
+            p = 2
+        mem.write8(ds, disp_buf + p, 48 + active_oct)
+        vga.draw_text(12, 21, mem.read_str(ds, disp_buf, 4), color.YELLOW)
+
+        fmt_int_buf(active_hz, disp_buf)
+        vga.draw_text(48, 21, mem.read_str(ds, disp_buf, 5), color.LIGHT_GREEN)
+        vga.draw_text(88, 21, "Hz", color.LIGHT_CYAN)
+    else:
+        vga.draw_text(12, 21, "---  Rest", color.DARK_GRAY)
+
+    vga.draw_text(114, 21, "T", color.LIGHT_GRAY)
+    fmt_int_buf(seq_bpm, disp_buf)
+    vga.draw_text(122, 21, mem.read_str(ds, disp_buf, 3), color.WHITE)
+
+    # Row 2 (y=31): Octave + Waveform/Gate + Mute Indicator
+    mem.fill(ds, disp_buf, 0, 8)
+    mem.write8(ds, disp_buf, 79)
+    mem.write8(ds, disp_buf + 1, 48 + live_base_oct)
+    mem.write8(ds, disp_buf + 2, 45)
+    mem.write8(ds, disp_buf + 3, 48 + live_base_oct + 1)
+    vga.draw_text(12, 31, mem.read_str(ds, disp_buf, 4), color.LIGHT_CYAN)
+
+    if wave_mode == 0:
+        vga.draw_text(58, 31, "SQR", color.LIGHT_MAGENTA)
+    elif wave_mode == 1:
+        vga.draw_text(58, 31, "STC", color.YELLOW)
+    else:
+        vga.draw_text(58, 31, "LEG", color.LIGHT_BLUE)
+
+    if is_muted() == 1:
+        vga.draw_text(102, 31, "MUTE", color.LIGHT_RED)
+    else:
+        vga.draw_text(102, 31, "SND", color.LIGHT_GREEN)
+
+    # Transport Buttons (y=19..40)
+    ui_btn(161, 19, 38, 22, "Play", 3)
+    ui_btn(201, 19, 38, 22, "Stop", 3)
+    ui_btn(241, 19, 34, 22, "Ode", 5)
+    ui_btn(277, 19, 35, 22, "Arp", 5)
+
+    # Fold active octave into visible 2-octave keyboard range so every note highlights
+    vis_oct = active_oct
+    if active_semi >= 0:
+        if vis_oct < live_base_oct:
+            vis_oct = live_base_oct
+        elif vis_oct > live_base_oct + 1:
+            vis_oct = live_base_oct + 1
+
+    # Interactive 2-Octave Piano Keyboard (14 white keys + 10 black keys)
+    ui_box(8, 44, 304, 56, color.DARK_GRAY, 1)
+    wk = 0
+    while wk < 14:
+        kx = 13 + wk * 21
+        koct = live_base_oct + (wk // 7)
+        wsemi = mem.read8(ds, white_semi_tbl + (wk % 7))
+        kcol = color.WHITE
+        if active_semi == wsemi and vis_oct == koct:
+            kcol = color.YELLOW
+        vga.fill_rect(kx, 47, 20, 50, kcol)
+        vga.rect(kx, 47, 20, 50, color.BLACK)
+        if (wk % 7) == 0:
+            mem.write8(ds, disp_buf, 67)
+            mem.write8(ds, disp_buf + 1, 48 + koct)
+            mem.write8(ds, disp_buf + 2, 0)
+            vga.draw_text(kx + 2, 87, mem.read_str(ds, disp_buf, 2), color.DARK_GRAY)
+        wk = wk + 1
+
+    # Black keys over C#, D#, F#, G#, A# in each octave
+    wk = 0
+    while wk < 14:
+        mod7 = wk % 7
+        if mod7 != 2 and mod7 != 6:
+            bx = 27 + wk * 21
+            koct = live_base_oct + (wk // 7)
+            bsemi = mem.read8(ds, white_semi_tbl + mod7) + 1
+            bcol = color.BLACK
+            if active_semi == bsemi and vis_oct == koct:
+                bcol = color.LIGHT_RED
+            vga.fill_rect(bx, 47, 13, 31, bcol)
+            vga.rect(bx, 47, 13, 31, color.DARK_GRAY)
+        wk = wk + 1
+
+    # MML Editor Box (4 wrapped lines x 36 chars, strictly clipped inside w=304)
+    ui_box(8, 104, 304, 68, color.WHITE, 1)
+    vga.fill_rect(9, 105, 302, 66, color.WHITE)
+    if edit_mode == 1:
+        vga.rect(8, 104, 304, 68, color.BLUE)
+        vga.draw_text(12, 107, "MML EDIT (Tab:Piano Ent:Play):", color.BLUE)
+    else:
+        vga.draw_text(12, 107, "MML SCORE (Click/Tab to edit):", color.DARK_GRAY)
+
+    # Compute 36-char row window so long MML (>144 chars) scrolls/truncates cleanly!
+    view_start = 0
+    if edit_mode == 1:
+        total_rows = mml_len // 36
+        if total_rows >= 4:
+            view_start = (total_rows - 3) * 36
+    elif seq_playing == 1 and seq_pos >= 144:
+        p_row = seq_pos // 36
+        if p_row >= 4:
+            view_start = (p_row - 3) * 36
+
+    if mml_len > view_start + 144:
+        vga.draw_text(288, 107, ">>", color.RED)
+    elif view_start > 0:
+        vga.draw_text(288, 107, "<<", color.BLUE)
+
+    row = 0
+    idx = view_start
+    while row < 4 and idx < mml_len:
+        chunk = mml_len - idx
+        if chunk > 36:
+            chunk = 36
+        mem.fill(ds, line_buf, 0, 40)
+        mem.copy(ds, line_buf, ds, mml_buf + idx, chunk)
+        vga.draw_text(12, 120 + row * 12, mem.read_str(ds, line_buf, 36), color.BLACK)
+        idx = idx + chunk
+        row = row + 1
+
+    if edit_mode == 1:
+        rel_pos = mml_len - view_start
+        erow = rel_pos // 36
+        ecol = rel_pos % 36
+        if erow >= 0 and erow < 4 and ecol < 36:
+            vga.fill_rect(12 + ecol * 8, 129 + erow * 12, 7, 2, color.LIGHT_RED)
+
+    # Bottom Controls & Zero-Smear Truncated Status (y=176..191)
+    ui_btn(8, 176, 38, 16, "Save", 3)
+    ui_btn(48, 176, 38, 16, "Load", 3)
+    ui_btn(88, 176, 22, 16, "O-", 3)
+    ui_btn(112, 176, 22, 16, "O+", 3)
+    ui_btn(136, 176, 30, 16, "Wav", 3)
+    ui_btn(168, 176, 30, 16, "Mut", 3)
+    ui_btn(274, 176, 38, 16, "Exit", 3)
+
+    ui_box(200, 176, 72, 16, color.BLACK, 1)
+    vga.fill_rect(201, 177, 70, 14, color.BLACK)
+    mem.fill(ds, disp_buf, 0, 12)
+    mem.copy_str(ds, disp_buf, ds, mem.addr(status_msg), 8)
+    vga.draw_text(204, 180, mem.read_str(ds, disp_buf, 8), color.LIGHT_GREEN)
+
+
+def hit_piano_note(mx: int, my: int) -> int:
+    ds = cpu.ds()
+    if my >= 47 and my <= 78:
+        wk = 0
+        while wk < 14:
+            mod7 = wk % 7
+            if mod7 != 2 and mod7 != 6:
+                bx = 27 + wk * 21
+                if mx >= bx and mx <= bx + 13:
+                    koct = live_base_oct + (wk // 7)
+                    bsemi = mem.read8(ds, white_semi_tbl + mod7) + 1
+                    return koct * 16 + bsemi
+            wk = wk + 1
+    if my >= 47 and my <= 97 and mx >= 13 and mx < 307:
+        wk = (mx - 13) // 21
+        if wk >= 0 and wk < 14:
+            koct = live_base_oct + (wk // 7)
+            wsemi = mem.read8(ds, white_semi_tbl + (wk % 7))
+            return koct * 16 + wsemi
+    return -1
+
+
+def do_save_mml():
+    global status_msg
+    if save_mml_file("/HOME/ODE_JOY.MML") == 1:
+        if active_path != "/HOME/ODE_JOY.MML":
+            save_mml_file(active_path)
+        status_msg = "Saved!"
+    else:
+        status_msg = "SaveErr"
+
+
+def cycle_wave_mode():
+    global wave_mode, status_msg
+    wave_mode = wave_mode + 1
+    if wave_mode > 2:
+        wave_mode = 0
+    if wave_mode == 0:
+        status_msg = "Wav:SQR"
+    elif wave_mode == 1:
+        status_msg = "Wav:STC"
+    else:
+        status_msg = "Wav:LEG"
+
+
+def toggle_mute():
+    global local_mute, status_msg
+    local_mute = 1 - local_mute
+    if local_mute == 1:
+        speaker_off()
+        status_msg = "Muted"
+    else:
+        status_msg = "SoundOn"
+
+
+def main():
+    global mml_len, edit_mode, seq_playing, seq_gate_closed
+    global active_semi, active_hz, live_note_until, live_base_oct, active_path, status_msg
+
+    init_pitch_tables()
+    load_sys_theme()
+    arg = sys_get_arg()
+    if arg != "":
+        active_path = arg
+
+    if load_mml_file(active_path) == 1:
+        status_msg = "Loaded"
+    elif active_path != "/HOME/ODE_JOY.MML" and load_mml_file("/HOME/ODE_JOY.MML") == 1:
+        active_path = "/HOME/ODE_JOY.MML"
+        status_msg = "ODE_JOY"
+    else:
+        set_mml_from_addr(mem.addr("T128 O4 E4 E4 F4 G4 G4 F4 E4 D4 C4 C4 D4 E4 E4. D8 D2 R8 E4 E4 F4 G4 G4 F4 E4 D4 C4 C4 D4 E4 D4. C8 C2"))
+        status_msg = "Ready"
+
+    vga.init(0x13)
+    vga.use_buffer()
+    mouse.init()
+
+    mx = mouse.x()
+    my = mouse.y()
+    prev_btn = mouse.click()
+    mouse_piano_held = 0
+    ds = cpu.ds()
+
+    render_synth()
+    mouse.draw(mx, my)
+
+    running = 1
+    while running == 1:
+        need_redraw = 0
+
+        mouse.update()
+        mx = mouse.x()
+        my = mouse.y()
+        btn = mouse.click()
+        just_pressed = 0
+        if btn == 1 and prev_btn == 0:
+            just_pressed = 1
+        if btn == 0 and mouse_piano_held == 1:
+            mouse_piano_held = 0
+            if seq_playing == 0:
+                stop_all_audio()
+                need_redraw = 1
+        prev_btn = btn
+
+        # PIT-paced non-blocking MML sequencer tick check
+        now_t = kticks()
+        if seq_playing == 1:
+            elapsed = (now_t - seq_start_tick) & 0xFFFF
+            if seq_gate_closed == 0 and elapsed >= seq_gate_ticks:
+                speaker_off()
+                seq_gate_closed = 1
+            if elapsed >= seq_dur_ticks:
+                if seq_advance_next_event() == 0:
+                    stop_all_audio()
+                    status_msg = "Done"
+                need_redraw = 1
+        elif live_note_until != 0 and mouse_piano_held == 0:
+            if ((now_t - live_note_until) & 0xFFFF) < 30000:
+                stop_all_audio()
+                need_redraw = 1
+
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            if k == keyb.ESC or ka == 27 or k == keyb.CTRL_Q:
+                # Immediate clean silence & exit so speaker NEVER stays stuck!
+                stop_all_audio()
+                running = 0
+            elif k == keyb.CTRL_S or ka == 19 or k == keyb.F2:
+                do_save_mml()
+                need_redraw = 1
+            elif k == keyb.F3:
+                cycle_wave_mode()
+                need_redraw = 1
+            elif k == keyb.F9:
+                toggle_mute()
+                need_redraw = 1
+            elif k == keyb.TAB or ka == 9:
+                edit_mode = 1 - edit_mode
+                if edit_mode == 1:
+                    stop_all_audio()
+                    status_msg = "EditMML"
+                else:
+                    status_msg = "Piano"
+                need_redraw = 1
+            elif edit_mode == 1:
+                if k == keyb.ENTER or ka == 13:
+                    edit_mode = 0
+                    start_mml_playback()
+                    status_msg = "Playing"
+                elif k == keyb.BACKSPACE or ka == 8:
+                    if mml_len > 0:
+                        mml_len = mml_len - 1
+                        mem.write8(ds, mml_buf + mml_len, 0)
+                elif k == keyb.DELETE:
+                    mml_len = 0
+                    mem.fill(ds, mml_buf, 0, 512)
+                elif ka >= 32 and ka <= 126 and mml_len < 496:
+                    mem.write8(ds, mml_buf + mml_len, ka)
+                    mml_len = mml_len + 1
+                    mem.write8(ds, mml_buf + mml_len, 0)
+                need_redraw = 1
+            else:
+                if k == keyb.SPACE or ka == 32:
+                    if seq_playing == 1:
+                        stop_all_audio()
+                        status_msg = "Stopped"
+                    else:
+                        start_mml_playback()
+                        status_msg = "Playing"
+                    need_redraw = 1
+                elif ka == 45 and live_base_oct > 1:
+                    live_base_oct = live_base_oct - 1
+                    need_redraw = 1
+                elif (ka == 43 or ka == 61) and live_base_oct < 6:
+                    live_base_oct = live_base_oct + 1
+                    need_redraw = 1
+                else:
+                    pk = map_piano_key(ka)
+                    if pk >= 0:
+                        seq_playing = 0
+                        poct = live_base_oct + (pk // 16)
+                        psemi = pk & 15
+                        speaker_note_on(poct, psemi)
+                        live_note_until = (kticks() + 5) & 0xFFFF
+                        if live_note_until == 0:
+                            live_note_until = 1
+                        need_redraw = 1
+
+        if just_pressed == 1:
+            if (mx >= 302 and mx <= 316 and my >= 4 and my <= 16) or (mx >= 274 and mx <= 312 and my >= 176 and my <= 192):
+                stop_all_audio()
+                running = 0
+            # [Play]
+            elif mx >= 161 and mx <= 199 and my >= 19 and my <= 41:
+                edit_mode = 0
+                start_mml_playback()
+                status_msg = "Playing"
+                need_redraw = 1
+            # [Stop]
+            elif mx >= 201 and mx <= 239 and my >= 19 and my <= 41:
+                stop_all_audio()
+                status_msg = "Stopped"
+                need_redraw = 1
+            # [Ode]
+            elif mx >= 241 and mx <= 275 and my >= 19 and my <= 41:
+                stop_all_audio()
+                set_mml_from_addr(mem.addr("T128 O4 E4 E4 F4 G4 G4 F4 E4 D4 C4 C4 D4 E4 E4. D8 D2 R8 E4 E4 F4 G4 G4 F4 E4 D4 C4 C4 D4 E4 D4. C8 C2"))
+                start_mml_playback()
+                status_msg = "OdeJoy"
+                need_redraw = 1
+            # [Arp]
+            elif mx >= 277 and mx <= 312 and my >= 19 and my <= 41:
+                stop_all_audio()
+                set_mml_from_addr(mem.addr(ARPEG_MML))
+                start_mml_playback()
+                status_msg = "Arpeg"
+                need_redraw = 1
+            # Piano keys click
+            elif mx >= 8 and mx <= 312 and my >= 44 and my <= 100:
+                edit_mode = 0
+                pnote = hit_piano_note(mx, my)
+                if pnote >= 0:
+                    seq_playing = 0
+                    speaker_note_on(pnote // 16, pnote & 15)
+                    mouse_piano_held = 1
+                    live_note_until = 0
+                    need_redraw = 1
+            # MML Editor box click
+            elif mx >= 8 and mx <= 312 and my >= 104 and my <= 172:
+                stop_all_audio()
+                edit_mode = 1
+                status_msg = "EditMML"
+                need_redraw = 1
+            # [Save]
+            elif mx >= 8 and mx <= 46 and my >= 176 and my <= 192:
+                do_save_mml()
+                need_redraw = 1
+            # [Load]
+            elif mx >= 48 and mx <= 86 and my >= 176 and my <= 192:
+                stop_all_audio()
+                if load_mml_file(active_path) == 1:
+                    status_msg = "Loaded"
+                else:
+                    status_msg = "No .MML"
+                need_redraw = 1
+            # [O-] / [O+]
+            elif mx >= 88 and mx <= 110 and my >= 176 and my <= 192:
+                if live_base_oct > 1:
+                    live_base_oct = live_base_oct - 1
+                    need_redraw = 1
+            elif mx >= 112 and mx <= 134 and my >= 176 and my <= 192:
+                if live_base_oct < 6:
+                    live_base_oct = live_base_oct + 1
+                    need_redraw = 1
+            # [Wav]
+            elif mx >= 136 and mx <= 166 and my >= 176 and my <= 192:
+                cycle_wave_mode()
+                need_redraw = 1
+            # [Mut]
+            elif mx >= 168 and mx <= 198 and my >= 176 and my <= 192:
+                toggle_mute()
+                need_redraw = 1
+
+        if running == 1 and need_redraw == 1:
+            render_synth()
+            mouse.draw(mx, my)
+
+        cpu.idle()
+
+    hard_silence_speaker()
+    while mouse.click() == 1:
+        mouse.update()
+    mouse.shutdown()
+    vga.reset()
+    hard_silence_speaker()
+
+
+main()

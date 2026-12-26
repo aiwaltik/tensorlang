@@ -1,0 +1,51 @@
+import cpu
+import irq
+import mem
+
+def kserial_log(msg: str):
+    return irq.syscall(6, mem.addr(msg), 0, 0)
+
+def kbeep(freq: int, dur: int):
+    return irq.syscall(7, freq, dur, 0)
+
+def sys_beep(freq: int, dur: int):
+    return irq.syscall(7, freq, dur, 0)
+
+def rtc_packed_time():
+    return irq.syscall(18, 0, 0, 0)
+
+def rtc_hours():
+    return cpu.hi(irq.syscall(18, 0, 0, 0))
+
+def rtc_minutes():
+    return cpu.lo(irq.syscall(18, 0, 0, 0))
+
+def rtc_packed_date():
+    return irq.syscall(18, 1, 0, 0)
+
+def rtc_total_ram_kb():
+    return irq.syscall(18, 2, 0, 0)
+
+def rtc_year():
+    return irq.syscall(18, 3, 0, 0)
+
+def drv_status_mask():
+    return irq.syscall(19, 0, 0, 0)
+
+def drv_net_status():
+    return irq.syscall(19, 1, 0, 0)
+
+SYS_GFX = 26
+
+def gfx_mode_info():
+    return irq.syscall(26, 0, 0, 0)
+
+def gfx_vsync_frame():
+    return irq.syscall(26, 1, 0, 0)
+
+def gfx_frame_count():
+    return irq.syscall(26, 2, 0, 0)
+
+def gfx_set_palette(idx: int, r: int, g: int, b: int):
+    packed = ((r & 0x3F) << 10) | (((g >> 1) & 0x1F) << 5) | ((b >> 1) & 0x1F)
+    return irq.syscall(26, 3, idx, packed)

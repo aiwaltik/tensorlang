@@ -1,0 +1,477 @@
+# ==============================================================================
+# LamaClock v5.0 - Live Mode 0x13 Vector Analog + Digital Clock & Stopwatch
+# Reads real CMOS RTC (syscall 18 + CMOS sec) + kticks() sub-second tracking
+# 60-position LUT vector hands (circle + vga.line), Date, Start/Lap/Reset Timer
+# ==============================================================================
+
+import vga
+import color
+import mouse
+import keyb
+import cpu
+import mem
+import irq
+from api.gfx_primitives import circle
+from api.sys_api import kticks
+
+DOW_NAMES = "MonTueWedThuFriSatSun"
+
+# .bss zero-disk lookup tables & buffers
+qsin16 = mem.buffer(18)
+lut_dx = mem.buffer(120)
+lut_dy = mem.buffer(120)
+lap_min = mem.buffer(8)
+lap_sec = mem.buffer(8)
+lap_cs = mem.buffer(8)
+disp_buf = mem.buffer(24)
+
+bg_col = 3
+win_col = 7
+acc_col = 1
+
+rtc_y = 2026
+rtc_mo = 1
+rtc_d = 1
+rtc_h = 0
+rtc_m = 0
+rtc_s = 0
+
+# Stopwatch state (1092 PIT ticks = 1 minute; zero 16-bit signed overflow!)
+sw_running = 0
+sw_mins = 0
+sw_ticks = 0
+sw_last_ktick = 0
+lap_count = 0
+
+
+def init_trig60_lut():
+    ds = cpu.ds()
+    # Exact round(128 * sin(k * 6 deg)) for k = 0..15
+    mem.write8(ds, qsin16 + 0, 0)
+    mem.write8(ds, qsin16 + 1, 13)
+    mem.write8(ds, qsin16 + 2, 27)
+    mem.write8(ds, qsin16 + 3, 40)
+    mem.write8(ds, qsin16 + 4, 52)
+    mem.write8(ds, qsin16 + 5, 64)
+    mem.write8(ds, qsin16 + 6, 75)
+    mem.write8(ds, qsin16 + 7, 86)
+    mem.write8(ds, qsin16 + 8, 95)
+    mem.write8(ds, qsin16 + 9, 104)
+    mem.write8(ds, qsin16 + 10, 111)
+    mem.write8(ds, qsin16 + 11, 117)
+    mem.write8(ds, qsin16 + 12, 122)
+    mem.write8(ds, qsin16 + 13, 125)
+    mem.write8(ds, qsin16 + 14, 127)
+    mem.write8(ds, qsin16 + 15, 128)
+
+    k = 0
+    while k < 60:
+        dx = 0
+        dy = 0
+        if k < 15:
+            dx = mem.read8(ds, qsin16 + k)
+            dy = 0 - mem.read8(ds, qsin16 + (15 - k))
+        elif k < 30:
+            dx = mem.read8(ds, qsin16 + (30 - k))
+            dy = mem.read8(ds, qsin16 + (k - 15))
+        elif k < 45:
+            dx = 0 - mem.read8(ds, qsin16 + (k - 30))
+            dy = mem.read8(ds, qsin16 + (45 - k))
+        else:
+            dx = 0 - mem.read8(ds, qsin16 + (60 - k))
+            dy = 0 - mem.read8(ds, qsin16 + (k - 45))
+        mem.write16(ds, lut_dx + k * 2, dx)
+        mem.write16(ds, lut_dy + k * 2, dy)
+        k = k + 1
+
+
+def load_sys_theme():
+    global bg_col, win_col, acc_col
+    if mem.read16(0x0800, 0x001E) == 1:
+        packed = irq.int86(0x81, 4, 0, 0, 0)
+        if packed != 0xFFFF:
+            bg_col = packed & 0xFF
+            win_col = cpu.shr(packed, 8) & 0xFF
+            acc_col = irq.bx() & 0xFF
+
+
+def ui_box(x: int, y: int, w: int, h: int, bg: int, sunken: int):
+    vga.fill_rect(x, y, w, h, bg)
+    tl = color.WHITE
+    br = color.DARK_GRAY
+    if sunken == 1:
+        tl = color.DARK_GRAY
+        br = color.WHITE
+    vga.hline(x, y, w, tl)
+    vga.vline(x, y, h, tl)
+    vga.hline(x, y + h - 1, w, br)
+    vga.vline(x + w - 1, y, h, br)
+
+
+def ui_btn(x: int, y: int, w: int, h: int, lbl: str):
+    ui_box(x, y, w, h, win_col, 0)
+    slen = mem.str_len(cpu.ds(), mem.addr(lbl), 10)
+    tx = x + ((w - slen * 8) // 2)
+    ty = y + ((h - 8) // 2)
+    vga.draw_text(tx, ty, lbl, color.BLACK)
+
+
+# ==============================================================================
+# Real CMOS RTC Reader (Syscall 18 + Direct CMOS Seconds Port 0x70/0x71)
+# ==============================================================================
+
+def read_cmos_sec() -> int:
+    # Wait briefly if RTC Update-In-Progress (Reg 0x0A bit 7)
+    guard = 0
+    while guard < 64:
+        cpu.outb(0x70, 0x0A)
+        if (cpu.inb(0x71) & 0x80) == 0:
+            break
+        guard = guard + 1
+    cpu.outb(0x70, 0x00)
+    raw_s = cpu.inb(0x71)
+    cpu.outb(0x70, 0x0B)
+    reg_b = cpu.inb(0x71)
+    if (reg_b & 0x04) == 0:
+        raw_s = (raw_s & 0x0F) + (cpu.shr(raw_s, 4) * 10)
+    if raw_s < 0 or raw_s > 59:
+        raw_s = 0
+    return raw_s
+
+
+def poll_rtc():
+    global rtc_y, rtc_mo, rtc_d, rtc_h, rtc_m, rtc_s
+    hm = irq.syscall(18, 0, 0, 0)
+    md = irq.syscall(18, 1, 0, 0)
+    yr = irq.syscall(18, 3, 0, 0)
+    rtc_h = (cpu.shr(hm, 8) & 0xFF) % 24
+    rtc_m = (hm & 0xFF) % 60
+    rtc_s = read_cmos_sec()
+    mo = cpu.shr(md, 8) & 0xFF
+    da = md & 0xFF
+    if yr < 1970 or yr > 2099:
+        yr = 2026
+    if mo < 1 or mo > 12:
+        mo = 1
+    if da < 1 or da > 31:
+        da = 1
+    rtc_y = yr
+    rtc_mo = mo
+    rtc_d = da
+
+
+def zeller_dow_mon0(year: int, month: int, day: int) -> int:
+    m = month
+    y = year
+    if m < 3:
+        m = m + 12
+        y = y - 1
+    k = y % 100
+    j = y // 100
+    h = (day + ((13 * (m + 1)) // 5) + k + (k // 4) + (j // 4) + (5 * j)) % 7
+    return (h + 5) % 7
+
+
+# ==============================================================================
+# Stopwatch Helpers (1092 PIT ticks = 60.00s)
+# ==============================================================================
+
+def sw_get_sec() -> int:
+    return (sw_ticks * 15) // 273
+
+
+def sw_get_cs() -> int:
+    rem = (sw_ticks * 15) % 273
+    return (rem * 100) // 273
+
+
+def sw_record_lap():
+    global lap_count
+    ds = cpu.ds()
+    s = sw_get_sec()
+    cs = sw_get_cs()
+    idx = lap_count
+    if idx >= 4:
+        # Scroll older laps up
+        k = 0
+        while k < 3:
+            mem.write16(ds, lap_min + k * 2, mem.read16(ds, lap_min + (k + 1) * 2))
+            mem.write8(ds, lap_sec + k, mem.read8(ds, lap_sec + k + 1))
+            mem.write8(ds, lap_cs + k, mem.read8(ds, lap_cs + k + 1))
+            k = k + 1
+        idx = 3
+    else:
+        lap_count = lap_count + 1
+    mem.write16(ds, lap_min + idx * 2, sw_mins)
+    mem.write8(ds, lap_sec + idx, s)
+    mem.write8(ds, lap_cs + idx, cs)
+
+
+def sw_reset():
+    global sw_running, sw_mins, sw_ticks, lap_count
+    sw_running = 0
+    sw_mins = 0
+    sw_ticks = 0
+    lap_count = 0
+
+
+# ==============================================================================
+# Vector Clock Face + Digital Readout + Stopwatch Renderer
+# ==============================================================================
+
+def write_dec2(off: int, val: int):
+    ds = cpu.ds()
+    mem.write8(ds, off, 48 + ((val // 10) % 10))
+    mem.write8(ds, off + 1, 48 + (val % 10))
+
+
+def write_dec4(off: int, val: int):
+    ds = cpu.ds()
+    mem.write8(ds, off, 48 + ((val // 1000) % 10))
+    mem.write8(ds, off + 1, 48 + ((val // 100) % 10))
+    mem.write8(ds, off + 2, 48 + ((val // 10) % 10))
+    mem.write8(ds, off + 3, 48 + (val % 10))
+
+
+def format_mm_ss_cs(off: int, mins: int, secs: int, cs: int):
+    ds = cpu.ds()
+    mem.fill(ds, off, 0, 12)
+    write_dec2(off, mins % 100)
+    mem.write8(ds, off + 2, 58)
+    write_dec2(off + 3, secs)
+    mem.write8(ds, off + 5, 46)
+    write_dec2(off + 6, cs)
+
+
+def lut_pt_x(cx: int, pos60: int, radius: int) -> int:
+    dx = mem.read16(cpu.ds(), lut_dx + (pos60 % 60) * 2)
+    return cx + ((dx * radius) // 128)
+
+
+def lut_pt_y(cy: int, pos60: int, radius: int) -> int:
+    dy = mem.read16(cpu.ds(), lut_dy + (pos60 % 60) * 2)
+    return cy + ((dy * radius) // 128)
+
+
+def render_clock():
+    ds = cpu.ds()
+    vga.fill_rect(0, 0, 320, 200, bg_col)
+    ui_box(2, 2, 316, 196, win_col, 0)
+    vga.fill_rect(4, 4, 312, 12, acc_col)
+    vga.draw_text(8, 6, "LamaClock v5.0 - RTC & Timer", color.WHITE)
+    ui_box(302, 5, 12, 10, win_col, 0)
+    vga.draw_text(304, 6, "X", color.BLACK)
+
+    # Left Pane: Live Vector Analog Clock (x=8..159, y=20..191; center cx=84, cy=106, r=69)
+    ui_box(8, 20, 152, 172, color.BLACK, 1)
+    vga.fill_rect(9, 21, 150, 170, color.BLACK)
+    cx = 84
+    cy = 106
+    circle(cx, cy, 69, acc_col)
+    circle(cx, cy, 67, color.LIGHT_CYAN)
+
+    # 60 minute dots & 12 major hour ticks via 60-entry LUT
+    p = 0
+    while p < 60:
+        ox = lut_pt_x(cx, p, 63)
+        oy = lut_pt_y(cy, p, 63)
+        if (p % 5) == 0:
+            ix = lut_pt_x(cx, p, 56)
+            iy = lut_pt_y(cy, p, 56)
+            vga.line(ix, iy, ox, oy, color.WHITE)
+        else:
+            vga.pixel(ox, oy, color.DARK_GRAY)
+        p = p + 1
+
+    vga.draw_text(cx - 8, cy - 52, "12", color.YELLOW)
+    vga.draw_text(cx + 45, cy - 4, "3", color.YELLOW)
+    vga.draw_text(cx - 4, cy + 45, "6", color.YELLOW)
+    vga.draw_text(cx - 52, cy - 4, "9", color.YELLOW)
+
+    # Hour hand (length 36, thickened)
+    h_pos = ((rtc_h % 12) * 5 + (rtc_m // 12)) % 60
+    hx = lut_pt_x(cx, h_pos, 36)
+    hy = lut_pt_y(cy, h_pos, 36)
+    vga.line(cx, cy, hx, hy, color.LIGHT_GREEN)
+    vga.line(cx + 1, cy, hx + 1, hy, color.LIGHT_GREEN)
+    vga.line(cx, cy + 1, hx, hy + 1, color.LIGHT_GREEN)
+
+    # Minute hand (length 50, thickened)
+    m_pos = rtc_m % 60
+    mx_p = lut_pt_x(cx, m_pos, 50)
+    my_p = lut_pt_y(cy, m_pos, 50)
+    vga.line(cx, cy, mx_p, my_p, color.WHITE)
+    vga.line(cx + 1, cy, mx_p + 1, my_p, color.WHITE)
+
+    # Second hand (length 56 + counterweight tail 12)
+    s_pos = rtc_s % 60
+    sx_p = lut_pt_x(cx, s_pos, 56)
+    sy_p = lut_pt_y(cy, s_pos, 56)
+    tx_p = lut_pt_x(cx, (s_pos + 30) % 60, 12)
+    ty_p = lut_pt_y(cy, (s_pos + 30) % 60, 12)
+    vga.line(tx_p, ty_p, sx_p, sy_p, color.LIGHT_RED)
+    circle(cx, cy, 3, color.YELLOW)
+    vga.pixel(cx, cy, color.WHITE)
+
+    # Right Top: Digital Clock & RTC Date (x=164, y=20, w=148, h=46)
+    ui_box(164, 20, 148, 46, color.BLACK, 1)
+    vga.fill_rect(166, 26, 144, 12, color.BLACK)
+    mem.fill(ds, disp_buf, 0, 12)
+    write_dec2(disp_buf, rtc_h)
+    mem.write8(ds, disp_buf + 2, 58)
+    write_dec2(disp_buf + 3, rtc_m)
+    mem.write8(ds, disp_buf + 5, 58)
+    write_dec2(disp_buf + 6, rtc_s)
+    vga.draw_text(206, 28, mem.read_str(ds, disp_buf, 8), color.LIGHT_CYAN)
+
+    vga.fill_rect(166, 44, 144, 12, color.BLACK)
+    dow = zeller_dow_mon0(rtc_y, rtc_mo, rtc_d)
+    mem.fill(ds, disp_buf, 0, 18)
+    mem.copy(ds, disp_buf, ds, mem.addr(DOW_NAMES) + dow * 3, 3)
+    mem.write8(ds, disp_buf + 3, 32)
+    write_dec4(disp_buf + 4, rtc_y)
+    mem.write8(ds, disp_buf + 8, 45)
+    write_dec2(disp_buf + 9, rtc_mo)
+    mem.write8(ds, disp_buf + 11, 45)
+    write_dec2(disp_buf + 12, rtc_d)
+    vga.draw_text(182, 46, mem.read_str(ds, disp_buf, 14), color.YELLOW)
+
+    # Right Middle: Stopwatch & Laps (x=164, y=70, w=148, h=98)
+    ui_box(164, 70, 148, 98, color.BLACK, 1)
+    vga.fill_rect(168, 74, 140, 10, color.BLACK)
+    vga.draw_text(170, 75, "STOPWATCH", color.LIGHT_GRAY)
+    if sw_running == 1:
+        vga.draw_text(272, 75, "RUN", color.LIGHT_GREEN)
+    else:
+        vga.draw_text(272, 75, "IDLE", color.DARK_GRAY)
+
+    vga.fill_rect(168, 88, 140, 12, color.BLACK)
+    format_mm_ss_cs(disp_buf, sw_mins, sw_get_sec(), sw_get_cs())
+    vga.draw_text(206, 90, mem.read_str(ds, disp_buf, 8), color.WHITE)
+    vga.hline(170, 103, 136, color.DARK_GRAY)
+
+    vga.fill_rect(168, 106, 140, 58, color.BLACK)
+    li = 0
+    while li < lap_count:
+        ly = 108 + li * 13
+        mem.fill(ds, disp_buf, 0, 6)
+        mem.write8(ds, disp_buf, 76)
+        mem.write8(ds, disp_buf + 1, 49 + li)
+        mem.write8(ds, disp_buf + 2, 58)
+        vga.draw_text(174, ly, mem.read_str(ds, disp_buf, 3), color.LIGHT_CYAN)
+        format_mm_ss_cs(disp_buf, mem.read16(ds, lap_min + li * 2), mem.read8(ds, lap_sec + li), mem.read8(ds, lap_cs + li))
+        vga.draw_text(208, ly, mem.read_str(ds, disp_buf, 8), color.LIGHT_GREEN)
+        li = li + 1
+
+    # Right Bottom: Interactive Stopwatch & Exit Buttons (y=173..191, h=19)
+    if sw_running == 1:
+        ui_btn(164, 173, 44, 19, "Stop")
+    else:
+        ui_btn(164, 173, 44, 19, "Start")
+    ui_btn(210, 173, 31, 19, "Lap")
+    ui_btn(243, 173, 31, 19, "Rst")
+    ui_btn(276, 173, 36, 19, "Exit")
+
+
+def toggle_stopwatch():
+    global sw_running, sw_last_ktick
+    if sw_running == 0:
+        sw_last_ktick = kticks()
+        sw_running = 1
+    else:
+        sw_running = 0
+
+
+def main():
+    global sw_mins, sw_ticks, sw_last_ktick
+
+    init_trig60_lut()
+    load_sys_theme()
+    poll_rtc()
+
+    vga.init(0x13)
+    vga.use_buffer()
+    mouse.init()
+
+    mx = mouse.x()
+    my = mouse.y()
+    prev_btn = mouse.click()
+
+    last_poll_tick = kticks()
+    prev_sec = rtc_s
+
+    render_clock()
+    mouse.draw(mx, my)
+
+    running = 1
+    while running == 1:
+        need_redraw = 0
+
+        mouse.update()
+        mx = mouse.x()
+        my = mouse.y()
+        btn = mouse.click()
+        just_clicked = 0
+        if btn == 1 and prev_btn == 0:
+            just_clicked = 1
+        prev_btn = btn
+
+        now_t = kticks()
+        if sw_running == 1:
+            dt = (now_t - sw_last_ktick) & 0xFFFF
+            if dt > 0:
+                sw_last_ktick = now_t
+                sw_ticks = sw_ticks + dt
+                while sw_ticks >= 1092:
+                    sw_ticks = sw_ticks - 1092
+                    sw_mins = sw_mins + 1
+                need_redraw = 1
+
+        if ((now_t - last_poll_tick) & 0xFFFF) >= 3:
+            last_poll_tick = now_t
+            poll_rtc()
+            if rtc_s != prev_sec:
+                prev_sec = rtc_s
+                need_redraw = 1
+
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            if k == keyb.ESC or ka == 27:
+                running = 0
+            elif k == keyb.SPACE or ka == 32:
+                toggle_stopwatch()
+                need_redraw = 1
+            elif ka == 108 or ka == 76:
+                sw_record_lap()
+                need_redraw = 1
+            elif ka == 114 or ka == 82:
+                sw_reset()
+                need_redraw = 1
+
+        if just_clicked == 1:
+            if (mx >= 302 and mx < 314 and my >= 5 and my < 15) or (mx >= 276 and mx < 312 and my >= 173 and my < 192):
+                running = 0
+            elif mx >= 164 and mx < 208 and my >= 173 and my < 192:
+                toggle_stopwatch()
+                need_redraw = 1
+            elif mx >= 210 and mx < 241 and my >= 173 and my < 192:
+                sw_record_lap()
+                need_redraw = 1
+            elif mx >= 243 and mx < 274 and my >= 173 and my < 192:
+                sw_reset()
+                need_redraw = 1
+
+        if running == 1 and need_redraw == 1:
+            render_clock()
+            mouse.draw(mx, my)
+
+        cpu.idle()
+
+    while mouse.click() == 1:
+        mouse.update()
+    mouse.shutdown()
+    vga.reset()
+
+
+main()

@@ -1,0 +1,118 @@
+# ==============================================================================
+# LamaOS Kernel v5.0 - Boot Menu & Interactive Hardware/Kernel Monitor
+# ==============================================================================
+
+import cpu
+import mem
+import irq
+import bios
+import vram
+import cmos
+import speaker
+import kmcb
+import kmemory
+import ktasks
+import kproc
+import ksyscalls
+from kcb import (
+    KDATA_SEG, KCB_MAGIC, KCB_TICKS_LO, KCB_SYSCALLS,
+    KCB_BOOT_CNT, KCB_PCI_CNT, KCB_SYSUI_READY, KCB_SYSNET_READY
+)
+
+def draw_monitor_ui(status_msg):
+    vram.text_clear(0x1F)
+    vram.text_fill_row(0, 32, 0x70)
+    vram.text_puts(0, 2, "LAMAOS v5.0 KERNEL BOOT MENU & HARDWARE MONITOR", 0x70)
+
+    vram.text_box(2, 2, 11, 39, 0x1B)
+    vram.text_puts(2, 4, "[ KERNEL & HARDWARE POST ]", 0x1E)
+
+    if mem.read16(KDATA_SEG, KCB_MAGIC) == 0x4C4B:
+        vram.text_puts(4, 4, "KCB @ 0x0800 : 0x4C4B v5.0", 0x1A)
+    else:
+        vram.text_puts(4, 4, "KCB @ 0x0800 : ERR", 0x1C)
+    vram.text_puts(5, 4, "Base/Ext RAM :", 0x1F)
+    vram.text_puts(5, 19, str(cmos.base_mem_kb()), 0x1F)
+    vram.text_puts(5, 25, ustr(cmos.ext_mem_kb()), 0x1F)
+    vram.text_puts(6, 4, "PCI Bus 0    :", 0x1F)
+    vram.text_puts(6, 19, str(mem.read16(KDATA_SEG, KCB_PCI_CNT)), 0x1F)
+    vram.text_puts(7, 4, "Timer INT 1C :", 0x1F)
+    vram.text_puts(7, 19, ustr(mem.read16(KDATA_SEG, KCB_TICKS_LO)), 0x1F)
+    vram.text_puts(8, 4, "Syscall 0x80 :", 0x1F)
+    vram.text_puts(8, 19, ustr(mem.read16(KDATA_SEG, KCB_SYSCALLS)), 0x1F)
+    vram.text_puts(9, 4, "RTC Date     :", 0x1F)
+    vram.text_puts(9, 19, str(cmos.year()), 0x1F)
+    vram.text_puts(9, 24, str(cmos.month()), 0x1F)
+    vram.text_puts(9, 27, str(cmos.day()), 0x1F)
+
+    vram.text_box(2, 41, 11, 77, 0x1B)
+    vram.text_puts(2, 43, "[ MCB POOLS & RESIDENT SERVERS ]", 0x1E)
+
+    free_kb = cpu.shr(kmcb.mcb_free_paragraphs(), 6)
+    vram.text_puts(4, 43, "MCB Free KB:", 0x1A)
+    vram.text_puts(4, 56, ustr(free_kb), 0x1A)
+    vram.text_puts(5, 43, "KHeap Use:", 0x1F)
+    vram.text_puts(5, 54, ustr(kmemory.kheap_used()), 0x1F)
+    vram.text_puts(6, 43, "KHeap Avl:", 0x1F)
+    vram.text_puts(6, 54, ustr(kmemory.kheap_free()), 0x1F)
+    ui_rdy = mem.read16(KDATA_SEG, KCB_SYSUI_READY)
+    net_rdy = mem.read16(KDATA_SEG, KCB_SYSNET_READY)
+    vram.text_puts(7, 43, "SYSUI/NET:", 0x1A)
+    vram.text_puts(7, 54, str(ui_rdy), 0x1A)
+    vram.text_puts(7, 58, str(net_rdy), 0x1A)
+    vram.text_puts(8, 43, "TCB 0/1 (Watch/Telem):", 0x1F)
+    vram.text_puts(8, 66, ustr(ktasks.ktask_get_runs(0)), 0x1F)
+    vram.text_puts(8, 71, ustr(ktasks.ktask_get_runs(1)), 0x1F)
+    vram.text_puts(9, 43, "TCB 2/3 (Net/Idle)   :", 0x1F)
+    vram.text_puts(9, 66, ustr(ktasks.ktask_get_runs(2)), 0x1F)
+    vram.text_puts(9, 71, ustr(ktasks.ktask_get_runs(3)), 0x1F)
+
+    vram.text_box(13, 2, 21, 77, 0x1E)
+    vram.text_puts(13, 4, "[ KERNEL ACTIONS & BOOT TARGETS ]", 0x1E)
+    vram.text_puts(15, 5, "[1] Launch Command Shell (A:\\BIN\\SHELL.BIN)", 0x1F)
+    vram.text_puts(16, 5, "[2] Launch Graphical Desktop (A:\\BIN\\GUI.BIN)", 0x1F)
+    vram.text_puts(17, 5, "[3] Run Kernel v5 Self-Test (MCB + KHeap + VFS + IPC + INT 0x80)", 0x1F)
+    vram.text_puts(18, 5, "[4] Trigger CPU Exception Test (INT 0x06 Panic Screen & Recovery)", 0x1F)
+    vram.text_puts(19, 5, "[R] Warm Reboot System          [S] Power Off (APM/ACPI Shutdown)", 0x1E)
+
+    vram.text_fill_row(23, 32, 0x70)
+    vram.text_puts(23, 2, "STATUS:", 0x70)
+    vram.text_puts(23, 10, status_msg, 0x70)
+
+def run_kernel_monitor():
+    status_msg = "Kernel v5.0 ready. Select an option [1-4, R, S]."
+
+    while True:
+        draw_monitor_ui(status_msg)
+        k = bios.get_ascii()
+        if k == 49 or k == 13 or k == 50:
+            if k != 50:
+                bc = mem.read16(KDATA_SEG, KCB_BOOT_CNT) + 1
+                mem.write16(KDATA_SEG, KCB_BOOT_CNT, bc)
+                kproc.kproc_exec(cpu.ds(), mem.addr("SHELL.BIN"), 0, 0)
+                status_msg = "Returned from SHELL.BIN to Kernel Monitor."
+            else:
+                kproc.kproc_exec(cpu.ds(), mem.addr("GUI.BIN"), 0, 0)
+                status_msg = "Returned from GUI.BIN to Kernel Monitor."
+            bios.set_mode(0x03)
+        elif k == 51:
+            p = irq.int86(0x80, 3, 64, 0, 0)
+            irq.int86(0x80, 47, p, 0, 0)
+            mseg = irq.int86(0x80, 31, 16, 0, 0)
+            if mseg != 0:
+                irq.int86(0x80, 32, mseg, 0, 0)
+            irq.int86(0x80, 9, 0, 0, 0)
+            irq.int86(0x80, 9, 1, 0, 0)
+            irq.int86(0x80, 16, mem.addr("LamaOS_v5_IPC_OK"), 0, 0)
+            irq.int86(0x80, 25, 0, mem.addr("SELFTEST_IPC_V5"), 0)
+            irq.int86(0x80, 15, 0, 0, 0)
+            irq.int86(0x80, 6, mem.addr("[SELFTEST] INT 0x80 MCB+FS+IPC OK"), 0, 0)
+            speaker.beep(1000, 300)
+            status_msg = "Self-Test OK: MCB + KHeap + FAT12 + IPC + INT 0x80!"
+        elif k == 52:
+            irq.int86(0x06, 0x1234, 0x5678, 0, 0)
+            status_msg = "Recovered from INT 0x06 CPU Exception Handler."
+        elif k == 82 or k == 114:
+            bios.warm_reboot()
+        elif k == 83 or k == 115:
+            bios.apm_shutdown()

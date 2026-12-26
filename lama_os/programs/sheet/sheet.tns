@@ -1,0 +1,924 @@
+# ==============================================================================
+# LamaSheet v5.0 - Mode 0x13 Spreadsheet & Recursive-Descent Formula Engine
+# Grid: Cols A..F (6) x Rows 1..12 (12) = 72 cells
+# Formulas: +, -, *, /, (...), cell refs (A1..F12), SUM/AVG/MIN/MAX(A1:B4),
+#           cycle detection -> ERR, real .CSV load & save (/HOME/BUDGET.CSV)
+# ==============================================================================
+
+import vga
+import color
+import mouse
+import keyb
+import cpu
+import mem
+import irq
+from api.sys_api import sys_get_arg
+from api.fs_api import fs_exists, fs_open, fs_read_fd, fs_write_fd, fs_close, fs_mkdir
+
+NUM_COLS = 6
+NUM_ROWS = 12
+NUM_CELLS = 72
+CELL_STRIDE = 32
+
+DEFAULT_CSV = "Item,Q1,Q2,Total\nKernel,120,140,=B2+C2\nDrivers,80,95,=B3+C3\nUserland,210,250,=B4+C4\nSum,=SUM(B2:B4),=SUM(C2:C4),=SUM(D2:D4)\n"
+
+# .bss zero-disk buffers
+cell_raw = mem.buffer(2304)
+cell_state = mem.buffer(72)
+cell_val = mem.buffer(144)
+io_buf = mem.buffer(2048)
+edit_buf = mem.buffer(36)
+disp_buf = mem.buffer(36)
+num_tmp = mem.buffer(16)
+
+bg_col = 3
+win_col = 7
+acc_col = 1
+
+cur_col = 0
+cur_row = 0
+editing = 0
+edit_len = 0
+active_path = "/HOME/BUDGET.CSV"
+status_msg = "Ready ^S:Save"
+
+p_base = 0
+p_pos = 0
+p_err = 0
+
+
+def load_sys_theme():
+    global bg_col, win_col, acc_col
+    if mem.read16(0x0800, 0x001E) == 1:
+        packed = irq.int86(0x81, 4, 0, 0, 0)
+        if packed != 0xFFFF:
+            bg_col = packed & 0xFF
+            win_col = cpu.shr(packed, 8) & 0xFF
+            acc_col = irq.bx() & 0xFF
+
+
+def ui_box(x: int, y: int, w: int, h: int, bg: int, sunken: int):
+    vga.fill_rect(x, y, w, h, bg)
+    tl = color.WHITE
+    br = color.DARK_GRAY
+    if sunken == 1:
+        tl = color.DARK_GRAY
+        br = color.WHITE
+    vga.hline(x, y, w, tl)
+    vga.vline(x, y, h, tl)
+    vga.hline(x, y + h - 1, w, br)
+    vga.vline(x + w - 1, y, h, br)
+
+
+def ui_btn(x: int, y: int, w: int, h: int, lbl: str):
+    ui_box(x, y, w, h, win_col, 0)
+    slen = mem.str_len(cpu.ds(), mem.addr(lbl), 10)
+    tx = x + ((w - slen * 8) // 2)
+    ty = y + ((h - 8) // 2)
+    vga.draw_text(tx, ty, lbl, color.BLACK)
+
+
+def ui_window(title: str):
+    vga.fill_rect(0, 0, 320, 200, bg_col)
+    ui_box(2, 2, 316, 196, win_col, 0)
+    vga.fill_rect(4, 4, 312, 12, acc_col)
+    vga.draw_text(8, 6, title, color.WHITE)
+    ui_box(302, 5, 12, 10, win_col, 0)
+    vga.draw_text(304, 6, "X", color.BLACK)
+
+
+def fmt_int_buf(val: int, dst_off: int, max_chars: int):
+    ds = cpu.ds()
+    mem.fill(ds, dst_off, 0, max_chars + 2)
+    if max_chars == 5 and val < -9999:
+        mem.copy_str(ds, dst_off, ds, mem.addr("#####"), 5)
+        return
+    pos = 0
+    v = val
+    if v < 0:
+        mem.write8(ds, dst_off, 45)
+        pos = 1
+        if v == -32768:
+            mem.copy_str(ds, dst_off + 1, ds, mem.addr("32768"), max_chars - 1)
+            return
+        v = 0 - v
+    if v == 0:
+        mem.write8(ds, dst_off + pos, 48)
+        return
+    n = 0
+    while v > 0 and n < 10:
+        mem.write8(ds, num_tmp + n, 48 + (v % 10))
+        v = v // 10
+        n = n + 1
+    while n > 0 and pos < max_chars:
+        n = n - 1
+        mem.write8(ds, dst_off + pos, mem.read8(ds, num_tmp + n))
+        pos = pos + 1
+
+
+def cell_off(c: int, r: int) -> int:
+    return cell_raw + ((r * NUM_COLS + c) * CELL_STRIDE)
+
+
+def clear_all_cells():
+    ds = cpu.ds()
+    mem.fill(ds, cell_raw, 0, 2304)
+    mem.fill(ds, cell_state, 0, 72)
+    mem.fill(ds, cell_val, 0, 144)
+
+
+def to_upper_ch(ch: int) -> int:
+    if ch >= 97 and ch <= 122:
+        return ch - 32
+    return ch
+
+
+def parse_plain_int(off: int) -> int:
+    ds = cpu.ds()
+    i = 0
+    while mem.read8(ds, off + i) == 32:
+        i = i + 1
+    b = mem.read8(ds, off + i)
+    if b == 0:
+        return 0x7FFF
+    neg = 0
+    if b == 45:
+        neg = 1
+        i = i + 1
+    elif b == 43:
+        i = i + 1
+    digits = 0
+    val = 0
+    while 1:
+        b = mem.read8(ds, off + i)
+        if b >= 48 and b <= 57:
+            val = val * 10 + (b - 48)
+            digits = digits + 1
+            i = i + 1
+        else:
+            break
+    while mem.read8(ds, off + i) == 32:
+        i = i + 1
+    if digits == 0 or mem.read8(ds, off + i) != 0:
+        return 0x7FFF
+    if neg == 1:
+        val = 0 - val
+    return val
+
+
+# ==============================================================================
+# Genuine Reentrant Recursive-Descent Formula Evaluator
+# States: 0=unvisited, 1=visiting (cycle!), 2=valid_num, 3=ERR, 4=text, 5=empty
+# ==============================================================================
+
+def p_skip_ws():
+    global p_pos
+    ds = cpu.ds()
+    while mem.read8(ds, p_base + p_pos) == 32:
+        p_pos = p_pos + 1
+
+
+def p_peek() -> int:
+    return mem.read8(cpu.ds(), p_base + p_pos)
+
+
+def p_parse_cell_ref() -> int:
+    global p_pos, p_err
+    p_skip_ws()
+    ds = cpu.ds()
+    col_ch = to_upper_ch(mem.read8(ds, p_base + p_pos))
+    if col_ch < 65 or col_ch > 70:
+        p_err = 1
+        return -1
+    c_idx = col_ch - 65
+    p_pos = p_pos + 1
+    row_num = 0
+    digits = 0
+    while 1:
+        b = mem.read8(ds, p_base + p_pos)
+        if b >= 48 and b <= 57:
+            row_num = row_num * 10 + (b - 48)
+            digits = digits + 1
+            p_pos = p_pos + 1
+        else:
+            break
+    if digits == 0 or row_num < 1 or row_num > NUM_ROWS:
+        p_err = 1
+        return -1
+    return (row_num - 1) * NUM_COLS + c_idx
+
+
+def eval_range_fn(fn_id: int, depth: int) -> int:
+    global p_pos, p_err
+    # fn_id: 1=SUM, 2=AVG, 3=MIN, 4=MAX
+    p_skip_ws()
+    if p_peek() != 40:
+        p_err = 1
+        return 0
+    p_pos = p_pos + 1
+    idx1 = p_parse_cell_ref()
+    if p_err == 1 or idx1 < 0:
+        return 0
+    p_skip_ws()
+    idx2 = idx1
+    if p_peek() == 58:
+        p_pos = p_pos + 1
+        idx2 = p_parse_cell_ref()
+        if p_err == 1 or idx2 < 0:
+            return 0
+    p_skip_ws()
+    if p_peek() != 41:
+        p_err = 1
+        return 0
+    p_pos = p_pos + 1
+
+    c1 = idx1 % NUM_COLS
+    r1 = idx1 // NUM_COLS
+    c2 = idx2 % NUM_COLS
+    r2 = idx2 // NUM_COLS
+    if c1 > c2:
+        tmp = c1
+        c1 = c2
+        c2 = tmp
+    if r1 > r2:
+        tmp = r1
+        r1 = r2
+        r2 = tmp
+
+    ds = cpu.ds()
+    total = 0
+    cnt = 0
+    min_v = 32767
+    max_v = -32767
+
+    rr = r1
+    while rr <= r2:
+        cc = c1
+        while cc <= c2:
+            cidx = rr * NUM_COLS + cc
+            v = eval_cell(cidx, depth + 1)
+            st = mem.read8(ds, cell_state + cidx)
+            if st == 3:
+                p_err = 1
+                return 0
+            if st == 2:
+                total = total + v
+                cnt = cnt + 1
+                if v < min_v:
+                    min_v = v
+                if v > max_v:
+                    max_v = v
+            cc = cc + 1
+        rr = rr + 1
+
+    if fn_id == 1:
+        return total
+    if cnt == 0:
+        return 0
+    if fn_id == 2:
+        return total // cnt
+    if fn_id == 3:
+        return min_v
+    return max_v
+
+
+def eval_factor(depth: int) -> int:
+    global p_pos, p_err
+    if p_err == 1:
+        return 0
+    p_skip_ws()
+    ch = p_peek()
+    if ch == 0:
+        p_err = 1
+        return 0
+
+    if ch == 45:
+        p_pos = p_pos + 1
+        return 0 - eval_factor(depth)
+    if ch == 43:
+        p_pos = p_pos + 1
+        return eval_factor(depth)
+
+    if ch == 40:
+        p_pos = p_pos + 1
+        val = eval_expr(depth)
+        p_skip_ws()
+        if p_peek() != 41:
+            p_err = 1
+            return 0
+        p_pos = p_pos + 1
+        return val
+
+    ds = cpu.ds()
+    if ch >= 48 and ch <= 57:
+        num = 0
+        while 1:
+            b = mem.read8(ds, p_base + p_pos)
+            if b >= 48 and b <= 57:
+                num = num * 10 + (b - 48)
+                p_pos = p_pos + 1
+            else:
+                break
+        return num
+
+    u0 = to_upper_ch(ch)
+    if u0 >= 65 and u0 <= 90:
+        start_p = p_pos
+        c1 = to_upper_ch(mem.read8(ds, p_base + p_pos + 1))
+        c2 = to_upper_ch(mem.read8(ds, p_base + p_pos + 2))
+        c3 = mem.read8(ds, p_base + p_pos + 3)
+
+        fn_id = 0
+        if u0 == 83 and c1 == 85 and c2 == 77:
+            fn_id = 1
+        elif u0 == 65 and c1 == 86 and c2 == 71:
+            fn_id = 2
+        elif u0 == 77 and c1 == 73 and c2 == 78:
+            fn_id = 3
+        elif u0 == 77 and c1 == 65 and c2 == 88:
+            fn_id = 4
+
+        if fn_id != 0 and (c3 == 40 or c3 == 32):
+            p_pos = p_pos + 3
+            return eval_range_fn(fn_id, depth)
+
+        p_pos = start_p
+        ref_idx = p_parse_cell_ref()
+        if p_err == 1 or ref_idx < 0:
+            p_err = 1
+            return 0
+        rv = eval_cell(ref_idx, depth + 1)
+        rst = mem.read8(ds, cell_state + ref_idx)
+        if rst == 3 or rst == 4:
+            p_err = 1
+            return 0
+        return rv
+
+    p_err = 1
+    return 0
+
+
+def eval_term(depth: int) -> int:
+    global p_pos, p_err
+    left = eval_factor(depth)
+    while p_err == 0:
+        p_skip_ws()
+        op = p_peek()
+        if op == 42:
+            p_pos = p_pos + 1
+            left = left * eval_factor(depth)
+        elif op == 47:
+            p_pos = p_pos + 1
+            rhs = eval_factor(depth)
+            if p_err == 1 or rhs == 0:
+                p_err = 1
+                return 0
+            left = left // rhs
+        else:
+            break
+    return left
+
+
+def eval_expr(depth: int) -> int:
+    global p_pos, p_err
+    left = eval_term(depth)
+    while p_err == 0:
+        p_skip_ws()
+        op = p_peek()
+        if op == 43:
+            p_pos = p_pos + 1
+            left = left + eval_term(depth)
+        elif op == 45:
+            p_pos = p_pos + 1
+            left = left - eval_term(depth)
+        else:
+            break
+    return left
+
+
+def eval_cell(idx: int, depth: int) -> int:
+    global p_base, p_pos, p_err
+    ds = cpu.ds()
+    if idx < 0 or idx >= NUM_CELLS:
+        return 0
+    st = mem.read8(ds, cell_state + idx)
+    if st == 2:
+        return mem.read16(ds, cell_val + idx * 2)
+    if st == 3 or st == 4 or st == 5:
+        return 0
+    if st == 1 or depth > 16:
+        mem.write8(ds, cell_state + idx, 3)
+        mem.write16(ds, cell_val + idx * 2, 0)
+        return 0
+
+    raw_off = cell_raw + idx * CELL_STRIDE
+    b0 = mem.read8(ds, raw_off)
+    if b0 == 0:
+        mem.write8(ds, cell_state + idx, 5)
+        mem.write16(ds, cell_val + idx * 2, 0)
+        return 0
+
+    if b0 != 61:
+        pv = parse_plain_int(raw_off)
+        if pv != 0x7FFF:
+            mem.write8(ds, cell_state + idx, 2)
+            mem.write16(ds, cell_val + idx * 2, pv)
+            return pv
+        mem.write8(ds, cell_state + idx, 4)
+        mem.write16(ds, cell_val + idx * 2, 0)
+        return 0
+
+    mem.write8(ds, cell_state + idx, 1)
+    saved_base = p_base
+    saved_pos = p_pos
+    saved_err = p_err
+
+    p_base = raw_off
+    p_pos = 1
+    p_err = 0
+    res = eval_expr(depth)
+    p_skip_ws()
+    if p_peek() != 0:
+        p_err = 1
+    local_err = p_err
+
+    p_base = saved_base
+    p_pos = saved_pos
+    p_err = saved_err
+
+    if local_err == 1:
+        mem.write8(ds, cell_state + idx, 3)
+        mem.write16(ds, cell_val + idx * 2, 0)
+        return 0
+
+    mem.write8(ds, cell_state + idx, 2)
+    mem.write16(ds, cell_val + idx * 2, res)
+    return res
+
+
+def recalc_sheet():
+    ds = cpu.ds()
+    mem.fill(ds, cell_state, 0, 72)
+    i = 0
+    while i < NUM_CELLS:
+        eval_cell(i, 0)
+        i = i + 1
+
+
+# ==============================================================================
+# Real .CSV Parser & Serializer (/HOME/BUDGET.CSV or CLI argument)
+# ==============================================================================
+
+def parse_csv_bytes(n: int):
+    ds = cpu.ds()
+    clear_all_cells()
+    r = 0
+    c = 0
+    tok_pos = 0
+    cur_off = cell_off(0, 0)
+    i = 0
+    while i < n and r < NUM_ROWS:
+        b = mem.read8(ds, io_buf + i)
+        if b == 13:
+            i = i + 1
+            continue
+        if b == 44:
+            c = c + 1
+            tok_pos = 0
+            if c < NUM_COLS:
+                cur_off = cell_off(c, r)
+        elif b == 10:
+            r = r + 1
+            c = 0
+            tok_pos = 0
+            if r < NUM_ROWS:
+                cur_off = cell_off(0, r)
+        else:
+            if c < NUM_COLS and tok_pos < 30:
+                if (b >= 32 and b <= 126) or b >= 128:
+                    mem.write8(ds, cur_off + tok_pos, b)
+                    mem.write8(ds, cur_off + tok_pos + 1, 0)
+                    tok_pos = tok_pos + 1
+        i = i + 1
+    recalc_sheet()
+
+
+def load_csv_file(path: str) -> int:
+    if fs_exists(path) == 0:
+        return 0
+    fd = fs_open(path, 0)
+    if fd == 0xFFFF:
+        return 0
+    ds = cpu.ds()
+    mem.fill(ds, io_buf, 0, 2048)
+    n = fs_read_fd(fd, io_buf, 2040)
+    fs_close(fd)
+    if n == 0xFFFF:
+        return 0
+    parse_csv_bytes(n)
+    return 1
+
+
+def save_csv_file(path: str) -> int:
+    ds = cpu.ds()
+    max_r = 0
+    r = 0
+    while r < NUM_ROWS:
+        c = 0
+        while c < NUM_COLS:
+            if mem.read8(ds, cell_off(c, r)) != 0:
+                if r > max_r:
+                    max_r = r
+            c = c + 1
+        r = r + 1
+
+    out_len = 0
+    r = 0
+    while r <= max_r:
+        last_c = 0
+        c = 0
+        while c < NUM_COLS:
+            if mem.read8(ds, cell_off(c, r)) != 0:
+                last_c = c
+            c = c + 1
+        c = 0
+        while c <= last_c:
+            off = cell_off(c, r)
+            k = 0
+            while k < 31:
+                ch = mem.read8(ds, off + k)
+                if ch == 0:
+                    break
+                if out_len < 2030:
+                    mem.write8(ds, io_buf + out_len, ch)
+                    out_len = out_len + 1
+                k = k + 1
+            if c < last_c and out_len < 2030:
+                mem.write8(ds, io_buf + out_len, 44)
+                out_len = out_len + 1
+            c = c + 1
+        if out_len < 2030:
+            mem.write8(ds, io_buf + out_len, 10)
+            out_len = out_len + 1
+        r = r + 1
+
+    fd = fs_open(path, 1)
+    if fd == 0xFFFF:
+        fs_mkdir("/HOME")
+        fd = fs_open(path, 1)
+        if fd == 0xFFFF:
+            return 0
+    w = fs_write_fd(fd, io_buf, out_len)
+    fs_close(fd)
+    if w == 0xFFFF:
+        return 0
+    return 1
+
+
+def seed_default_sheet():
+    ds = cpu.ds()
+    mem.fill(ds, io_buf, 0, 256)
+    n = mem.str_len(ds, mem.addr(DEFAULT_CSV), 250)
+    mem.copy(ds, io_buf, ds, mem.addr(DEFAULT_CSV), n)
+    parse_csv_bytes(n)
+
+
+# ==============================================================================
+# Mode 0x13 Crisp 6x12 Grid Renderer (Zero String-Concat Bloat)
+# ==============================================================================
+
+def write_coord_buf(c: int, r: int):
+    ds = cpu.ds()
+    mem.fill(ds, disp_buf, 0, 8)
+    mem.write8(ds, disp_buf, 65 + c)
+    fmt_int_buf(r + 1, disp_buf + 1, 3)
+
+
+def render_sheet():
+    ds = cpu.ds()
+    ui_window("LamaSheet v5.0")
+    mem.fill(ds, disp_buf, 0, 24)
+    mem.copy_str(ds, disp_buf, ds, mem.addr(active_path), 20)
+    vga.draw_text(136, 6, mem.read_str(ds, disp_buf, 20), color.YELLOW)
+
+    # Formula bar (x=6..313, y=17..29)
+    ui_box(6, 17, 308, 13, color.WHITE, 1)
+    vga.fill_rect(7, 18, 28, 11, acc_col)
+    write_coord_buf(cur_col, cur_row)
+    vga.draw_text(9, 20, mem.read_str(ds, disp_buf, 4), color.WHITE)
+
+    vga.fill_rect(35, 18, 277, 11, color.WHITE)
+    mem.fill(ds, disp_buf, 0, 36)
+    if editing == 1:
+        elen = edit_len
+        if elen > 32:
+            elen = 32
+        mem.copy(ds, disp_buf, ds, edit_buf, elen)
+        mem.write8(ds, disp_buf + elen, 95)
+        vga.draw_text(38, 20, mem.read_str(ds, disp_buf, 33), color.BLACK)
+    else:
+        mem.copy_str(ds, disp_buf, ds, cell_off(cur_col, cur_row), 33)
+        vga.draw_text(38, 20, mem.read_str(ds, disp_buf, 33), color.BLACK)
+
+    # Column headers (A..F aligned 1:1 with 47px cells below)
+    ui_box(6, 31, 23, 12, win_col, 0)
+    vga.draw_text(13, 33, "#", color.DARK_GRAY)
+    c = 0
+    while c < NUM_COLS:
+        hx = 29 + c * 47
+        hdr_bg = win_col
+        if c == cur_col:
+            hdr_bg = color.CYAN
+        ui_box(hx, 31, 47, 12, hdr_bg, 0)
+        mem.write8(ds, disp_buf, 65 + c)
+        mem.write8(ds, disp_buf + 1, 0)
+        vga.draw_text(hx + 20, 33, mem.read_str(ds, disp_buf, 1), color.BLACK)
+        c = c + 1
+
+    # 12 Rows (cell_w = 47 -> max 5 chars = 40px so text NEVER spills past cell)
+    r = 0
+    while r < NUM_ROWS:
+        ry = 43 + r * 11
+        r_bg = win_col
+        if r == cur_row:
+            r_bg = color.CYAN
+        ui_box(6, ry, 23, 11, r_bg, 0)
+        fmt_int_buf(r + 1, disp_buf, 3)
+        rx_off = 13
+        if r + 1 >= 10:
+            rx_off = 9
+        vga.draw_text(rx_off, ry + 2, mem.read_str(ds, disp_buf, 2), color.BLACK)
+
+        c = 0
+        while c < NUM_COLS:
+            cx = 29 + c * 47
+            idx = r * NUM_COLS + c
+            st = mem.read8(ds, cell_state + idx)
+            is_sel = 0
+            if c == cur_col and r == cur_row:
+                is_sel = 1
+
+            c_bg = color.WHITE
+            if is_sel == 1:
+                c_bg = acc_col
+
+            vga.fill_rect(cx, ry, 46, 10, c_bg)
+            vga.hline(cx, ry + 10, 47, color.LIGHT_GRAY)
+            vga.vline(cx + 46, ry, 11, color.LIGHT_GRAY)
+
+            has_txt = 0
+            fg = color.BLACK
+            mem.fill(ds, disp_buf, 0, 8)
+            if st == 3:
+                mem.copy_str(ds, disp_buf, ds, mem.addr("ERR"), 5)
+                fg = color.LIGHT_RED
+                has_txt = 1
+            elif st == 2:
+                fmt_int_buf(mem.read16(ds, cell_val + idx * 2), disp_buf, 5)
+                if mem.read8(ds, cell_off(c, r)) == 61:
+                    fg = color.BLUE
+                has_txt = 1
+            elif st == 4:
+                mem.copy_str(ds, disp_buf, ds, cell_off(c, r), 5)
+                fg = color.DARK_GRAY
+                has_txt = 1
+
+            if is_sel == 1:
+                if st == 3:
+                    fg = color.YELLOW
+                else:
+                    fg = color.WHITE
+                vga.rect(cx, ry, 46, 10, color.YELLOW)
+
+            if has_txt == 1:
+                vga.draw_text(cx + 3, ry + 2, mem.read_str(ds, disp_buf, 5), fg)
+            c = c + 1
+        r = r + 1
+
+    # Bottom toolbar & status strip (status box x=152..271 -> max 14 chars)
+    ui_btn(6, 178, 52, 15, "Save^S")
+    ui_btn(60, 178, 44, 15, "Load")
+    ui_btn(106, 178, 44, 15, "Clear")
+    ui_btn(274, 178, 40, 15, "Exit")
+
+    ui_box(152, 178, 120, 15, color.BLACK, 1)
+    vga.fill_rect(153, 179, 118, 13, color.BLACK)
+    mem.fill(ds, disp_buf, 0, 18)
+    mem.copy_str(ds, disp_buf, ds, mem.addr(status_msg), 14)
+    vga.draw_text(155, 182, mem.read_str(ds, disp_buf, 14), color.LIGHT_GREEN)
+
+
+def begin_edit_from_cell():
+    global editing, edit_len
+    ds = cpu.ds()
+    off = cell_off(cur_col, cur_row)
+    mem.fill(ds, edit_buf, 0, 34)
+    edit_len = mem.str_len(ds, off, 30)
+    mem.copy(ds, edit_buf, ds, off, edit_len)
+    editing = 1
+
+
+def commit_edit():
+    global editing, edit_len
+    if editing == 1:
+        ds = cpu.ds()
+        off = cell_off(cur_col, cur_row)
+        mem.fill(ds, off, 0, CELL_STRIDE)
+        mem.copy(ds, off, ds, edit_buf, edit_len)
+        recalc_sheet()
+        editing = 0
+        edit_len = 0
+
+
+def clear_cur_cell():
+    global editing, edit_len
+    editing = 0
+    edit_len = 0
+    mem.fill(cpu.ds(), cell_off(cur_col, cur_row), 0, CELL_STRIDE)
+    recalc_sheet()
+
+
+def main():
+    global cur_col, cur_row, editing, edit_len, active_path, status_msg
+
+    load_sys_theme()
+    arg = sys_get_arg()
+    if arg != "":
+        active_path = arg
+
+    if load_csv_file(active_path) == 1:
+        status_msg = "CSV Loaded OK"
+    elif active_path != "/HOME/BUDGET.CSV" and load_csv_file("/HOME/BUDGET.CSV") == 1:
+        active_path = "/HOME/BUDGET.CSV"
+        status_msg = "BUDGET.CSV OK"
+    else:
+        seed_default_sheet()
+        status_msg = "Default Grid"
+
+    vga.init(0x13)
+    vga.use_buffer()
+    mouse.init()
+
+    mx = mouse.x()
+    my = mouse.y()
+    prev_btn = mouse.click()
+    ds = cpu.ds()
+
+    render_sheet()
+    mouse.draw(mx, my)
+
+    running = 1
+    while running == 1:
+        need_redraw = 0
+
+        mouse.update()
+        mx = mouse.x()
+        my = mouse.y()
+        btn = mouse.click()
+        just_clicked = 0
+        if btn == 1 and prev_btn == 0:
+            just_clicked = 1
+        prev_btn = btn
+
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            if k == keyb.ESC or ka == 27:
+                if editing == 1:
+                    editing = 0
+                    edit_len = 0
+                    status_msg = "Edit canceled"
+                    need_redraw = 1
+                else:
+                    running = 0
+            elif k == keyb.CTRL_S or ka == 19 or k == keyb.F2:
+                commit_edit()
+                if save_csv_file("/HOME/BUDGET.CSV") == 1:
+                    if active_path != "/HOME/BUDGET.CSV":
+                        save_csv_file(active_path)
+                    status_msg = "Saved CSV!"
+                else:
+                    status_msg = "Save Error!"
+                need_redraw = 1
+            elif k == keyb.UP:
+                commit_edit()
+                if cur_row > 0:
+                    cur_row = cur_row - 1
+                need_redraw = 1
+            elif k == keyb.DOWN:
+                commit_edit()
+                if cur_row < NUM_ROWS - 1:
+                    cur_row = cur_row + 1
+                need_redraw = 1
+            elif k == keyb.LEFT:
+                commit_edit()
+                if cur_col > 0:
+                    cur_col = cur_col - 1
+                need_redraw = 1
+            elif k == keyb.RIGHT:
+                commit_edit()
+                if cur_col < NUM_COLS - 1:
+                    cur_col = cur_col + 1
+                need_redraw = 1
+            elif k == keyb.HOME and editing == 0:
+                cur_col = 0
+                need_redraw = 1
+            elif k == keyb.END and editing == 0:
+                cur_col = NUM_COLS - 1
+                need_redraw = 1
+            elif k == keyb.TAB or ka == 9:
+                commit_edit()
+                cur_col = (cur_col + 1) % NUM_COLS
+                need_redraw = 1
+            elif k == keyb.ENTER or ka == 13:
+                if editing == 1:
+                    commit_edit()
+                    status_msg = "Evaluated OK"
+                    if cur_row < NUM_ROWS - 1:
+                        cur_row = cur_row + 1
+                else:
+                    begin_edit_from_cell()
+                    status_msg = "Editing cell"
+                need_redraw = 1
+            elif k == keyb.DELETE:
+                clear_cur_cell()
+                status_msg = "Cleared cell"
+                need_redraw = 1
+            elif k == keyb.BACKSPACE or ka == 8:
+                if editing == 0:
+                    begin_edit_from_cell()
+                if edit_len > 0:
+                    edit_len = edit_len - 1
+                    mem.write8(ds, edit_buf + edit_len, 0)
+                need_redraw = 1
+            elif (ka >= 32 and ka <= 126) or ka >= 128:
+                if editing == 0:
+                    mem.fill(ds, edit_buf, 0, 34)
+                    edit_len = 0
+                    editing = 1
+                if edit_len < 29:
+                    mem.write8(ds, edit_buf + edit_len, ka)
+                    edit_len = edit_len + 1
+                    mem.write8(ds, edit_buf + edit_len, 0)
+                need_redraw = 1
+
+        if just_clicked == 1:
+            if (mx >= 302 and mx < 314 and my >= 5 and my < 15) or (mx >= 274 and mx < 314 and my >= 178 and my < 193):
+                commit_edit()
+                running = 0
+            elif mx >= 6 and mx < 314 and my >= 17 and my < 30:
+                if editing == 0:
+                    begin_edit_from_cell()
+                    status_msg = "Editing cell"
+                    need_redraw = 1
+            elif mx >= 29 and mx < 311 and my >= 43 and my < 175:
+                commit_edit()
+                nc = (mx - 29) // 47
+                nr = (my - 43) // 11
+                if nc >= 0 and nc < NUM_COLS and nr >= 0 and nr < NUM_ROWS:
+                    cur_col = nc
+                    cur_row = nr
+                    idx = nr * NUM_COLS + nc
+                    st = mem.read8(ds, cell_state + idx)
+                    if st == 3:
+                        status_msg = "ERR:Cycle/Div0"
+                    elif st == 2:
+                        status_msg = "Numeric cell"
+                    else:
+                        status_msg = "Cell selected"
+                    need_redraw = 1
+            elif mx >= 6 and mx < 58 and my >= 178 and my < 193:
+                commit_edit()
+                if save_csv_file("/HOME/BUDGET.CSV") == 1:
+                    if active_path != "/HOME/BUDGET.CSV":
+                        save_csv_file(active_path)
+                    status_msg = "Saved CSV!"
+                else:
+                    status_msg = "Save Error!"
+                need_redraw = 1
+            elif mx >= 60 and mx < 104 and my >= 178 and my < 193:
+                editing = 0
+                edit_len = 0
+                if load_csv_file(active_path) == 1:
+                    status_msg = "Reloaded CSV"
+                else:
+                    status_msg = "Not found"
+                need_redraw = 1
+            elif mx >= 106 and mx < 150 and my >= 178 and my < 193:
+                clear_cur_cell()
+                status_msg = "Cleared cell"
+                need_redraw = 1
+
+        if running == 1 and need_redraw == 1:
+            render_sheet()
+            mouse.draw(mx, my)
+
+        cpu.idle()
+
+    while mouse.click() == 1:
+        mouse.update()
+    mouse.shutdown()
+    vga.reset()
+
+
+main()

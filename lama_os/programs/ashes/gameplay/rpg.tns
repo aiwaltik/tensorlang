@@ -1,0 +1,417 @@
+# ==============================================================================
+# gameplay/rpg.tns - Data-Driven P.U.L.S.E., ITEMS.DAT, Inventory & Damage/RNG
+# Pure gameplay logic (rendering & click handling live in ui/overlays.tns)
+# ==============================================================================
+import cpu
+import mem
+from api.fs_api import fs_exists, fs_open, fs_read_far, fs_close
+from render.spr import spr_seg_get
+from core.cfg import ITEM_PM9, ITEM_CARBINE, ITEM_CROWBAR, ITEM_JACKET
+from core.cfg import ITEM_STIM, ITEM_ANTIRAD, ITEM_AMMO9, ITEM_KEYCARD
+from core.cfg import MAX_INV, ITEM_REC_SZ
+
+# --- Zero-disk .bss RPG State ---
+rpg_open = 0
+stats     = mem.buffer(8)     # 0=STR, 1=PER, 2=END, 3=CHA, 4=INT, 5=AGI, 6=LCK
+inv_id    = mem.buffer(8)     # item ID per slot (0=empty)
+inv_qty   = mem.buffer(8)     # quantity per slot
+ITM_FAR_OFF = 28592           # /ASHES/ITEMS.DAT in spr_seg (0 B .bss!)
+
+items_loaded  = 0
+item_cnt      = 0
+item_pool_off = 0
+
+rpg_xp        = 0
+rpg_lvl       = 1
+rpg_caps      = 45
+rpg_eq_weap   = ITEM_PM9
+rpg_eq_arm    = ITEM_JACKET
+rng_seed      = 0xACE1
+last_was_crit = 0
+
+
+def ptr_stats() -> int: return stats
+def ptr_inv_id() -> int: return inv_id
+def ptr_inv_qty() -> int: return inv_qty
+
+def rpg_items_loaded() -> int: return items_loaded
+def rpg_xp_get() -> int: return rpg_xp
+def rpg_lvl_get() -> int: return rpg_lvl
+def rpg_caps_get() -> int: return rpg_caps
+def rpg_eq_weap_get() -> int: return rpg_eq_weap
+def rpg_eq_arm_get() -> int: return rpg_eq_arm
+def rpg_last_crit() -> int: return last_was_crit
+
+def rpg_set_meta(xp: int, lvl: int, caps: int, weap: int, arm: int):
+    global rpg_xp, rpg_lvl, rpg_caps, rpg_eq_weap, rpg_eq_arm
+    rpg_xp = xp
+    rpg_lvl = lvl
+    rpg_caps = caps
+    rpg_eq_weap = weap
+    rpg_eq_arm = arm
+
+
+def rpg_add_caps(amount: int):
+    global rpg_caps
+    rpg_caps = rpg_caps + amount
+    if rpg_caps < 0:
+        rpg_caps = 0
+
+
+def rpg_rand() -> int:
+    global rng_seed
+    x = rng_seed & 0xFFFF
+    x = x ^ (cpu.shl(x, 7) & 0xFFFF)
+    x = x ^ cpu.shr(x, 9)
+    x = x ^ (cpu.shl(x, 8) & 0xFFFF)
+    if x == 0:
+        x = 0x1357
+    rng_seed = x
+    return x & 0x7FFF
+
+
+def rpg_load_items() -> int:
+    global items_loaded, item_cnt, item_pool_off
+    iseg = spr_seg_get()
+    if iseg == 0 or fs_exists("/ASHES/ITEMS.DAT") == 0:
+        items_loaded = 0
+        return 0
+    fd = fs_open("/ASHES/ITEMS.DAT", 0)
+    if fd == 0xFFFF:
+        items_loaded = 0
+        return 0
+    got = fs_read_far(fd, iseg, ITM_FAR_OFF, 256)
+    fs_close(fd)
+    if got < 10:
+        items_loaded = 0
+        return 0
+    if mem.read16(iseg, ITM_FAR_OFF) != 0x5449 or mem.read16(iseg, ITM_FAR_OFF + 2) != 0x314D:
+        items_loaded = 0
+        return 0
+    item_cnt = mem.read16(iseg, ITM_FAR_OFF + 4)
+    item_pool_off = mem.read16(iseg, ITM_FAR_OFF + 6)
+    items_loaded = 1
+    return 1
+
+
+def rpg_find_item_off(iid: int) -> int:
+    if items_loaded == 0 or iid == 0:
+        return 0
+    iseg = spr_seg_get()
+    i = 0
+    while i < item_cnt:
+        off = ITM_FAR_OFF + 10 + i * ITEM_REC_SZ
+        if mem.read8(iseg, off) == iid:
+            return off
+        i = i + 1
+    return 0
+
+
+def rpg_init():
+    global rpg_xp, rpg_lvl, rpg_caps, rpg_eq_weap, rpg_eq_arm
+    ds = cpu.ds()
+    mem.write8(ds, stats + 0, 5)  # STR
+    mem.write8(ds, stats + 1, 6)  # PER
+    mem.write8(ds, stats + 2, 5)  # END
+    mem.write8(ds, stats + 3, 5)  # CHA
+    mem.write8(ds, stats + 4, 6)  # INT
+    mem.write8(ds, stats + 5, 6)  # AGI
+    mem.write8(ds, stats + 6, 5)  # LCK
+
+    rpg_load_items()
+
+    mem.fill(ds, inv_id, 0, MAX_INV)
+    mem.fill(ds, inv_qty, 0, MAX_INV)
+    rpg_xp = 0
+    rpg_lvl = 1
+    rpg_caps = 45
+    rpg_eq_weap = ITEM_PM9
+    rpg_eq_arm = ITEM_JACKET
+
+    rpg_add_item(ITEM_PM9, 1)
+    rpg_add_item(ITEM_CROWBAR, 1)
+    rpg_add_item(ITEM_JACKET, 1)
+    rpg_add_item(ITEM_STIM, 2)
+    rpg_add_item(ITEM_ANTIRAD, 1)
+    rpg_add_item(ITEM_AMMO9, 24)
+    rpg_add_item(ITEM_KEYCARD, 1)
+
+
+def rpg_is_open() -> int: return rpg_open
+
+def rpg_toggle():
+    global rpg_open
+    rpg_open = 1 - rpg_open
+
+def rpg_close():
+    global rpg_open
+    rpg_open = 0
+
+
+# ==============================================================================
+# Derived P.U.L.S.E. Formulas
+# ==============================================================================
+
+def rpg_hp_max() -> int:
+    ds = cpu.ds()
+    s = mem.read8(ds, stats + 0)
+    e = mem.read8(ds, stats + 2)
+    return 15 + s + e * 2 + (rpg_lvl - 1) * (2 + e // 2)
+
+
+def rpg_ap_max() -> int:
+    a = mem.read8(cpu.ds(), stats + 5)
+    ap = 5 + a // 2
+    if ap > 10:
+        ap = 10
+    return ap
+
+
+def rpg_fov_radius() -> int:
+    p = mem.read8(cpu.ds(), stats + 1)
+    r = 4 + p // 2
+    if r > 9:
+        r = 9
+    return r
+
+
+def rpg_carry_max() -> int:
+    return 25 + mem.read8(cpu.ds(), stats + 0) * 25
+
+
+def rpg_get_speech() -> int:
+    return 35 + mem.read8(cpu.ds(), stats + 3) * 3
+
+
+def rpg_crit_chance() -> int:
+    return mem.read8(cpu.ds(), stats + 6) * 2
+
+
+def rpg_item_weight(iid: int) -> int:
+    off = rpg_find_item_off(iid)
+    if off != 0:
+        return mem.read8(spr_seg_get(), off + 3)
+    return 1
+
+
+def rpg_total_weight() -> int:
+    ds = cpu.ds()
+    tot = 0
+    i = 0
+    while i < MAX_INV:
+        iid = mem.read8(ds, inv_id + i)
+        qty = mem.read8(ds, inv_qty + i)
+        if iid != 0 and qty > 0:
+            tot = tot + rpg_item_weight(iid) * qty
+        i = i + 1
+    return tot
+
+
+def rpg_armor_ac() -> int:
+    off = rpg_find_item_off(rpg_eq_arm)
+    if off != 0:
+        return mem.read8(spr_seg_get(), off + 6)
+    return 0
+
+
+def rpg_weap_dmg_min() -> int:
+    off = rpg_find_item_off(rpg_eq_weap)
+    if off != 0:
+        return mem.read8(spr_seg_get(), off + 6)
+    return 2
+
+
+def rpg_weap_dmg_max() -> int:
+    off = rpg_find_item_off(rpg_eq_weap)
+    if off != 0:
+        return mem.read8(spr_seg_get(), off + 7)
+    return 5
+
+
+def rpg_weap_range() -> int:
+    off = rpg_find_item_off(rpg_eq_weap)
+    if off != 0:
+        return mem.read8(spr_seg_get(), off + 8)
+    return 1
+
+
+def rpg_weap_ap() -> int:
+    off = rpg_find_item_off(rpg_eq_weap)
+    if off != 0:
+        ap = mem.read8(spr_seg_get(), off + 9)
+        if ap > 0:
+            return ap
+    return 3
+
+
+def rpg_weap_is_melee() -> int:
+    off = rpg_find_item_off(rpg_eq_weap)
+    if off != 0:
+        return mem.read16(spr_seg_get(), off + 10) & 1
+    return 1
+
+
+def rpg_ammo_count() -> int:
+    ds = cpu.ds()
+    i = 0
+    while i < MAX_INV:
+        if mem.read8(ds, inv_id + i) == ITEM_AMMO9:
+            return mem.read8(ds, inv_qty + i)
+        i = i + 1
+    return 0
+
+
+def rpg_consume_ammo() -> int:
+    if rpg_weap_is_melee() == 1:
+        return 1
+    ds = cpu.ds()
+    i = 0
+    while i < MAX_INV:
+        if mem.read8(ds, inv_id + i) == ITEM_AMMO9:
+            q = mem.read8(ds, inv_qty + i)
+            if q > 0:
+                q = q - 1
+                mem.write8(ds, inv_qty + i, q)
+                if q == 0:
+                    mem.write8(ds, inv_id + i, 0)
+                return 1
+        i = i + 1
+    return 0
+
+
+def rpg_roll_damage() -> int:
+    global last_was_crit
+    dmin = rpg_weap_dmg_min()
+    dmax = rpg_weap_dmg_max()
+    if dmax < dmin:
+        dmax = dmin
+    span = dmax - dmin + 1
+    dmg = dmin + (rpg_rand() % span)
+    if rpg_weap_is_melee() == 1:
+        str_val = mem.read8(cpu.ds(), stats + 0)
+        if str_val > 5:
+            dmg = dmg + (str_val - 5)
+    last_was_crit = 0
+    if (rpg_rand() % 100) < rpg_crit_chance():
+        dmg = (dmg * 3) // 2
+        last_was_crit = 1
+    return dmg
+
+
+def rpg_has_item(iid: int) -> int:
+    ds = cpu.ds()
+    i = 0
+    while i < MAX_INV:
+        if mem.read8(ds, inv_id + i) == iid and mem.read8(ds, inv_qty + i) > 0:
+            return 1
+        i = i + 1
+    return 0
+
+
+def rpg_buy_item(iid: int, qty: int, cost: int) -> int:
+    global rpg_caps
+    if rpg_caps < cost:
+        return 0
+    if rpg_add_item(iid, qty) == 0:
+        return 0
+    rpg_caps = rpg_caps - cost
+    return 1
+
+
+def rpg_sell_stimpak() -> int:
+    global rpg_caps
+    ds = cpu.ds()
+    i = 0
+    while i < MAX_INV:
+        if mem.read8(ds, inv_id + i) == ITEM_STIM:
+            q = mem.read8(ds, inv_qty + i)
+            if q > 0:
+                q = q - 1
+                mem.write8(ds, inv_qty + i, q)
+                if q == 0:
+                    mem.write8(ds, inv_id + i, 0)
+                rpg_caps = rpg_caps + 15
+                return 1
+        i = i + 1
+    return 0
+
+
+def rpg_add_xp(amount: int) -> int:
+    global rpg_xp, rpg_lvl
+    rpg_xp = rpg_xp + amount
+    need = rpg_lvl * 100
+    if rpg_xp >= need:
+        rpg_lvl = rpg_lvl + 1
+        return 1
+    return 0
+
+
+def rpg_add_item(iid: int, qty: int) -> int:
+    ds = cpu.ds()
+    if iid == 0 or qty <= 0:
+        return 0
+    i = 0
+    while i < MAX_INV:
+        if mem.read8(ds, inv_id + i) == iid:
+            q = mem.read8(ds, inv_qty + i) + qty
+            if q > 250:
+                q = 250
+            mem.write8(ds, inv_qty + i, q)
+            return 1
+        i = i + 1
+    j = 0
+    while j < MAX_INV:
+        if mem.read8(ds, inv_id + j) == 0:
+            mem.write8(ds, inv_id + j, iid)
+            mem.write8(ds, inv_qty + j, qty)
+            return 1
+        j = j + 1
+    return 0
+
+
+def rpg_item_name(iid: int) -> str:
+    off = rpg_find_item_off(iid)
+    if off != 0:
+        iseg = spr_seg_get()
+        noff = mem.read16(iseg, off + 12)
+        return mem.read_str(iseg, ITM_FAR_OFF + item_pool_off + noff, 20)
+    return "ITEM #" + str(iid)
+
+
+def rpg_use_slot(slot: int, cur_hp: int, max_hp: int, cur_rad: int) -> int:
+    """Returns: 0=none, 1=heal, 2=antirad, 3=equip_weap, 4=equip_arm, 5=hp_full, 6=rad_zero."""
+    global rpg_eq_weap, rpg_eq_arm
+    if slot < 0 or slot >= MAX_INV:
+        return 0
+    ds = cpu.ds()
+    iid = mem.read8(ds, inv_id + slot)
+    q = mem.read8(ds, inv_qty + slot)
+    if iid == 0 or q == 0:
+        return 0
+    off = rpg_find_item_off(iid)
+    kind = 0
+    if off != 0:
+        kind = mem.read8(spr_seg_get(), off + 1)
+    if iid == ITEM_STIM:
+        if cur_hp >= max_hp:
+            return 5
+        q = q - 1
+        mem.write8(ds, inv_qty + slot, q)
+        if q == 0:
+            mem.write8(ds, inv_id + slot, 0)
+        return 1
+    if iid == ITEM_ANTIRAD:
+        if cur_rad <= 0:
+            return 6
+        q = q - 1
+        mem.write8(ds, inv_qty + slot, q)
+        if q == 0:
+            mem.write8(ds, inv_id + slot, 0)
+        return 2
+    if kind == 1 or iid == ITEM_PM9 or iid == ITEM_CARBINE or iid == ITEM_CROWBAR:
+        rpg_eq_weap = iid
+        return 3
+    if kind == 2 or iid == ITEM_JACKET:
+        rpg_eq_arm = iid
+        return 4
+    return 0

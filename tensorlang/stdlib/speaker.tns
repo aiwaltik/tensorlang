@@ -1,0 +1,71 @@
+# ==============================================================================
+# TensorLang Standard Library: PC Speaker Driver (speaker.tns)
+# Controls the Programmable Interval Timer (PIT) Channel 2 (0x42/0x43)
+# and System Control Port B (0x61) for hardware audio tone generation.
+# ==============================================================================
+
+import cpu
+
+# Hardware I/O port constants
+PIT_CH2_DATA = 0x42
+PIT_CMD = 0x43
+SPEAKER_PORT = 0x61
+
+# Вычисляет 16-битный делитель частоты Канала 2 таймера PIT (1193180 / freq_hz) без переполнения 16 бит.
+# Параметры:
+#   - freq_hz: int: Частота звукового тона в герцах (например, 440 Гц — нота Ля).
+# Возвращает: int — 16-битный делитель для порта 0x42.
+# Пример:
+#   div = speaker.compute_divisor(440)
+def compute_divisor(freq_hz):
+    if freq_hz <= 20:
+        return 0xFFFF
+    scaled_hz = cpu.udiv(freq_hz, 20)
+    if scaled_hz == 0:
+        return 0xFFFF
+    return cpu.udiv(59659, scaled_hz)
+
+# Программирует Канал 2 таймера PIT (порт 0x42) и включает системный динамик PC Speaker через порт 0x61 (биты 0 и 1).
+# Параметры:
+#   - freq_hz: int: Частота звукового сигнала в герцах (Гц).
+# Пример:
+#   speaker.tone_on(880)
+def tone_on(freq_hz):
+    if freq_hz <= 0:
+        return
+    div = compute_divisor(freq_hz)
+    cpu.outb(0x43, 0xB6)
+    cpu.outb(0x42, cpu.lo(div))
+    cpu.outb(0x42, cpu.hi(div))
+    tmp = cpu.inb(0x61)
+    cpu.outb(0x61, tmp | 3)
+
+# Отключает звук системного динамика PC Speaker, сбрасывая биты 0 и 1 порта 0x61.
+# Пример:
+#   speaker.tone_off()
+def tone_off():
+    tmp = cpu.inb(0x61) & 0xFC
+    cpu.outb(0x61, tmp)
+
+# Проверяет, включён ли в данный момент системный динамик PC Speaker (биты 0..1 порта 0x61).
+# Возвращает: int — 1, если динамик активен, иначе 0.
+# Пример:
+#   active = speaker.is_enabled()
+def is_enabled():
+    if (cpu.inb(0x61) & 3) == 3:
+        return 1
+    return 0
+
+# Воспроизводит звуковой сигнал частотой freq_hz Гц в течение duration_loops циклов задержки ввода-вывода и выключает звук.
+# Параметры:
+#   - freq_hz: int: Частота тона в Гц (например, 440, 880, 1000).
+#   - duration_loops: int = 5000: Длительность звучания в итерациях аппаратной задержки cpu.io_wait().
+# Пример:
+#   speaker.beep(880, 4000)
+def beep(freq_hz, duration_loops=5000):
+    tone_on(freq_hz)
+    i = 0
+    while i < duration_loops:
+        cpu.io_wait()
+        i = i + 1
+    tone_off()

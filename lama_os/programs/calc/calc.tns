@@ -1,0 +1,1091 @@
+# ==============================================================================
+# LamaCalc v5.0 - 32-Bit Scaled-Decimal (x100) Scientific & Programmer Studio
+# 48-bit intermediate engine: +, -, *, /, %, Newton-Raphson sqrt, pow, M+/MR/MC
+# Programmer: Live 32-bit DEC / HEX / 16-bit BIN display + AND/OR/XOR/SHL/SHR/NOT
+# ==============================================================================
+
+import vga
+import color
+import mouse
+import keyb
+import cpu
+import mem
+import irq
+
+HEX_DIGITS = "0123456789ABCDEF"
+
+# Operator IDs
+OP_NONE = 0
+OP_ADD = 1
+OP_SUB = 2
+OP_MUL = 3
+OP_DIV = 4
+OP_MOD = 5
+OP_POW = 6
+OP_AND = 7
+OP_OR = 8
+OP_XOR = 9
+OP_SHL = 10
+OP_SHR = 11
+
+# .bss zero-disk 48-bit (6-byte u8) & 32-bit registers
+cur_reg = mem.buffer(6)
+lhs_reg = mem.buffer(6)
+mem_reg = mem.buffer(6)
+
+r_a = mem.buffer(6)
+r_b = mem.buffer(6)
+r_q = mem.buffer(6)
+r_rem = mem.buffer(6)
+r_sh = mem.buffer(6)
+r_nx = mem.buffer(6)
+r_ny = mem.buffer(6)
+r_tmp = mem.buffer(6)
+r_c100 = mem.buffer(6)
+r_prev = mem.buffer(6)
+
+entry_buf = mem.buffer(20)
+disp_str = mem.buffer(32)
+hex_str = mem.buffer(16)
+bin_str = mem.buffer(24)
+dig_rev = mem.buffer(20)
+op_str = mem.buffer(4)
+
+bg_col = 3
+win_col = 7
+acc_col = 1
+
+base_mode = 10
+pending_op = 0
+entering = 0
+entry_len = 0
+entry_neg = 0
+entry_has_dot = 0
+err_flag = 0
+
+
+def load_sys_theme():
+    global bg_col, win_col, acc_col
+    if mem.read16(0x0800, 0x001E) == 1:
+        packed = irq.int86(0x81, 4, 0, 0, 0)
+        if packed != 0xFFFF:
+            bg_col = packed & 0xFF
+            win_col = cpu.shr(packed, 8) & 0xFF
+            acc_col = irq.bx() & 0xFF
+
+
+def ui_box(x: int, y: int, w: int, h: int, bg: int, sunken: int):
+    vga.fill_rect(x, y, w, h, bg)
+    tl = color.WHITE
+    br = color.DARK_GRAY
+    if sunken == 1:
+        tl = color.DARK_GRAY
+        br = color.WHITE
+    vga.hline(x, y, w, tl)
+    vga.vline(x, y, h, tl)
+    vga.hline(x, y + h - 1, w, br)
+    vga.vline(x + w - 1, y, h, br)
+
+
+def draw_calc_btn(x: int, y: int, w: int, h: int, lbl: str, bg: int, fg: int):
+    ui_box(x, y, w, h, bg, 0)
+    slen = mem.str_len(cpu.ds(), mem.addr(lbl), 8)
+    tx = x + ((w - slen * 8) // 2)
+    ty = y + ((h - 8) // 2)
+    vga.draw_text(tx, ty, lbl, fg)
+
+
+# ==============================================================================
+# Exact 48-Bit Unsigned & 32-Bit Signed-x100 Fixed-Point Engine (.bss limbs)
+# ==============================================================================
+
+def u48_zero(p: int):
+    mem.fill(cpu.ds(), p, 0, 6)
+
+
+def u48_copy(dst: int, src: int):
+    mem.copy(cpu.ds(), dst, cpu.ds(), src, 6)
+
+
+def u48_set_u16(p: int, v: int):
+    ds = cpu.ds()
+    mem.fill(ds, p, 0, 6)
+    mem.write8(ds, p, v & 255)
+    mem.write8(ds, p + 1, cpu.shr(v, 8) & 255)
+
+
+def u48_is_zero(p: int) -> int:
+    ds = cpu.ds()
+    i = 0
+    while i < 6:
+        if mem.read8(ds, p + i) != 0:
+            return 0
+        i = i + 1
+    return 1
+
+
+def u48_cmp(a: int, b: int) -> int:
+    ds = cpu.ds()
+    i = 5
+    while i >= 0:
+        va = mem.read8(ds, a + i)
+        vb = mem.read8(ds, b + i)
+        if va > vb:
+            return 1
+        if va < vb:
+            return -1
+        i = i - 1
+    return 0
+
+
+def u48_add(dst: int, a: int, b: int):
+    ds = cpu.ds()
+    c = 0
+    i = 0
+    while i < 6:
+        s = mem.read8(ds, a + i) + mem.read8(ds, b + i) + c
+        mem.write8(ds, dst + i, s & 255)
+        c = cpu.shr(s, 8) & 1
+        i = i + 1
+
+
+def u48_sub(dst: int, a: int, b: int):
+    ds = cpu.ds()
+    brw = 0
+    i = 0
+    while i < 6:
+        d = mem.read8(ds, a + i) - mem.read8(ds, b + i) - brw
+        if d < 0:
+            d = d + 256
+            brw = 1
+        else:
+            brw = 0
+        mem.write8(ds, dst + i, d & 255)
+        i = i + 1
+
+
+def u48_shl1(p: int):
+    ds = cpu.ds()
+    c = 0
+    i = 0
+    while i < 6:
+        v = cpu.shl(mem.read8(ds, p + i), 1) | c
+        mem.write8(ds, p + i, v & 255)
+        c = cpu.shr(v, 8) & 1
+        i = i + 1
+
+
+def u48_shr1(p: int):
+    ds = cpu.ds()
+    c = 0
+    i = 5
+    while i >= 0:
+        v = mem.read8(ds, p + i)
+        mem.write8(ds, p + i, cpu.shr(v, 1) | cpu.shl(c, 7))
+        c = v & 1
+        i = i - 1
+
+
+def u48_mul(dst: int, a: int, b: int):
+    ds = cpu.ds()
+    u48_copy(r_sh, a)
+    u48_zero(r_tmp)
+    bit = 0
+    while bit < 48:
+        byte_i = bit // 8
+        bit_i = bit & 7
+        if (mem.read8(ds, b + byte_i) & cpu.shl(1, bit_i)) != 0:
+            u48_add(r_tmp, r_tmp, r_sh)
+        u48_shl1(r_sh)
+        bit = bit + 1
+    u48_copy(dst, r_tmp)
+
+
+def u48_divmod(quot: int, rem: int, num: int, den: int):
+    ds = cpu.ds()
+    u48_zero(r_q)
+    u48_zero(r_rem)
+    if u48_is_zero(den) == 1:
+        u48_zero(quot)
+        u48_zero(rem)
+        return
+    bit = 47
+    while bit >= 0:
+        u48_shl1(r_rem)
+        byte_i = bit // 8
+        bit_i = bit & 7
+        if (mem.read8(ds, num + byte_i) & cpu.shl(1, bit_i)) != 0:
+            mem.write8(ds, r_rem, mem.read8(ds, r_rem) | 1)
+        if u48_cmp(r_rem, den) >= 0:
+            u48_sub(r_rem, r_rem, den)
+            mem.write8(ds, r_q + byte_i, mem.read8(ds, r_q + byte_i) | cpu.shl(1, bit_i))
+        bit = bit - 1
+    u48_copy(quot, r_q)
+    u48_copy(rem, r_rem)
+
+
+# Signed 32-bit helpers stored in lower 4 bytes of 6-byte reg (sign-extended to 48-bit)
+def s32_is_neg(p: int) -> int:
+    if (mem.read8(cpu.ds(), p + 3) & 128) != 0:
+        return 1
+    return 0
+
+
+def s32_sign_extend48(p: int):
+    ds = cpu.ds()
+    fill_b = 0
+    if s32_is_neg(p) == 1:
+        fill_b = 255
+    mem.write8(ds, p + 4, fill_b)
+    mem.write8(ds, p + 5, fill_b)
+
+
+def s32_negate(dst: int, src: int):
+    u48_zero(r_tmp)
+    s32_sign_extend48(src)
+    u48_sub(dst, r_tmp, src)
+    s32_sign_extend48(dst)
+
+
+def s32_abs_to_u48(dst: int, src: int) -> int:
+    ds = cpu.ds()
+    if s32_is_neg(src) == 1:
+        s32_negate(dst, src)
+        mem.write8(ds, dst + 4, 0)
+        mem.write8(ds, dst + 5, 0)
+        return 1
+    u48_copy(dst, src)
+    mem.write8(ds, dst + 4, 0)
+    mem.write8(ds, dst + 5, 0)
+    return 0
+
+
+def u48_apply_sign_s32(dst: int, mag: int, neg: int):
+    u48_copy(dst, mag)
+    mem.write8(cpu.ds(), dst + 3, mem.read8(cpu.ds(), dst + 3) & 127)
+    s32_sign_extend48(dst)
+    if neg == 1:
+        s32_negate(dst, dst)
+
+
+# Integer Newton-Raphson Square Root on 48-bit unsigned N: x_{k+1} = (x_k + N / x_k) / 2
+def u48_isqrt_newton(dst: int, n_in: int):
+    if u48_is_zero(n_in) == 1:
+        u48_zero(dst)
+        return
+    # Initial guess x = (n_in >> 16) + 256 (always positive, fast convergence!)
+    u48_copy(r_nx, n_in)
+    k = 0
+    while k < 12:
+        u48_shr1(r_nx)
+        k = k + 1
+    if u48_is_zero(r_nx) == 1:
+        u48_set_u16(r_nx, 16)
+
+    iter_c = 0
+    while iter_c < 28:
+        u48_divmod(r_ny, r_tmp, n_in, r_nx)
+        u48_add(r_ny, r_nx, r_ny)
+        u48_shr1(r_ny)
+        if u48_cmp(r_ny, r_nx) >= 0 and iter_c > 2:
+            if u48_cmp(r_ny, r_nx) == 0:
+                break
+            # Check oscillation by 1 around floor(sqrt(N))
+            u48_sub(r_tmp, r_ny, r_nx)
+            if mem.read8(cpu.ds(), r_tmp) <= 1 and mem.read8(cpu.ds(), r_tmp + 1) == 0:
+                break
+        u48_copy(r_nx, r_ny)
+        iter_c = iter_c + 1
+    u48_copy(dst, r_nx)
+
+
+# Convert scaled x100 register -> signed 32-bit integer (reg / 100) into r_a
+def get_int32_bytes(src_scaled: int, out4: int):
+    neg = s32_abs_to_u48(r_a, src_scaled)
+    u48_set_u16(r_c100, 100)
+    u48_divmod(r_b, r_tmp, r_a, r_c100)
+    u48_apply_sign_s32(out4, r_b, neg)
+
+
+def set_scaled_from_int32(dst_scaled: int, int4: int):
+    neg = s32_abs_to_u48(r_a, int4)
+    u48_set_u16(r_c100, 100)
+    u48_mul(r_b, r_a, r_c100)
+    u48_apply_sign_s32(dst_scaled, r_b, neg)
+
+
+# ==============================================================================
+# Parsing User Entry & Formatting DEC (x100) / HEX (32b) / BIN (16b)
+# ==============================================================================
+
+def reset_entry_state():
+    global entering, entry_len, entry_neg, entry_has_dot
+    entering = 0
+    entry_len = 0
+    entry_neg = 0
+    entry_has_dot = 0
+    mem.fill(cpu.ds(), entry_buf, 0, 20)
+
+
+def parse_entry_to_reg(dst_reg: int):
+    ds = cpu.ds()
+    u48_zero(r_a)
+    u48_set_u16(r_c100, 100)
+
+    if base_mode == 10:
+        u48_set_u16(r_b, 10)
+        frac_digits = 0
+        seen_dot = 0
+        i = 0
+        while i < entry_len:
+            ch = mem.read8(ds, entry_buf + i)
+            if ch == 46:
+                seen_dot = 1
+            elif ch >= 48 and ch <= 57:
+                if seen_dot == 0 or frac_digits < 2:
+                    u48_mul(r_a, r_a, r_b)
+                    u48_set_u16(r_tmp, ch - 48)
+                    u48_add(r_a, r_a, r_tmp)
+                    if seen_dot == 1:
+                        frac_digits = frac_digits + 1
+            i = i + 1
+        while frac_digits < 2:
+            u48_mul(r_a, r_a, r_b)
+            frac_digits = frac_digits + 1
+        u48_apply_sign_s32(dst_reg, r_a, entry_neg)
+    else:
+        radix = 16
+        if base_mode == 2:
+            radix = 2
+        u48_set_u16(r_b, radix)
+        i = 0
+        while i < entry_len:
+            ch = mem.read8(ds, entry_buf + i)
+            dv = 0
+            if ch >= 48 and ch <= 57:
+                dv = ch - 48
+            elif ch >= 65 and ch <= 70:
+                dv = ch - 55
+            u48_mul(r_a, r_a, r_b)
+            u48_set_u16(r_tmp, dv)
+            u48_add(r_a, r_a, r_tmp)
+            i = i + 1
+        # Keep raw 32-bit unsigned bit pattern -> signed 32 -> x100 scaled
+        s32_sign_extend48(r_a)
+        set_scaled_from_int32(dst_reg, r_a)
+
+
+def commit_entry_to_cur():
+    if entering == 0:
+        return
+    parse_entry_to_reg(cur_reg)
+    reset_entry_state()
+
+
+def format_op_badge():
+    ds = cpu.ds()
+    mem.fill(ds, op_str, 0, 4)
+    ch = 0
+    if pending_op == OP_ADD:
+        ch = 43
+    elif pending_op == OP_SUB:
+        ch = 45
+    elif pending_op == OP_MUL:
+        ch = 42
+    elif pending_op == OP_DIV:
+        ch = 47
+    elif pending_op == OP_MOD:
+        ch = 37
+    elif pending_op == OP_POW:
+        ch = 94
+    if pending_op == OP_AND:
+        ch = 38
+    elif pending_op == OP_OR:
+        ch = 124
+    elif pending_op == OP_XOR:
+        ch = 88
+    elif pending_op == OP_SHL:
+        ch = 60
+    elif pending_op == OP_SHR:
+        ch = 62
+    if ch != 0:
+        mem.write8(ds, op_str, ch)
+
+
+def format_all_readouts():
+    ds = cpu.ds()
+    mem.fill(ds, disp_str, 0, 32)
+    mem.fill(ds, hex_str, 0, 16)
+    mem.fill(ds, bin_str, 0, 24)
+    format_op_badge()
+
+    if err_flag == 1:
+        mem.copy_str(ds, disp_str, ds, mem.addr("ERR"), 4)
+        mem.copy_str(ds, hex_str, ds, mem.addr("--------"), 9)
+        mem.copy_str(ds, bin_str, ds, mem.addr("----------------"), 17)
+        return
+
+    if entering == 1:
+        parse_entry_to_reg(r_prev)
+    else:
+        u48_copy(r_prev, cur_reg)
+
+    # Format 32-bit HEX (8 nibbles) & 16-bit BIN (grouped 4x4) from active value
+    get_int32_bytes(r_prev, r_tmp)
+    hsrc = mem.addr(HEX_DIGITS)
+    bi = 3
+    hp = 0
+    while bi >= 0:
+        bv = mem.read8(ds, r_tmp + bi)
+        mem.write8(ds, hex_str + hp, mem.read8(ds, hsrc + (cpu.shr(bv, 4) & 15)))
+        mem.write8(ds, hex_str + hp + 1, mem.read8(ds, hsrc + (bv & 15)))
+        hp = hp + 2
+        bi = bi - 1
+
+    # Lower 16 bits in grouped binary: "XXXX XXXX XXXX XXXX"
+    w16 = mem.read8(ds, r_tmp) | cpu.shl(mem.read8(ds, r_tmp + 1), 8)
+    bp = 0
+    bit = 15
+    while bit >= 0:
+        if (w16 & cpu.shl(1, bit)) != 0:
+            mem.write8(ds, bin_str + bp, 49)
+        else:
+            mem.write8(ds, bin_str + bp, 48)
+        bp = bp + 1
+        if bit == 12 or bit == 8 or bit == 4:
+            mem.write8(ds, bin_str + bp, 32)
+            bp = bp + 1
+        bit = bit - 1
+
+    if entering == 1:
+        pos = 0
+        if entry_neg == 1 and base_mode == 10:
+            mem.write8(ds, disp_str, 45)
+            pos = 1
+        if entry_len == 0:
+            mem.write8(ds, disp_str + pos, 48)
+        else:
+            cpy_n = entry_len
+            if cpy_n > 26:
+                cpy_n = 26
+            mem.copy(ds, disp_str + pos, ds, entry_buf, cpy_n)
+    elif base_mode == 16:
+        hs = 0
+        while hs < 7 and mem.read8(ds, hex_str + hs) == 48:
+            hs = hs + 1
+        mem.copy_str(ds, disp_str, ds, hex_str + hs, 8 - hs)
+    elif base_mode == 2:
+        started = 0
+        pos = 0
+        bit = 15
+        while bit >= 0:
+            if (w16 & cpu.shl(1, bit)) != 0:
+                started = 1
+                mem.write8(ds, disp_str + pos, 49)
+                pos = pos + 1
+            elif started == 1 or bit == 0:
+                mem.write8(ds, disp_str + pos, 48)
+                pos = pos + 1
+            bit = bit - 1
+    else:
+        neg = s32_abs_to_u48(r_a, cur_reg)
+        u48_set_u16(r_c100, 100)
+        u48_divmod(r_b, r_tmp, r_a, r_c100)
+        frac = mem.read8(ds, r_tmp)
+
+        pos = 0
+        if neg == 1 and u48_is_zero(r_a) == 0:
+            mem.write8(ds, disp_str, 45)
+            pos = 1
+
+        if u48_is_zero(r_b) == 1:
+            mem.write8(ds, disp_str + pos, 48)
+            pos = pos + 1
+        else:
+            u48_set_u16(r_c100, 10)
+            dc = 0
+            while u48_is_zero(r_b) == 0 and dc < 14:
+                u48_divmod(r_b, r_tmp, r_b, r_c100)
+                mem.write8(ds, dig_rev + dc, 48 + mem.read8(ds, r_tmp))
+                dc = dc + 1
+            while dc > 0:
+                dc = dc - 1
+                mem.write8(ds, disp_str + pos, mem.read8(ds, dig_rev + dc))
+                pos = pos + 1
+
+        if frac != 0:
+            mem.write8(ds, disp_str + pos, 46)
+            mem.write8(ds, disp_str + pos + 1, 48 + (frac // 10))
+            d2 = frac % 10
+            if d2 != 0:
+                mem.write8(ds, disp_str + pos + 2, 48 + d2)
+
+
+# ==============================================================================
+# Binary & Unary Scientific / Programmer Operations
+# ==============================================================================
+
+def apply_pending_op():
+    global pending_op, err_flag
+    if pending_op == OP_NONE or err_flag == 1:
+        return
+
+    ds = cpu.ds()
+    s32_sign_extend48(lhs_reg)
+    s32_sign_extend48(cur_reg)
+
+    if pending_op == OP_ADD:
+        u48_add(cur_reg, lhs_reg, cur_reg)
+        s32_sign_extend48(cur_reg)
+    elif pending_op == OP_SUB:
+        u48_sub(cur_reg, lhs_reg, cur_reg)
+        s32_sign_extend48(cur_reg)
+    elif pending_op == OP_MUL:
+        n1 = s32_abs_to_u48(r_a, lhs_reg)
+        n2 = s32_abs_to_u48(r_b, cur_reg)
+        u48_mul(r_a, r_a, r_b)
+        u48_set_u16(r_c100, 100)
+        u48_divmod(r_b, r_tmp, r_a, r_c100)
+        u48_apply_sign_s32(cur_reg, r_b, n1 ^ n2)
+    elif pending_op == OP_DIV:
+        if u48_is_zero(cur_reg) == 1:
+            err_flag = 1
+            pending_op = OP_NONE
+            return
+        n1 = s32_abs_to_u48(r_a, lhs_reg)
+        n2 = s32_abs_to_u48(r_b, cur_reg)
+        u48_set_u16(r_c100, 100)
+        u48_mul(r_a, r_a, r_c100)
+        u48_divmod(r_b, r_tmp, r_a, r_b)
+        u48_apply_sign_s32(cur_reg, r_b, n1 ^ n2)
+    elif pending_op == OP_MOD:
+        if u48_is_zero(cur_reg) == 1:
+            err_flag = 1
+            pending_op = OP_NONE
+            return
+        n1 = s32_abs_to_u48(r_a, lhs_reg)
+        s32_abs_to_u48(r_b, cur_reg)
+        u48_divmod(r_q, r_tmp, r_a, r_b)
+        u48_apply_sign_s32(cur_reg, r_tmp, n1)
+    elif pending_op == OP_POW:
+        # Integer exponent from cur_reg // 100 (0..16)
+        get_int32_bytes(cur_reg, r_tmp)
+        if s32_is_neg(r_tmp) == 1:
+            u48_zero(cur_reg)
+        else:
+            exp_n = mem.read8(ds, r_tmp)
+            if exp_n > 16:
+                exp_n = 16
+            u48_set_u16(cur_reg, 100)
+            k = 0
+            while k < exp_n:
+                n1 = s32_abs_to_u48(r_a, cur_reg)
+                n2 = s32_abs_to_u48(r_b, lhs_reg)
+                u48_mul(r_a, r_a, r_b)
+                u48_set_u16(r_c100, 100)
+                u48_divmod(r_b, r_tmp, r_a, r_c100)
+                u48_apply_sign_s32(cur_reg, r_b, n1 ^ n2)
+                k = k + 1
+    else:
+        # Bitwise 32-bit operations: AND, OR, XOR, SHL, SHR
+        get_int32_bytes(lhs_reg, r_a)
+        get_int32_bytes(cur_reg, r_b)
+        if pending_op == OP_AND:
+            i = 0
+            while i < 4:
+                mem.write8(ds, r_a + i, mem.read8(ds, r_a + i) & mem.read8(ds, r_b + i))
+                i = i + 1
+        elif pending_op == OP_OR:
+            i = 0
+            while i < 4:
+                mem.write8(ds, r_a + i, mem.read8(ds, r_a + i) | mem.read8(ds, r_b + i))
+                i = i + 1
+        elif pending_op == OP_XOR:
+            i = 0
+            while i < 4:
+                mem.write8(ds, r_a + i, mem.read8(ds, r_a + i) ^ mem.read8(ds, r_b + i))
+                i = i + 1
+        elif pending_op == OP_SHL:
+            cnt = mem.read8(ds, r_b) & 31
+            k = 0
+            while k < cnt:
+                u48_shl1(r_a)
+                k = k + 1
+        elif pending_op == OP_SHR:
+            cnt = mem.read8(ds, r_b) & 31
+            mem.write8(ds, r_a + 4, 0)
+            mem.write8(ds, r_a + 5, 0)
+            k = 0
+            while k < cnt:
+                u48_shr1(r_a)
+                k = k + 1
+        s32_sign_extend48(r_a)
+        set_scaled_from_int32(cur_reg, r_a)
+
+    pending_op = OP_NONE
+
+
+def press_binary_op(op_id: int):
+    global pending_op
+    if err_flag == 1:
+        return
+    commit_entry_to_cur()
+    if pending_op != OP_NONE:
+        apply_pending_op()
+    u48_copy(lhs_reg, cur_reg)
+    pending_op = op_id
+
+
+def press_sqrt():
+    global err_flag
+    if err_flag == 1:
+        return
+    commit_entry_to_cur()
+    if s32_is_neg(cur_reg) == 1:
+        err_flag = 1
+        return
+    s32_abs_to_u48(r_a, cur_reg)
+    u48_set_u16(r_c100, 100)
+    u48_mul(r_a, r_a, r_c100)
+    u48_isqrt_newton(r_b, r_a)
+    u48_apply_sign_s32(cur_reg, r_b, 0)
+
+
+def press_bitwise_not():
+    if err_flag == 1:
+        return
+    commit_entry_to_cur()
+    ds = cpu.ds()
+    get_int32_bytes(cur_reg, r_a)
+    # 16-bit programmer NOT (~w16) so 0x00FF -> 0xFF00 cleanly
+    mem.write8(ds, r_a, mem.read8(ds, r_a) ^ 255)
+    mem.write8(ds, r_a + 1, mem.read8(ds, r_a + 1) ^ 255)
+    mem.write8(ds, r_a + 2, 0)
+    mem.write8(ds, r_a + 3, 0)
+    set_scaled_from_int32(cur_reg, r_a)
+
+
+def press_negate():
+    global entry_neg
+    if err_flag == 1:
+        return
+    if entering == 1:
+        entry_neg = 1 - entry_neg
+    else:
+        s32_negate(cur_reg, cur_reg)
+
+
+def press_clear_all():
+    global pending_op, err_flag
+    u48_zero(cur_reg)
+    u48_zero(lhs_reg)
+    pending_op = OP_NONE
+    err_flag = 0
+    reset_entry_state()
+
+
+def press_digit_char(ch: int):
+    global entering, entry_len, entry_has_dot, err_flag, base_mode
+    if err_flag == 1:
+        press_clear_all()
+    ds = cpu.ds()
+    if ch == 46:
+        if base_mode != 10 or entry_has_dot == 1:
+            return
+        if entering == 0:
+            entering = 1
+            mem.write8(ds, entry_buf, 48)
+            entry_len = 1
+        if entry_len < 12:
+            mem.write8(ds, entry_buf + entry_len, 46)
+            entry_len = entry_len + 1
+            entry_has_dot = 1
+        return
+
+    # Validate digit for active base (auto-switch to HEX if A..F clicked!)
+    u = ch
+    if u >= 97 and u <= 102:
+        u = u - 32
+    if u >= 65 and u <= 70:
+        if base_mode != 16:
+            commit_entry_to_cur()
+            base_mode = 16
+    elif base_mode == 2 and u > 49:
+        return
+
+    if entering == 0:
+        reset_entry_state()
+        entering = 1
+
+    max_l = 9
+    if base_mode == 2:
+        max_l = 16
+    if entry_len == 1 and mem.read8(ds, entry_buf) == 48 and entry_has_dot == 0:
+        mem.write8(ds, entry_buf, u)
+        return
+    if entry_len < max_l:
+        mem.write8(ds, entry_buf + entry_len, u)
+        entry_len = entry_len + 1
+
+
+def press_backspace():
+    global entry_len, entry_has_dot
+    if entering == 0 or entry_len == 0:
+        return
+    ds = cpu.ds()
+    entry_len = entry_len - 1
+    if mem.read8(ds, entry_buf + entry_len) == 46:
+        entry_has_dot = 0
+    mem.write8(ds, entry_buf + entry_len, 0)
+
+
+# ==============================================================================
+# Mode 0x13 Renderer: Multi-Base LCD Display + 7x5 Scientific/Programmer Grid
+# ==============================================================================
+
+def render_calc():
+    ds = cpu.ds()
+    format_all_readouts()
+
+    vga.fill_rect(0, 0, 320, 200, bg_col)
+    ui_box(2, 2, 316, 196, win_col, 0)
+    vga.fill_rect(4, 4, 312, 12, acc_col)
+    vga.draw_text(8, 6, "LamaCalc v5.0 - Sci & Prog", color.WHITE)
+    ui_box(302, 5, 12, 10, win_col, 0)
+    vga.draw_text(304, 6, "X", color.BLACK)
+
+    # Multi-line LCD Readout (x=8, y=18, w=304, h=46 -> x=8..311, interior 9..310)
+    ui_box(8, 18, 304, 46, color.BLACK, 1)
+    vga.fill_rect(9, 19, 302, 44, color.BLACK)
+
+    if u48_is_zero(mem_reg) == 0:
+        vga.draw_text(12, 22, "M", color.YELLOW)
+    if base_mode == 10:
+        vga.draw_text(24, 22, "DEC", color.LIGHT_CYAN)
+    elif base_mode == 16:
+        vga.draw_text(24, 22, "HEX", color.YELLOW)
+    else:
+        vga.draw_text(24, 22, "BIN", color.LIGHT_GREEN)
+
+    if mem.read8(ds, op_str) != 0:
+        vga.draw_text(54, 22, mem.read_str(ds, op_str, 1), color.LIGHT_MAGENTA)
+
+    # Right-align main readout cleanly inside x=68..306 (max 29 chars)
+    dlen = mem.str_len(ds, disp_str, 29)
+    dx = 306 - dlen * 8
+    if dx < 68:
+        dx = 68
+    vga.draw_text(dx, 22, mem.read_str(ds, disp_str, 29), color.WHITE)
+
+    # Simultaneous HEX & BIN programmer lines
+    vga.draw_text(12, 37, "HEX 0x", color.DARK_GRAY)
+    vga.draw_text(60, 37, mem.read_str(ds, hex_str, 8), color.LIGHT_CYAN)
+
+    vga.draw_text(12, 50, "BIN", color.DARK_GRAY)
+    vga.draw_text(44, 50, mem.read_str(ds, bin_str, 19), color.LIGHT_GREEN)
+
+    # Base Selector & Memory Row (y=67, h=14, aligned 1:1 with 7 columns below)
+    c_dec = win_col
+    c_hex = win_col
+    c_bin = win_col
+    if base_mode == 10:
+        c_dec = color.CYAN
+    elif base_mode == 16:
+        c_hex = color.CYAN
+    else:
+        c_bin = color.CYAN
+    draw_calc_btn(8, 67, 42, 14, "DEC", c_dec, color.BLACK)
+    draw_calc_btn(52, 67, 42, 14, "HEX", c_hex, color.BLACK)
+    draw_calc_btn(96, 67, 42, 14, "BIN", c_bin, color.BLACK)
+    draw_calc_btn(140, 67, 42, 14, "MC", win_col, color.RED)
+    draw_calc_btn(184, 67, 42, 14, "MR", win_col, color.BLUE)
+    draw_calc_btn(228, 67, 42, 14, "M+", win_col, color.BLUE)
+    draw_calc_btn(272, 67, 40, 14, "Bksp", win_col, color.BLACK)
+
+    # 7 Columns x 5 Rows Button Matrix (x=8 + col*44, w=42 [col6 w=40], y=84 + row*22, h=20)
+    # Row 0: A, B, AND, OR, XOR, AC, /
+    draw_calc_btn(8, 84, 42, 20, "A", win_col, color.BLUE)
+    draw_calc_btn(52, 84, 42, 20, "B", win_col, color.BLUE)
+    draw_calc_btn(96, 84, 42, 20, "AND", win_col, color.BLACK)
+    draw_calc_btn(140, 84, 42, 20, "OR", win_col, color.BLACK)
+    draw_calc_btn(184, 84, 42, 20, "XOR", win_col, color.BLACK)
+    draw_calc_btn(228, 84, 42, 20, "AC", win_col, color.RED)
+    draw_calc_btn(272, 84, 40, 20, "/", win_col, color.BLACK)
+
+    # Row 1: C, D, 7, 8, 9, Sqrt, *
+    draw_calc_btn(8, 106, 42, 20, "C", win_col, color.BLUE)
+    draw_calc_btn(52, 106, 42, 20, "D", win_col, color.BLUE)
+    draw_calc_btn(96, 106, 42, 20, "7", color.WHITE, color.BLACK)
+    draw_calc_btn(140, 106, 42, 20, "8", color.WHITE, color.BLACK)
+    draw_calc_btn(184, 106, 42, 20, "9", color.WHITE, color.BLACK)
+    draw_calc_btn(228, 106, 42, 20, "Sqrt", win_col, color.BLACK)
+    draw_calc_btn(272, 106, 40, 20, "*", win_col, color.BLACK)
+
+    # Row 2: E, F, 4, 5, 6, Pow, -
+    draw_calc_btn(8, 128, 42, 20, "E", win_col, color.BLUE)
+    draw_calc_btn(52, 128, 42, 20, "F", win_col, color.BLUE)
+    draw_calc_btn(96, 128, 42, 20, "4", color.WHITE, color.BLACK)
+    draw_calc_btn(140, 128, 42, 20, "5", color.WHITE, color.BLACK)
+    draw_calc_btn(184, 128, 42, 20, "6", color.WHITE, color.BLACK)
+    draw_calc_btn(228, 128, 42, 20, "Pow", win_col, color.BLACK)
+    draw_calc_btn(272, 128, 40, 20, "-", win_col, color.BLACK)
+
+    # Row 3: SHL, SHR, 1, 2, 3, %, +
+    draw_calc_btn(8, 150, 42, 20, "SHL", win_col, color.BLACK)
+    draw_calc_btn(52, 150, 42, 20, "SHR", win_col, color.BLACK)
+    draw_calc_btn(96, 150, 42, 20, "1", color.WHITE, color.BLACK)
+    draw_calc_btn(140, 150, 42, 20, "2", color.WHITE, color.BLACK)
+    draw_calc_btn(184, 150, 42, 20, "3", color.WHITE, color.BLACK)
+    draw_calc_btn(228, 150, 42, 20, "%", win_col, color.BLACK)
+    draw_calc_btn(272, 150, 40, 20, "+", win_col, color.BLACK)
+
+    # Row 4: NOT, +/-, 0 (wide: x=96, w=86), ., = (wide: x=228, w=84)
+    draw_calc_btn(8, 172, 42, 20, "NOT", win_col, color.BLACK)
+    draw_calc_btn(52, 172, 42, 20, "+/-", win_col, color.BLACK)
+    draw_calc_btn(96, 172, 86, 20, "0", color.WHITE, color.BLACK)
+    draw_calc_btn(184, 172, 42, 20, ".", color.WHITE, color.BLACK)
+    draw_calc_btn(228, 172, 84, 20, "=", acc_col, color.WHITE)
+
+
+def grid_col_at(mx: int, row: int) -> int:
+    if mx < 8 or mx >= 312:
+        return -1
+    if row == 4:
+        if mx >= 96 and mx < 182:
+            return 2
+        if mx >= 228 and mx < 312:
+            return 5
+    col = (mx - 8) // 44
+    rel_x = (mx - 8) % 44
+    if col < 6:
+        if rel_x < 42:
+            return col
+        return -1
+    if col == 6 and rel_x < 40:
+        return 6
+    return -1
+
+
+def handle_grid_click(mx: int, my: int) -> int:
+    global base_mode, err_flag
+    # Top mode/memory strip (y=67..80, exact h=14)
+    if my >= 67 and my < 81:
+        tcol = grid_col_at(mx, 0)
+        if tcol < 0:
+            return 0
+        if tcol == 0:
+            commit_entry_to_cur()
+            base_mode = 10
+        elif tcol == 1:
+            commit_entry_to_cur()
+            base_mode = 16
+        elif tcol == 2:
+            commit_entry_to_cur()
+            base_mode = 2
+        elif tcol == 3:
+            u48_zero(mem_reg)
+        elif tcol == 4:
+            err_flag = 0
+            reset_entry_state()
+            u48_copy(cur_reg, mem_reg)
+        elif tcol == 5:
+            commit_entry_to_cur()
+            s32_sign_extend48(mem_reg)
+            s32_sign_extend48(cur_reg)
+            u48_add(mem_reg, mem_reg, cur_reg)
+            s32_sign_extend48(mem_reg)
+        elif tcol == 6:
+            press_backspace()
+        return 1
+
+    if my < 84 or my >= 192:
+        return 0
+    row = (my - 84) // 22
+    rel_y = (my - 84) % 22
+    if row > 4 or rel_y >= 20:
+        return 0
+    col = grid_col_at(mx, row)
+    if col < 0:
+        return 0
+
+    if row == 0:
+        if col == 0:
+            press_digit_char(65)
+        elif col == 1:
+            press_digit_char(66)
+        elif col == 2:
+            press_binary_op(OP_AND)
+        elif col == 3:
+            press_binary_op(OP_OR)
+        elif col == 4:
+            press_binary_op(OP_XOR)
+        elif col == 5:
+            press_clear_all()
+        elif col == 6:
+            press_binary_op(OP_DIV)
+    elif row == 1:
+        if col == 0:
+            press_digit_char(67)
+        elif col == 1:
+            press_digit_char(68)
+        elif col == 2:
+            press_digit_char(55)
+        elif col == 3:
+            press_digit_char(56)
+        elif col == 4:
+            press_digit_char(57)
+        elif col == 5:
+            press_sqrt()
+        elif col == 6:
+            press_binary_op(OP_MUL)
+    elif row == 2:
+        if col == 0:
+            press_digit_char(69)
+        elif col == 1:
+            press_digit_char(70)
+        elif col == 2:
+            press_digit_char(52)
+        elif col == 3:
+            press_digit_char(53)
+        elif col == 4:
+            press_digit_char(54)
+        elif col == 5:
+            press_binary_op(OP_POW)
+        elif col == 6:
+            press_binary_op(OP_SUB)
+    elif row == 3:
+        if col == 0:
+            press_binary_op(OP_SHL)
+        elif col == 1:
+            press_binary_op(OP_SHR)
+        elif col == 2:
+            press_digit_char(49)
+        elif col == 3:
+            press_digit_char(50)
+        elif col == 4:
+            press_digit_char(51)
+        elif col == 5:
+            press_binary_op(OP_MOD)
+        elif col == 6:
+            press_binary_op(OP_ADD)
+    elif row == 4:
+        if col == 0:
+            press_bitwise_not()
+        elif col == 1:
+            press_negate()
+        elif col == 2 or col == 3:
+            press_digit_char(48)
+        elif col == 4:
+            press_digit_char(46)
+        else:
+            commit_entry_to_cur()
+            apply_pending_op()
+    return 1
+
+
+def main():
+    load_sys_theme()
+    press_clear_all()
+    u48_zero(mem_reg)
+
+    vga.init(0x13)
+    vga.use_buffer()
+    mouse.init()
+
+    mx = mouse.x()
+    my = mouse.y()
+    prev_btn = mouse.click()
+
+    render_calc()
+    mouse.draw(mx, my)
+
+    running = 1
+    while running == 1:
+        need_redraw = 0
+
+        mouse.update()
+        mx = mouse.x()
+        my = mouse.y()
+        btn = mouse.click()
+        just_clicked = 0
+        if btn == 1 and prev_btn == 0:
+            just_clicked = 1
+        prev_btn = btn
+
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            if k == keyb.ESC or ka == 27:
+                running = 0
+            elif k == keyb.BACKSPACE or ka == 8:
+                press_backspace()
+                need_redraw = 1
+            elif k == keyb.DELETE:
+                press_clear_all()
+                need_redraw = 1
+            elif k == keyb.ENTER or ka == 13 or ka == 61:
+                commit_entry_to_cur()
+                apply_pending_op()
+                need_redraw = 1
+            elif (ka >= 48 and ka <= 57) or ka == 46:
+                press_digit_char(ka)
+                need_redraw = 1
+            elif (ka >= 65 and ka <= 70) or (ka >= 97 and ka <= 102):
+                press_digit_char(ka)
+                need_redraw = 1
+            elif ka == 43:
+                press_binary_op(OP_ADD)
+                need_redraw = 1
+            elif ka == 45:
+                press_binary_op(OP_SUB)
+                need_redraw = 1
+            elif ka == 42:
+                press_binary_op(OP_MUL)
+                need_redraw = 1
+            elif ka == 47:
+                press_binary_op(OP_DIV)
+                need_redraw = 1
+            elif ka == 37:
+                press_binary_op(OP_MOD)
+                need_redraw = 1
+            elif ka == 94:
+                press_binary_op(OP_POW)
+                need_redraw = 1
+            elif ka == 38:
+                press_binary_op(OP_AND)
+                need_redraw = 1
+            elif ka == 124:
+                press_binary_op(OP_OR)
+                need_redraw = 1
+            elif ka == 60:
+                press_binary_op(OP_SHL)
+                need_redraw = 1
+            elif ka == 62:
+                press_binary_op(OP_SHR)
+                need_redraw = 1
+            elif ka == 126:
+                press_bitwise_not()
+                need_redraw = 1
+            elif ka == 113 or ka == 81:
+                press_sqrt()
+                need_redraw = 1
+
+        if just_clicked == 1:
+            if mx >= 302 and mx < 314 and my >= 5 and my < 15:
+                running = 0
+            elif handle_grid_click(mx, my) == 1:
+                need_redraw = 1
+
+        if running == 1 and need_redraw == 1:
+            render_calc()
+            mouse.draw(mx, my)
+
+        cpu.idle()
+
+    while mouse.click() == 1:
+        mouse.update()
+    mouse.shutdown()
+    vga.reset()
+
+
+main()

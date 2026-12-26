@@ -1,0 +1,160 @@
+# ==============================================================================
+# LamaOS v5.0 - FAT12 File & Directory Stat Inspector (stat.tns)
+# Uses real Syscall 44 (stat + is_dir + free_kb) and VFS FD header inspection.
+# ==============================================================================
+import color
+import cpu
+import mem
+from api.sys_api import sys_get_arg, sys_get_cwd
+from api.fs_api import fs_stat, fs_is_dir, fs_free_kb, fs_open, fs_read_fd, fs_close
+
+def pad2(n: int) -> str:
+    if n < 10:
+        return "0" + str(n)
+    return str(n)
+
+def hex2(val: int) -> str:
+    digits = "0123456789ABCDEF"
+    return digits[cpu.shr(val, 4) & 0x0F] + digits[val & 0x0F]
+
+def hex4(val: int) -> str:
+    return hex2(cpu.shr(val, 8) & 0xFF) + hex2(val & 0xFF)
+
+def u32_str(lo: int, hi: int) -> str:
+    if lo == 0 and hi == 0:
+        return "0"
+    b = mem.buffer(8)
+    out = mem.buffer(16)
+    ds = cpu.ds()
+    mem.write8(ds, b, cpu.shr(hi, 8) & 0xFF)
+    mem.write8(ds, b + 1, hi & 0xFF)
+    mem.write8(ds, b + 2, cpu.shr(lo, 8) & 0xFF)
+    mem.write8(ds, b + 3, lo & 0xFF)
+    pos = 0
+    while 1:
+        nz = mem.read8(ds, b) | mem.read8(ds, b + 1) | mem.read8(ds, b + 2) | mem.read8(ds, b + 3)
+        if nz == 0:
+            break
+        rem = 0
+        i = 0
+        while i < 4:
+            cur = rem * 256 + mem.read8(ds, b + i)
+            mem.write8(ds, b + i, cur // 10)
+            rem = cur % 10
+            i = i + 1
+        mem.write8(ds, out + pos, 48 + rem)
+        pos = pos + 1
+    # Reverse digits in place
+    l = 0
+    r = pos - 1
+    while l < r:
+        tl = mem.read8(ds, out + l)
+        tr = mem.read8(ds, out + r)
+        mem.write8(ds, out + l, tr)
+        mem.write8(ds, out + r, tl)
+        l = l + 1
+        r = r - 1
+    mem.write8(ds, out + pos, 0)
+    return mem.read_str(ds, out, 15)
+
+def u32_sectors(lo: int, hi: int) -> int:
+    if lo == 0 and hi == 0:
+        return 0
+    # Each 512-byte sector = (hi << 7) + (lo >> 9) + (1 if (lo & 511) != 0)
+    secs = cpu.shl(hi & 0x01FF, 7) + cpu.shr(lo, 9)
+    if (lo & 0x01FF) != 0:
+        secs = secs + 1
+    return secs
+
+def decode_attr(attr: int) -> str:
+    flags = ""
+    if (attr & 0x10) != 0:
+        flags = flags + "DIR "
+    if (attr & 0x20) != 0:
+        flags = flags + "ARC "
+    if (attr & 0x01) != 0:
+        flags = flags + "RO "
+    if (attr & 0x02) != 0:
+        flags = flags + "HID "
+    if (attr & 0x04) != 0:
+        flags = flags + "SYS "
+    if len(flags) == 0:
+        flags = "NONE"
+    return flags.strip()
+
+def main():
+    color.set(color.WHITE)
+    mem.write8(0x0000, 0x04F0, 0x0F)
+    mem.write8(0x0000, 0x04F1, 1)
+    sbuf = mem.buffer(16)
+    hbuf = mem.buffer(16)
+    ds = cpu.ds()
+
+    target = sys_get_arg().strip()
+    if len(target) == 0:
+        if fs_stat("KERNEL.BIN", sbuf) == 0:
+            target = "KERNEL.BIN"
+        else:
+            target = "/"
+
+    rc = fs_stat(target, sbuf)
+    free_kb = fs_free_kb()
+    cwd = sys_get_cwd()
+
+    if rc != 0:
+        print(f"{color.LIGHT_RED}stat: cannot stat '{target}': No such file or directory{color.WHITE}")
+        print(f"{color.WHITE}CWD: {color.LIGHT_CYAN}{cwd}{color.WHITE} | Volume Free: {color.LIGHT_GREEN}{free_kb} KB{color.WHITE}")
+        return
+
+    sz_lo = mem.read16(ds, sbuf)
+    sz_hi = mem.read16(ds, sbuf + 2)
+    attr = mem.read16(ds, sbuf + 4)
+    first_cl = mem.read16(ds, sbuf + 6)
+    is_d = fs_is_dir(target)
+    mtime = mem.read16(ds, sbuf + 10)
+    mdate = mem.read16(ds, sbuf + 12)
+
+    kind = "Regular File"
+    if is_d == 1 or (attr & 0x10) != 0:
+        kind = "Directory"
+
+    sz_txt = u32_str(sz_lo, sz_hi)
+    secs = u32_sectors(sz_lo, sz_hi)
+    aflags = decode_attr(attr)
+
+    yr = 1980 + (cpu.shr(mdate, 9) & 0x7F)
+    mon = cpu.shr(mdate, 5) & 0x0F
+    day = mdate & 0x1F
+    hh = cpu.shr(mtime, 11) & 0x1F
+    mm = cpu.shr(mtime, 5) & 0x3F
+
+    print(f"{color.LIGHT_CYAN}=== FAT12 VFS Stat: {color.YELLOW}{target}{color.LIGHT_CYAN} ==={color.WHITE}")
+    print(f"  Type      : {color.LIGHT_GREEN}{kind}{color.WHITE} (is_dir={is_d})")
+    print(f"  Size      : {sz_txt} bytes ({secs} sectors @ 512 B)")
+    print(f"  Cluster   : {first_cl} (0x{hex4(first_cl)})")
+    print(f"  Attrs     : 0x{hex2(attr & 0xFF)} [{color.YELLOW}{aflags}{color.WHITE}]")
+    if mdate != 0:
+        print(f"  Modified  : {yr}-{pad2(mon)}-{pad2(day)} {pad2(hh)}:{pad2(mm)}")
+    print(f"  Disk Free : {free_kb} KB (CWD: {cwd})")
+
+    if is_d == 0 and (sz_lo != 0 or sz_hi != 0):
+        fd = fs_open(target, 0)
+        if fd != 0xFFFF:
+            got = fs_read_fd(fd, hbuf, 16)
+            fs_close(fd)
+            if got > 0 and got != 0xFFFF:
+                hx = ""
+                asc = ""
+                i = 0
+                while i < got:
+                    bv = mem.read8(ds, hbuf + i)
+                    hx = hx + hex2(bv) + " "
+                    if (bv >= 32 and bv <= 126) or (bv >= 128 and bv <= 254):
+                        asc = asc + chr(bv)
+                    else:
+                        asc = asc + "."
+                    i = i + 1
+                print(f"  Header    : {color.LIGHT_CYAN}{hx}{color.WHITE}")
+                print(f"  Preview   : |{color.LIGHT_GREEN}{asc}{color.WHITE}|")
+
+main()

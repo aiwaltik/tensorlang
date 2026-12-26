@@ -1,0 +1,1255 @@
+# ==============================================================================
+# LamaOS v5.0 - LamaChess Grandmaster (Full Legal Rules + Alpha-Beta Minimax AI)
+# ==============================================================================
+import vga
+import keyb
+import mouse
+import cpu
+import mem
+import irq
+from api.sys_api import kticks
+
+BOARD_X = 14
+BOARD_Y = 22
+SQ_SZ = 19
+
+# Piece encoding:
+#   0 = Empty
+#   White (side 0): 1=P, 2=N, 3=B, 4=R, 5=Q, 6=K
+#   Black (side 1): 11=P, 12=N, 13=B, 14=R, 15=Q, 16=K
+# Packed 16-bit move: src | (dst << 6) | (flag << 12)
+#   flag: 0=normal, 1=Queen promo, 2=K-side castle, 3=Q-side castle
+
+board_buf = mem.buffer(64)
+pst_buf = mem.buffer(384)
+ply_moves = mem.buffer(1120)
+ply_scores = mem.buffer(560)
+undo_cap = mem.buffer(8)
+undo_mov = mem.buffer(8)
+undo_cas = mem.buffer(8)
+legal_map = mem.buffer(64)
+hist_src = mem.buffer(6)
+hist_dst = mem.buffer(6)
+hist_pc = mem.buffer(6)
+hist_flg = mem.buffer(6)
+
+MAX_MOVES_PLY = 112
+
+castle_rights = 15
+turn_side = 0
+mode_2p = 0
+ai_depth = 3
+game_state = 0
+in_chk_flag = 0
+sel_sq = -1
+cur_r = 6
+cur_c = 4
+last_from = -1
+last_to = -1
+move_num = 0
+hist_cnt = 0
+root_cnt = 0
+w_king_sq = 60
+b_king_sq = 4
+
+
+def beep(freq: int, dur: int):
+    irq.syscall(27, freq, dur, 0)
+
+
+def silence_speaker():
+    cpu.outb(0x61, cpu.inb(0x61) & 0xFC)
+
+
+def gtext(x: int, y: int, s: str, c: int):
+    vga.draw_text(x, y, s, c)
+
+
+def draw_bevel(x: int, y: int, w: int, h: int, bg: int, sunken: int):
+    hi = 15
+    lo = 8
+    if sunken == 1:
+        hi = 8
+        lo = 15
+    vga.fill_rect(x, y, w, h, bg)
+    vga.hline(x, y, w, hi)
+    vga.vline(x, y, h, hi)
+    vga.hline(x, y + h - 1, w, lo)
+    vga.vline(x + w - 1, y, h, lo)
+
+
+def b_get(sq: int) -> int:
+    return mem.read8(cpu.ds(), board_buf + sq)
+
+
+def b_set(sq: int, val: int):
+    mem.write8(cpu.ds(), board_buf + sq, val)
+
+
+def p_side(p: int) -> int:
+    if p >= 1 and p <= 6:
+        return 0
+    if p >= 11 and p <= 16:
+        return 1
+    return -1
+
+
+def p_type(p: int) -> int:
+    if p >= 11:
+        return p - 10
+    return p
+
+
+def mat_val(pt: int) -> int:
+    if pt == 1:
+        return 100
+    if pt == 2:
+        return 320
+    if pt == 3:
+        return 330
+    if pt == 4:
+        return 500
+    if pt == 5:
+        return 900
+    if pt == 6:
+        return 15000
+    return 0
+
+
+def init_pst():
+    # Precompute 6 * 64 piece-square positional bonuses (biased by +64) for White
+    ds = cpu.ds()
+    r = 0
+    while r < 8:
+        rc = 0
+        if r == 0 or r == 7:
+            rc = -12
+        elif r == 2 or r == 5:
+            rc = 8
+        elif r == 3 or r == 4:
+            rc = 16
+
+        c = 0
+        while c < 8:
+            fc = 0
+            if c == 0 or c == 7:
+                fc = -10
+            elif c == 2 or c == 5:
+                fc = 8
+            elif c == 3 or c == 4:
+                fc = 16
+
+            sq = r * 8 + c
+
+            # 0: Pawn (advance + central control)
+            pv = (6 - r) * 7
+            if (c == 3 or c == 4) and (r == 3 or r == 4):
+                pv = pv + 18
+            elif (c == 3 or c == 4) and r == 6:
+                pv = pv - 8
+            mem.write8(ds, pst_buf + sq, pv + 64)
+
+            # 1: Knight (strong center, avoid rim)
+            nv = fc + rc
+            mem.write8(ds, pst_buf + 64 + sq, nv + 64)
+
+            # 2: Bishop (diagonals & development)
+            bv = (fc // 2) + (rc // 2)
+            if r == 7:
+                bv = bv - 10
+            mem.write8(ds, pst_buf + 128 + sq, bv + 64)
+
+            # 3: Rook (7th rank + central open files)
+            rv = 0
+            if r == 1:
+                rv = 22
+            if c == 3 or c == 4:
+                rv = rv + 6
+            mem.write8(ds, pst_buf + 192 + sq, rv + 64)
+
+            # 4: Queen (mild centrality, avoid early exposure)
+            qv = (fc // 4) + (rc // 4)
+            mem.write8(ds, pst_buf + 256 + sq, qv + 64)
+
+            # 5: King (castled safety on rank 7, penalize exposed middle)
+            kv = -18
+            if r == 7:
+                if c == 6 or c == 2:
+                    kv = 28
+                elif c == 7 or c == 0 or c == 1:
+                    kv = 14
+                else:
+                    kv = 0
+            elif r == 6:
+                kv = -4
+            mem.write8(ds, pst_buf + 320 + sq, kv + 64)
+
+            c = c + 1
+        r = r + 1
+
+
+def reset_board():
+    global castle_rights, turn_side, game_state, in_chk_flag
+    global sel_sq, last_from, last_to, move_num, hist_cnt, w_king_sq, b_king_sq
+
+    mem.fill(cpu.ds(), board_buf, 0, 64)
+    mem.fill(cpu.ds(), legal_map, 0, 64)
+
+    # Black back rank (row 0) and pawns (row 1)
+    b_set(0, 14)
+    b_set(1, 12)
+    b_set(2, 13)
+    b_set(3, 15)
+    b_set(4, 16)
+    b_set(5, 13)
+    b_set(6, 12)
+    b_set(7, 14)
+
+    # White back rank (row 7) and pawns (row 6)
+    b_set(56, 4)
+    b_set(57, 2)
+    b_set(58, 3)
+    b_set(59, 5)
+    b_set(60, 6)
+    b_set(61, 3)
+    b_set(62, 2)
+    b_set(63, 4)
+
+    c = 0
+    while c < 8:
+        b_set(8 + c, 11)
+        b_set(48 + c, 1)
+        c = c + 1
+
+    w_king_sq = 60
+    b_king_sq = 4
+    castle_rights = 15
+    turn_side = 0
+    game_state = 0
+    in_chk_flag = 0
+    sel_sq = -1
+    last_from = -1
+    last_to = -1
+    move_num = 0
+    hist_cnt = 0
+
+
+def is_sq_attacked(sq: int, by_side: int) -> int:
+    ds = cpu.ds()
+    r = sq >> 3
+    c = sq & 7
+    base = 0
+    if by_side == 1:
+        base = 10
+    p_pawn = 1 + base
+    p_knight = 2 + base
+    p_bishop = 3 + base
+    p_rook = 4 + base
+    p_queen = 5 + base
+
+    # 1. Pawn attacks
+    if by_side == 0:
+        if r < 7:
+            if c > 0 and mem.read8(ds, board_buf + (r + 1) * 8 + (c - 1)) == p_pawn:
+                return 1
+            if c < 7 and mem.read8(ds, board_buf + (r + 1) * 8 + (c + 1)) == p_pawn:
+                return 1
+    else:
+        if r > 0:
+            if c > 0 and mem.read8(ds, board_buf + (r - 1) * 8 + (c - 1)) == p_pawn:
+                return 1
+            if c < 7 and mem.read8(ds, board_buf + (r - 1) * 8 + (c + 1)) == p_pawn:
+                return 1
+
+    # 2. Knight L-jumps
+    if r >= 2:
+        if c >= 1 and mem.read8(ds, board_buf + (r - 2) * 8 + (c - 1)) == p_knight:
+            return 1
+        if c <= 6 and mem.read8(ds, board_buf + (r - 2) * 8 + (c + 1)) == p_knight:
+            return 1
+    if r <= 5:
+        if c >= 1 and mem.read8(ds, board_buf + (r + 2) * 8 + (c - 1)) == p_knight:
+            return 1
+        if c <= 6 and mem.read8(ds, board_buf + (r + 2) * 8 + (c + 1)) == p_knight:
+            return 1
+    if c >= 2:
+        if r >= 1 and mem.read8(ds, board_buf + (r - 1) * 8 + (c - 2)) == p_knight:
+            return 1
+        if r <= 6 and mem.read8(ds, board_buf + (r + 1) * 8 + (c - 2)) == p_knight:
+            return 1
+    if c <= 5:
+        if r >= 1 and mem.read8(ds, board_buf + (r - 1) * 8 + (c + 2)) == p_knight:
+            return 1
+        if r <= 6 and mem.read8(ds, board_buf + (r + 1) * 8 + (c + 2)) == p_knight:
+            return 1
+
+    # 3. King adjacent squares (O(1) via tracked king coordinate)
+    ek = w_king_sq
+    if by_side == 1:
+        ek = b_king_sq
+    if ek >= 0:
+        dr = (ek >> 3) - r
+        if dr < 0:
+            dr = -dr
+        dc = (ek & 7) - c
+        if dc < 0:
+            dc = -dc
+        if dr <= 1 and dc <= 1 and (dr != 0 or dc != 0):
+            return 1
+
+    # 4. Orthogonal rays (Rook / Queen)
+    d = 0
+    while d < 4:
+        sr = 0
+        sc = 0
+        if d == 0:
+            sr = -1
+        elif d == 1:
+            sr = 1
+        elif d == 2:
+            sc = -1
+        else:
+            sc = 1
+        nr = r + sr
+        nc = c + sc
+        while nr >= 0 and nr < 8 and nc >= 0 and nc < 8:
+            p = mem.read8(ds, board_buf + nr * 8 + nc)
+            if p != 0:
+                if p == p_rook or p == p_queen:
+                    return 1
+                break
+            nr = nr + sr
+            nc = nc + sc
+        d = d + 1
+
+    # 5. Diagonal rays (Bishop / Queen)
+    d = 0
+    while d < 4:
+        sr = -1
+        sc = -1
+        if d == 1:
+            sr = -1
+            sc = 1
+        elif d == 2:
+            sr = 1
+            sc = -1
+        elif d == 3:
+            sr = 1
+            sc = 1
+        nr = r + sr
+        nc = c + sc
+        while nr >= 0 and nr < 8 and nc >= 0 and nc < 8:
+            p = mem.read8(ds, board_buf + nr * 8 + nc)
+            if p != 0:
+                if p == p_bishop or p == p_queen:
+                    return 1
+                break
+            nr = nr + sr
+            nc = nc + sc
+        d = d + 1
+
+    return 0
+
+
+def find_king(side: int) -> int:
+    if side == 0:
+        return w_king_sq
+    return b_king_sq
+
+
+def in_check(side: int) -> int:
+    ksq = find_king(side)
+    if ksq < 0:
+        return 1
+    return is_sq_attacked(ksq, 1 - side)
+
+
+def make_move(mv: int, ply: int):
+    global castle_rights, w_king_sq, b_king_sq
+    ds = cpu.ds()
+    src = mv & 63
+    dst = (mv >> 6) & 63
+    flg = (mv >> 12) & 7
+
+    mover = mem.read8(ds, board_buf + src)
+    cap = mem.read8(ds, board_buf + dst)
+
+    mem.write8(ds, undo_mov + ply, mover)
+    mem.write8(ds, undo_cap + ply, cap)
+    mem.write8(ds, undo_cas + ply, castle_rights)
+
+    if cap == 6:
+        w_king_sq = -1
+    elif cap == 16:
+        b_king_sq = -1
+
+    if mover == 6:
+        w_king_sq = dst
+    elif mover == 16:
+        b_king_sq = dst
+
+    placed = mover
+    if flg == 1:
+        if mover == 1:
+            placed = 5
+        else:
+            placed = 15
+
+    mem.write8(ds, board_buf + dst, placed)
+    mem.write8(ds, board_buf + src, 0)
+
+    if flg == 2:
+        if src == 60:
+            mem.write8(ds, board_buf + 61, 4)
+            mem.write8(ds, board_buf + 63, 0)
+        elif src == 4:
+            mem.write8(ds, board_buf + 5, 14)
+            mem.write8(ds, board_buf + 7, 0)
+    elif flg == 3:
+        if src == 60:
+            mem.write8(ds, board_buf + 59, 4)
+            mem.write8(ds, board_buf + 56, 0)
+        elif src == 4:
+            mem.write8(ds, board_buf + 3, 14)
+            mem.write8(ds, board_buf + 0, 0)
+
+    # Update castling rights when King or Rooks move or are captured
+    if src == 60 or dst == 60:
+        castle_rights = castle_rights & 12
+    if src == 63 or dst == 63:
+        castle_rights = castle_rights & 14
+    if src == 56 or dst == 56:
+        castle_rights = castle_rights & 13
+    if src == 4 or dst == 4:
+        castle_rights = castle_rights & 3
+    if src == 7 or dst == 7:
+        castle_rights = castle_rights & 11
+    if src == 0 or dst == 0:
+        castle_rights = castle_rights & 7
+
+
+def unmake_move(mv: int, ply: int):
+    global castle_rights, w_king_sq, b_king_sq
+    ds = cpu.ds()
+    src = mv & 63
+    dst = (mv >> 6) & 63
+    flg = (mv >> 12) & 7
+
+    mover = mem.read8(ds, undo_mov + ply)
+    cap = mem.read8(ds, undo_cap + ply)
+    castle_rights = mem.read8(ds, undo_cas + ply)
+
+    mem.write8(ds, board_buf + src, mover)
+    mem.write8(ds, board_buf + dst, cap)
+
+    if mover == 6:
+        w_king_sq = src
+    elif mover == 16:
+        b_king_sq = src
+
+    if cap == 6:
+        w_king_sq = dst
+    elif cap == 16:
+        b_king_sq = dst
+
+    if flg == 2:
+        if src == 60:
+            mem.write8(ds, board_buf + 63, 4)
+            mem.write8(ds, board_buf + 61, 0)
+        elif src == 4:
+            mem.write8(ds, board_buf + 7, 14)
+            mem.write8(ds, board_buf + 5, 0)
+    elif flg == 3:
+        if src == 60:
+            mem.write8(ds, board_buf + 56, 4)
+            mem.write8(ds, board_buf + 59, 0)
+        elif src == 4:
+            mem.write8(ds, board_buf + 0, 14)
+            mem.write8(ds, board_buf + 3, 0)
+
+
+def add_if_legal(src: int, dst: int, flg: int, side: int, ply: int, cnt: int) -> int:
+    if cnt >= MAX_MOVES_PLY:
+        return cnt
+    ds = cpu.ds()
+    mover = mem.read8(ds, board_buf + src)
+    cap = mem.read8(ds, board_buf + dst)
+
+    mv = src | (dst << 6) | (flg << 12)
+    make_move(mv, ply)
+    illegal = in_check(side)
+    unmake_move(mv, ply)
+
+    if illegal == 1:
+        return cnt
+
+    # Compute MVV-LVA ordering score (0..255)
+    sc = 12
+    if cap != 0:
+        sc = 60 + p_type(cap) * 24 - p_type(mover) * 3
+    if flg == 1:
+        sc = sc + 100
+    elif flg == 2 or flg == 3:
+        sc = sc + 28
+    dr = dst >> 3
+    dc = dst & 7
+    if dr >= 2 and dr <= 5 and dc >= 2 and dc <= 5:
+        sc = sc + 6
+    if sc > 250:
+        sc = 250
+
+    mem.write16(ds, ply_moves + (ply * MAX_MOVES_PLY + cnt) * 2, mv)
+    mem.write8(ds, ply_scores + ply * MAX_MOVES_PLY + cnt, sc)
+    return cnt + 1
+
+
+def gen_legal_moves(side: int, ply: int) -> int:
+    ds = cpu.ds()
+    cnt = 0
+    enemy = 1 - side
+    sq = 0
+
+    while sq < 64:
+        p = mem.read8(ds, board_buf + sq)
+        if p != 0 and p_side(p) == side:
+            pt = p_type(p)
+            r = sq >> 3
+            c = sq & 7
+
+            if pt == 1:
+                # Pawn moves: single push, double push, diagonal captures, Queen promotion
+                if side == 0:
+                    nr = r - 1
+                    if nr >= 0:
+                        pf = 0
+                        if nr == 0:
+                            pf = 1
+                        fwd = nr * 8 + c
+                        if mem.read8(ds, board_buf + fwd) == 0:
+                            cnt = add_if_legal(sq, fwd, pf, side, ply, cnt)
+                            if r == 6:
+                                fwd2 = (r - 2) * 8 + c
+                                if mem.read8(ds, board_buf + fwd2) == 0:
+                                    cnt = add_if_legal(sq, fwd2, 0, side, ply, cnt)
+                        if c > 0:
+                            cap_l = nr * 8 + (c - 1)
+                            if p_side(mem.read8(ds, board_buf + cap_l)) == enemy:
+                                cnt = add_if_legal(sq, cap_l, pf, side, ply, cnt)
+                        if c < 7:
+                            cap_r = nr * 8 + (c + 1)
+                            if p_side(mem.read8(ds, board_buf + cap_r)) == enemy:
+                                cnt = add_if_legal(sq, cap_r, pf, side, ply, cnt)
+                else:
+                    nr = r + 1
+                    if nr < 8:
+                        pf = 0
+                        if nr == 7:
+                            pf = 1
+                        fwd = nr * 8 + c
+                        if mem.read8(ds, board_buf + fwd) == 0:
+                            cnt = add_if_legal(sq, fwd, pf, side, ply, cnt)
+                            if r == 1:
+                                fwd2 = (r + 2) * 8 + c
+                                if mem.read8(ds, board_buf + fwd2) == 0:
+                                    cnt = add_if_legal(sq, fwd2, 0, side, ply, cnt)
+                        if c > 0:
+                            cap_l = nr * 8 + (c - 1)
+                            if p_side(mem.read8(ds, board_buf + cap_l)) == enemy:
+                                cnt = add_if_legal(sq, cap_l, pf, side, ply, cnt)
+                        if c < 7:
+                            cap_r = nr * 8 + (c + 1)
+                            if p_side(mem.read8(ds, board_buf + cap_r)) == enemy:
+                                cnt = add_if_legal(sq, cap_r, pf, side, ply, cnt)
+
+            elif pt == 2:
+                # Knight 8 L-jumps
+                k = 0
+                while k < 8:
+                    kr = -2
+                    kc = -1
+                    if k == 1:
+                        kr = -2
+                        kc = 1
+                    elif k == 2:
+                        kr = -1
+                        kc = -2
+                    elif k == 3:
+                        kr = -1
+                        kc = 2
+                    elif k == 4:
+                        kr = 1
+                        kc = -2
+                    elif k == 5:
+                        kr = 1
+                        kc = 2
+                    elif k == 6:
+                        kr = 2
+                        kc = -1
+                    elif k == 7:
+                        kr = 2
+                        kc = 1
+                    nr = r + kr
+                    nc = c + kc
+                    if nr >= 0 and nr < 8 and nc >= 0 and nc < 8:
+                        nsq = nr * 8 + nc
+                        tp = mem.read8(ds, board_buf + nsq)
+                        if tp == 0 or p_side(tp) == enemy:
+                            cnt = add_if_legal(sq, nsq, 0, side, ply, cnt)
+                    k = k + 1
+
+            elif pt == 6:
+                # King 1-square moves + Castling
+                dr = -1
+                while dr <= 1:
+                    nr = r + dr
+                    if nr >= 0 and nr < 8:
+                        dc = -1
+                        while dc <= 1:
+                            nc = c + dc
+                            if nc >= 0 and nc < 8 and (dr != 0 or dc != 0):
+                                nsq = nr * 8 + nc
+                                tp = mem.read8(ds, board_buf + nsq)
+                                if tp == 0 or p_side(tp) == enemy:
+                                    cnt = add_if_legal(sq, nsq, 0, side, ply, cnt)
+                            dc = dc + 1
+                    dr = dr + 1
+
+                if side == 0 and sq == 60:
+                    if (castle_rights & 1) != 0:
+                        if b_get(61) == 0 and b_get(62) == 0 and b_get(63) == 4:
+                            if is_sq_attacked(60, 1) == 0 and is_sq_attacked(61, 1) == 0 and is_sq_attacked(62, 1) == 0:
+                                cnt = add_if_legal(60, 62, 2, 0, ply, cnt)
+                    if (castle_rights & 2) != 0:
+                        if b_get(59) == 0 and b_get(58) == 0 and b_get(57) == 0 and b_get(56) == 4:
+                            if is_sq_attacked(60, 1) == 0 and is_sq_attacked(59, 1) == 0 and is_sq_attacked(58, 1) == 0:
+                                cnt = add_if_legal(60, 58, 3, 0, ply, cnt)
+                elif side == 1 and sq == 4:
+                    if (castle_rights & 4) != 0:
+                        if b_get(5) == 0 and b_get(6) == 0 and b_get(7) == 14:
+                            if is_sq_attacked(4, 0) == 0 and is_sq_attacked(5, 0) == 0 and is_sq_attacked(6, 0) == 0:
+                                cnt = add_if_legal(4, 6, 2, 1, ply, cnt)
+                    if (castle_rights & 8) != 0:
+                        if b_get(3) == 0 and b_get(2) == 0 and b_get(1) == 0 and b_get(0) == 14:
+                            if is_sq_attacked(4, 0) == 0 and is_sq_attacked(3, 0) == 0 and is_sq_attacked(2, 0) == 0:
+                                cnt = add_if_legal(4, 2, 3, 1, ply, cnt)
+
+            else:
+                # Sliding rays: Bishop (4..7), Rook (0..3), Queen (0..7)
+                d_start = 0
+                d_end = 8
+                if pt == 3:
+                    d_start = 4
+                elif pt == 4:
+                    d_end = 4
+
+                d = d_start
+                while d < d_end:
+                    sr = 0
+                    sc = 0
+                    if d == 0:
+                        sr = -1
+                    elif d == 1:
+                        sr = 1
+                    elif d == 2:
+                        sc = -1
+                    elif d == 3:
+                        sc = 1
+                    elif d == 4:
+                        sr = -1
+                        sc = -1
+                    elif d == 5:
+                        sr = -1
+                        sc = 1
+                    elif d == 6:
+                        sr = 1
+                        sc = -1
+                    else:
+                        sr = 1
+                        sc = 1
+
+                    nr = r + sr
+                    nc = c + sc
+                    while nr >= 0 and nr < 8 and nc >= 0 and nc < 8:
+                        nsq = nr * 8 + nc
+                        tp = mem.read8(ds, board_buf + nsq)
+                        if tp == 0:
+                            cnt = add_if_legal(sq, nsq, 0, side, ply, cnt)
+                        else:
+                            if p_side(tp) == enemy:
+                                cnt = add_if_legal(sq, nsq, 0, side, ply, cnt)
+                            break
+                        nr = nr + sr
+                        nc = nc + sc
+                    d = d + 1
+
+        sq = sq + 1
+
+    return cnt
+
+
+def pick_best_move_at(ply: int, start_i: int, cnt: int) -> int:
+    ds = cpu.ds()
+    s_base = ply_scores + ply * MAX_MOVES_PLY
+    m_base = ply_moves + ply * MAX_MOVES_PLY * 2
+    best_i = start_i
+    best_sc = mem.read8(ds, s_base + start_i)
+    j = start_i + 1
+    while j < cnt:
+        sc = mem.read8(ds, s_base + j)
+        if sc > best_sc:
+            best_sc = sc
+            best_i = j
+        j = j + 1
+
+    if best_i != start_i:
+        mem.write8(ds, s_base + best_i, mem.read8(ds, s_base + start_i))
+        mem.write8(ds, s_base + start_i, best_sc)
+        mv_best = mem.read16(ds, m_base + best_i * 2)
+        mv_cur = mem.read16(ds, m_base + start_i * 2)
+        mem.write16(ds, m_base + best_i * 2, mv_cur)
+        mem.write16(ds, m_base + start_i * 2, mv_best)
+        return mv_best
+
+    return mem.read16(ds, m_base + start_i * 2)
+
+
+def eval_board(side: int) -> int:
+    ds = cpu.ds()
+    score_w = 0
+    sq = 0
+    while sq < 64:
+        p = mem.read8(ds, board_buf + sq)
+        if p != 0:
+            if p <= 6:
+                pt = p
+                pst = mem.read8(ds, pst_buf + (pt - 1) * 64 + sq) - 64
+                score_w = score_w + mat_val(pt) + pst
+            else:
+                pt = p - 10
+                mir_sq = (7 - (sq >> 3)) * 8 + (sq & 7)
+                pst = mem.read8(ds, pst_buf + (pt - 1) * 64 + mir_sq) - 64
+                score_w = score_w - mat_val(pt) - pst
+        sq = sq + 1
+
+    if side == 0:
+        return score_w
+    return -score_w
+
+
+def negamax(depth: int, alpha: int, beta: int, side: int, ply: int) -> int:
+    if depth <= 0:
+        return eval_board(side)
+
+    cnt = gen_legal_moves(side, ply)
+    if cnt == 0:
+        if in_check(side) == 1:
+            return -20000 + ply * 20
+        return 0
+
+    i = 0
+    while i < cnt:
+        mv = pick_best_move_at(ply, i, cnt)
+        make_move(mv, ply)
+        val = -negamax(depth - 1, -beta, -alpha, 1 - side, ply + 1)
+        unmake_move(mv, ply)
+        if val >= beta:
+            return beta
+        if val > alpha:
+            alpha = val
+        i = i + 1
+    return alpha
+
+
+def ai_select_move(side: int) -> int:
+    cnt = gen_legal_moves(side, 0)
+    if cnt == 0:
+        return -1
+
+    search_d = ai_depth
+    if cnt > 38 and search_d > 2:
+        search_d = 2
+
+    best_mv = mem.read16(cpu.ds(), ply_moves)
+    best_val = -29000
+    alpha = -29000
+    beta = 29000
+
+    i = 0
+    while i < cnt:
+        mv = pick_best_move_at(0, i, cnt)
+        make_move(mv, 0)
+        val = -negamax(search_d - 1, -beta, -alpha, 1 - side, 1)
+        unmake_move(mv, 0)
+        if val > best_val:
+            best_val = val
+            best_mv = mv
+        if val > alpha:
+            alpha = val
+        i = i + 1
+
+    return best_mv
+
+
+def record_history(mv: int, mover: int):
+    global hist_cnt, move_num
+    ds = cpu.ds()
+    move_num = move_num + 1
+    if hist_cnt < 6:
+        slot = hist_cnt
+        hist_cnt = hist_cnt + 1
+    else:
+        j = 0
+        while j < 5:
+            mem.write8(ds, hist_src + j, mem.read8(ds, hist_src + j + 1))
+            mem.write8(ds, hist_dst + j, mem.read8(ds, hist_dst + j + 1))
+            mem.write8(ds, hist_pc + j, mem.read8(ds, hist_pc + j + 1))
+            mem.write8(ds, hist_flg + j, mem.read8(ds, hist_flg + j + 1))
+            j = j + 1
+        slot = 5
+    mem.write8(ds, hist_src + slot, mv & 63)
+    mem.write8(ds, hist_dst + slot, (mv >> 6) & 63)
+    mem.write8(ds, hist_pc + slot, mover)
+    mem.write8(ds, hist_flg + slot, (mv >> 12) & 7)
+
+
+def refresh_turn_state():
+    global root_cnt, in_chk_flag, game_state
+    in_chk_flag = in_check(turn_side)
+    root_cnt = gen_legal_moves(turn_side, 0)
+    if root_cnt == 0:
+        if in_chk_flag == 1:
+            if turn_side == 0:
+                game_state = 2
+            else:
+                game_state = 1
+            beep(523, 1)
+            beep(784, 2)
+        else:
+            game_state = 3
+            beep(440, 2)
+    else:
+        game_state = 0
+        if in_chk_flag == 1:
+            beep(880, 1)
+
+
+def refresh_legal_highlights():
+    ds = cpu.ds()
+    mem.fill(ds, legal_map, 0, 64)
+    if sel_sq < 0 or game_state != 0:
+        return
+    i = 0
+    while i < root_cnt:
+        mv = mem.read16(ds, ply_moves + i * 2)
+        if (mv & 63) == sel_sq:
+            dst = (mv >> 6) & 63
+            mem.write8(ds, legal_map + dst, 1)
+        i = i + 1
+
+
+def find_root_legal_move(src: int, dst: int) -> int:
+    ds = cpu.ds()
+    i = 0
+    while i < root_cnt:
+        mv = mem.read16(ds, ply_moves + i * 2)
+        if (mv & 63) == src and ((mv >> 6) & 63) == dst:
+            return mv
+        i = i + 1
+    return -1
+
+
+def commit_move(mv: int):
+    global turn_side, sel_sq, last_from, last_to
+    mover = b_get(mv & 63)
+    cap = b_get((mv >> 6) & 63)
+    make_move(mv, 0)
+    last_from = mv & 63
+    last_to = (mv >> 6) & 63
+    sel_sq = -1
+    mem.fill(cpu.ds(), legal_map, 0, 64)
+    record_history(mv, mover)
+    turn_side = 1 - turn_side
+    if cap != 0:
+        beep(600, 1)
+    else:
+        beep(480, 1)
+    refresh_turn_state()
+
+
+def file_str(c: int) -> str:
+    if c == 0:
+        return "a"
+    if c == 1:
+        return "b"
+    if c == 2:
+        return "c"
+    if c == 3:
+        return "d"
+    if c == 4:
+        return "e"
+    if c == 5:
+        return "f"
+    if c == 6:
+        return "g"
+    return "h"
+
+
+def p_letter(p: int) -> str:
+    pt = p_type(p)
+    if pt == 1:
+        return "P"
+    if pt == 2:
+        return "N"
+    if pt == 3:
+        return "B"
+    if pt == 4:
+        return "R"
+    if pt == 5:
+        return "Q"
+    return "K"
+
+
+def fmt_sq(sq: int) -> str:
+    return file_str(sq & 7) + str(8 - (sq >> 3))
+
+
+def fmt_hist_entry(slot: int) -> str:
+    ds = cpu.ds()
+    src = mem.read8(ds, hist_src + slot)
+    dst = mem.read8(ds, hist_dst + slot)
+    pc = mem.read8(ds, hist_pc + slot)
+    flg = mem.read8(ds, hist_flg + slot)
+    side_ch = "W:"
+    if pc >= 11:
+        side_ch = "B:"
+    if flg == 2:
+        return side_ch + "O-O"
+    if flg == 3:
+        return side_ch + "O-O-O"
+    s = side_ch + p_letter(pc) + fmt_sq(src) + "-" + fmt_sq(dst)
+    if flg == 1:
+        s = s + "Q"
+    return s
+
+
+def draw_piece(sx: int, sy: int, p: int):
+    ch = p_letter(p)
+    if p <= 6:
+        # Ivory/Royal White piece badge with crisp black outline
+        vga.fill_rect(sx + 3, sy + 3, 13, 13, 15)
+        vga.rect(sx + 2, sy + 2, 15, 15, 0)
+        vga.hline(sx + 4, sy + 14, 11, 1)
+        gtext(sx + 6, sy + 5, ch, 1)
+    else:
+        # Obsidian/Gold Black piece badge with bright gold outline
+        vga.fill_rect(sx + 3, sy + 3, 13, 13, 0)
+        vga.rect(sx + 2, sy + 2, 15, 15, 14)
+        vga.hline(sx + 4, sy + 14, 11, 4)
+        gtext(sx + 6, sy + 5, ch, 14)
+
+
+def render_frame(thinking: int):
+    ds = cpu.ds()
+    vga.fill_rect(0, 0, 320, 200, 3)
+    draw_bevel(4, 4, 312, 192, 7, 0)
+    vga.fill_rect(6, 6, 308, 12, 1)
+    if mode_2p == 1:
+        gtext(10, 8, "LamaChess v5.0 - 2-Player FIDE", 15)
+    else:
+        gtext(10, 8, "LamaChess v5.0 - AlphaBeta AI D" + str(ai_depth), 15)
+    draw_bevel(302, 7, 10, 10, 12, 0)
+    gtext(303, 8, "X", 15)
+
+    # Board frame
+    draw_bevel(BOARD_X - 2, BOARD_Y - 2, 156, 156, 0, 1)
+    ksq_chk = -1
+    if in_chk_flag == 1:
+        ksq_chk = find_king(turn_side)
+
+    r = 0
+    while r < 8:
+        c = 0
+        while c < 8:
+            sq = r * 8 + c
+            sx = BOARD_X + c * SQ_SZ
+            sy = BOARD_Y + r * SQ_SZ
+
+            bg = 8
+            if ((r + c) & 1) == 0:
+                bg = 15
+            if sq == last_from or sq == last_to:
+                bg = 11
+            if sq == sel_sq:
+                bg = 14
+            if sq == ksq_chk:
+                bg = 12
+
+            vga.fill_rect(sx, sy, SQ_SZ, SQ_SZ, bg)
+
+            p = mem.read8(ds, board_buf + sq)
+            if p != 0:
+                draw_piece(sx, sy, p)
+
+            # Legal move target dot / capture bracket
+            is_leg = mem.read8(ds, legal_map + sq)
+            if is_leg == 1:
+                if p == 0:
+                    vga.fill_rect(sx + 7, sy + 7, 5, 5, 2)
+                    vga.rect(sx + 6, sy + 6, 7, 7, 15)
+                else:
+                    vga.rect(sx + 1, sy + 1, SQ_SZ - 2, SQ_SZ - 2, 10)
+
+            if r == cur_r and c == cur_c:
+                vga.rect(sx, sy, SQ_SZ, SQ_SZ, 9)
+                if is_leg == 0 or p == 0:
+                    vga.rect(sx + 1, sy + 1, SQ_SZ - 2, SQ_SZ - 2, 14)
+
+            c = c + 1
+        gtext(BOARD_X - 9, BOARD_Y + r * SQ_SZ + 6, str(8 - r), 0)
+        r = r + 1
+
+    c = 0
+    while c < 8:
+        gtext(BOARD_X + c * SQ_SZ + 6, BOARD_Y + 155, file_str(c), 0)
+        c = c + 1
+
+    # Right sidebar: Status + Move History (x=172..309, inner x=173..308)
+    draw_bevel(172, 20, 138, 120, 15, 1)
+    vga.fill_rect(174, 22, 134, 13, 15)
+    if thinking == 1:
+        vga.fill_rect(174, 22, 134, 13, 4)
+        gtext(184, 25, "AI THINKING...", 15)
+    elif game_state == 1:
+        vga.fill_rect(174, 22, 134, 13, 2)
+        gtext(177, 25, "MATE! WHITE WINS", 15)
+    elif game_state == 2:
+        vga.fill_rect(174, 22, 134, 13, 4)
+        gtext(177, 25, "MATE! BLACK WINS", 15)
+    elif game_state == 3:
+        vga.fill_rect(174, 22, 134, 13, 5)
+        gtext(181, 25, "STALEMATE! DRAW", 15)
+    elif in_chk_flag == 1:
+        vga.fill_rect(174, 22, 134, 13, 12)
+        if turn_side == 0:
+            gtext(177, 25, "CHECK! W to Move", 15)
+        else:
+            gtext(177, 25, "CHECK! B to Move", 15)
+    else:
+        if turn_side == 0:
+            gtext(176, 25, "White to Move", 1)
+        else:
+            gtext(176, 25, "Black to Move", 0)
+
+    vga.hline(175, 36, 132, 8)
+    vga.fill_rect(174, 38, 134, 81, 15)
+    gtext(176, 40, "MOVES (" + str(move_num) + ")", 8)
+
+    if hist_cnt == 0:
+        gtext(176, 54, "No moves yet", 8)
+    else:
+        hi = 0
+        while hi < hist_cnt:
+            gtext(176, 52 + hi * 11, fmt_hist_entry(hi), 0)
+            hi = hi + 1
+
+    vga.hline(175, 121, 132, 8)
+    vga.fill_rect(174, 123, 134, 14, 15)
+    gtext(176, 126, "WASD/Click + Spc", 8)
+
+    # Sidebar buttons
+    draw_bevel(172, 143, 67, 15, 7, 0)
+    gtext(178, 147, "New (R)", 0)
+    draw_bevel(243, 143, 67, 15, 7, 0)
+    if mode_2p == 1:
+        gtext(249, 147, "Mode:2P", 1)
+    else:
+        gtext(249, 147, "Mode:AI", 4)
+
+    draw_bevel(172, 160, 67, 15, 7, 0)
+    gtext(178, 164, "AI:D" + str(ai_depth) + " L", 0)
+    draw_bevel(243, 160, 67, 15, 7, 0)
+    gtext(245, 164, "ESC:Quit", 0)
+
+    vga.fill_rect(172, 178, 138, 12, 7)
+    gtext(173, 180, "R:New M:Mode L:AI", 0)
+
+
+def handle_square_action(sq: int) -> int:
+    global sel_sq
+    if game_state != 0:
+        return 0
+    if mode_2p == 0 and turn_side == 1:
+        return 0
+
+    p = b_get(sq)
+    if sel_sq < 0:
+        if p != 0 and p_side(p) == turn_side:
+            sel_sq = sq
+            refresh_legal_highlights()
+            beep(720, 1)
+            return 1
+        beep(220, 1)
+        return 0
+
+    if sq == sel_sq:
+        sel_sq = -1
+        mem.fill(cpu.ds(), legal_map, 0, 64)
+        return 1
+
+    if p != 0 and p_side(p) == turn_side:
+        sel_sq = sq
+        refresh_legal_highlights()
+        beep(720, 1)
+        return 1
+
+    mv = find_root_legal_move(sel_sq, sq)
+    if mv >= 0:
+        commit_move(mv)
+        return 1
+
+    beep(220, 1)
+    return 0
+
+
+def main():
+    global cur_r, cur_c, mode_2p, ai_depth, sel_sq
+
+    init_pst()
+    vga.init(0x13)
+    vga.use_buffer()
+    mouse.init()
+
+    reset_board()
+    refresh_turn_state()
+
+    mx = mouse.x()
+    my = mouse.y()
+    prev_mx = mx
+    prev_my = my
+    prev_lb = mouse.click()
+
+    render_frame(0)
+    mouse.draw(mx, my)
+
+    last_tick = kticks()
+    need_redraw = 0
+    running = 1
+
+    while running == 1:
+        # Trigger Black AI response when in 1P mode and it's Black's turn
+        if mode_2p == 0 and turn_side == 1 and game_state == 0:
+            render_frame(1)
+            mouse.draw(mx, my)
+            ai_mv = ai_select_move(1)
+            if ai_mv >= 0:
+                commit_move(ai_mv)
+            need_redraw = 1
+
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            sc = (k >> 8) & 0xFF
+            if ka == 27 or sc == 1:
+                running = 0
+            elif ka == 110 or ka == 78 or ka == 114 or ka == 82:
+                reset_board()
+                refresh_turn_state()
+                beep(523, 1)
+                need_redraw = 1
+            elif ka == 109 or ka == 77:
+                mode_2p = 1 - mode_2p
+                sel_sq = -1
+                refresh_legal_highlights()
+                beep(660, 1)
+                need_redraw = 1
+            elif ka == 108 or ka == 76:
+                if ai_depth == 2:
+                    ai_depth = 3
+                else:
+                    ai_depth = 2
+                beep(740, 1)
+                need_redraw = 1
+            elif sc == 72 or ka == 119 or ka == 87:
+                if cur_r > 0:
+                    cur_r = cur_r - 1
+                    need_redraw = 1
+            elif sc == 80 or ka == 115 or ka == 83:
+                if cur_r < 7:
+                    cur_r = cur_r + 1
+                    need_redraw = 1
+            elif sc == 75 or ka == 97 or ka == 65:
+                if cur_c > 0:
+                    cur_c = cur_c - 1
+                    need_redraw = 1
+            elif sc == 77 or ka == 100 or ka == 68:
+                if cur_c < 7:
+                    cur_c = cur_c + 1
+                    need_redraw = 1
+            elif ka == 32 or ka == 13:
+                if handle_square_action(cur_r * 8 + cur_c) == 1:
+                    need_redraw = 1
+
+        mx = mouse.x()
+        my = mouse.y()
+        lb = mouse.click()
+        just_lb = 0
+        if lb == 1 and prev_lb == 0:
+            just_lb = 1
+        moved = 0
+        if mx != prev_mx or my != prev_my:
+            moved = 1
+        prev_mx = mx
+        prev_my = my
+        prev_lb = lb
+
+        if just_lb == 1:
+            if (mx >= 300 and mx <= 314 and my >= 6 and my <= 18) or (mx >= 243 and mx <= 310 and my >= 160 and my <= 175):
+                running = 0
+            elif mx >= 172 and mx <= 239 and my >= 143 and my <= 158:
+                reset_board()
+                refresh_turn_state()
+                beep(523, 1)
+                need_redraw = 1
+            elif mx >= 243 and mx <= 310 and my >= 143 and my <= 158:
+                mode_2p = 1 - mode_2p
+                sel_sq = -1
+                refresh_legal_highlights()
+                beep(660, 1)
+                need_redraw = 1
+            elif mx >= 172 and mx <= 239 and my >= 160 and my <= 175:
+                if ai_depth == 2:
+                    ai_depth = 3
+                else:
+                    ai_depth = 2
+                beep(740, 1)
+                need_redraw = 1
+            elif mx >= BOARD_X and mx < BOARD_X + 152 and my >= BOARD_Y and my < BOARD_Y + 152:
+                bc = (mx - BOARD_X) // SQ_SZ
+                br = (my - BOARD_Y) // SQ_SZ
+                if bc >= 0 and bc < 8 and br >= 0 and br < 8:
+                    cur_r = br
+                    cur_c = bc
+                    need_redraw = 1
+                    handle_square_action(br * 8 + bc)
+
+        now_tick = kticks()
+        if running == 1:
+            if need_redraw == 1:
+                vga.vsync()
+                render_frame(0)
+                mouse.draw(mx, my)
+                need_redraw = 0
+                last_tick = now_tick
+            elif moved == 1:
+                mouse.draw(mx, my)
+            elif now_tick != last_tick:
+                last_tick = now_tick
+            else:
+                cpu.idle()
+
+    silence_speaker()
+    mouse.shutdown()
+    vga.reset()
+
+
+main()

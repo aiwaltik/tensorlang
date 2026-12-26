@@ -1,0 +1,35 @@
+/* LamaSlides v4.0 - Vector Presentation Viewer TCSS v4.0 Stylesheet */
+
+:root {
+    --bg: CYAN;
+    --win-bg: LIGHT_GRAY;
+    --accent: BLUE;
+    --pad: 4px;
+}
+
+window, Window, window#slides_win {
+    width: 308px;
+    height: 186px;
+    padding: 4px;
+    gap: 4px;
+    title: "LamaSlides v4.0 - Presentation Deck";
+}
+
+panel, Panel, panel#slide_canvas {
+    display: flex;
+    flex-direction: column;
+    padding: 4px;
+    gap: 4px;
+}
+
+grid, Grid, grid#nav_bar {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    padding: 4px;
+    gap: 4px;
+}
+
+button, Button {
+    padding: 4px;
+    height: 16px;
+}

@@ -1,0 +1,4 @@
+def main():
+    print("Hello from Self-Hosted LamaOS v5.0!")
+    x = 6 * 7
+    print("Answer:", x)

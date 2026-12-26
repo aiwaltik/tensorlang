@@ -1,0 +1,266 @@
+# ==============================================================================
+# LamaOS v5.0 - Paged 32-Bit VFS Hex & ASCII Inspector (hexview.tns)
+# Uses VFS open (35) + u32 vfs_seek (38) + vfs_read (36) for files > 32/64 KB!
+# ==============================================================================
+import vga
+import color
+import cpu
+import irq
+import keyb
+import mem
+from api.sys_api import sys_get_arg
+from api.fs_api import fs_stat, fs_open, fs_read_fd, fs_seek, fs_close
+
+def clear_text_screen():
+    color.set(color.WHITE)
+    mem.write8(0x0000, 0x04F0, 0x0F)
+    mem.write8(0x0000, 0x04F1, 1)
+    mem.fill16(0xB800, 0, 0x0F20, 2000)
+    mem.write16(0x0000, 0x0450, 0)
+    irq.int86(0x10, 0x0200, 0, 0, 0)
+
+def hex1(v: int) -> str:
+    digits = "0123456789ABCDEF"
+    return digits[v & 0x0F]
+
+def hex2(v: int) -> str:
+    digits = "0123456789ABCDEF"
+    return digits[cpu.shr(v, 4) & 0x0F] + digits[v & 0x0F]
+
+def hex4(v: int) -> str:
+    return hex2(cpu.shr(v, 8) & 0xFF) + hex2(v & 0xFF)
+
+def row_addr_hex(row_idx: int) -> str:
+    hi_nib = cpu.shr(row_idx, 12) & 0x0F
+    lo_u16 = cpu.shl(row_idx, 4)
+    return "000" + hex1(hi_nib) + hex4(lo_u16)
+
+def u32_str(lo: int, hi: int) -> str:
+    if lo == 0 and hi == 0:
+        return "0"
+    b = mem.buffer(8)
+    out = mem.buffer(16)
+    ds = cpu.ds()
+    mem.write8(ds, b, cpu.shr(hi, 8) & 0xFF)
+    mem.write8(ds, b + 1, hi & 0xFF)
+    mem.write8(ds, b + 2, cpu.shr(lo, 8) & 0xFF)
+    mem.write8(ds, b + 3, lo & 0xFF)
+    pos = 0
+    while 1:
+        nz = mem.read8(ds, b) | mem.read8(ds, b + 1) | mem.read8(ds, b + 2) | mem.read8(ds, b + 3)
+        if nz == 0:
+            break
+        rem = 0
+        i = 0
+        while i < 4:
+            cur = rem * 256 + mem.read8(ds, b + i)
+            mem.write8(ds, b + i, cur // 10)
+            rem = cur % 10
+            i = i + 1
+        mem.write8(ds, out + pos, 48 + rem)
+        pos = pos + 1
+    l = 0
+    r = pos - 1
+    while l < r:
+        tl = mem.read8(ds, out + l)
+        tr = mem.read8(ds, out + r)
+        mem.write8(ds, out + l, tr)
+        mem.write8(ds, out + r, tl)
+        l = l + 1
+        r = r - 1
+    mem.write8(ds, out + pos, 0)
+    return mem.read_str(ds, out, 15)
+
+def parse_hex_row(s: str) -> int:
+    # Parses hex byte offset string (e.g. "0x8000" or "10240") and returns (offset >> 4) as row_idx
+    txt = s.strip().upper()
+    n = len(txt)
+    i = 0
+    if n >= 2 and txt[0] == "0" and txt[1] == "X":
+        i = 2
+    # Accumulate top 16 bits of (val >> 4) by keeping nibbles
+    nibs = mem.buffer(12)
+    ds = cpu.ds()
+    cnt = 0
+    while i < n and cnt < 8:
+        ch = ord(txt[i])
+        d = -1
+        if ch >= 48 and ch <= 57:
+            d = ch - 48
+        elif ch >= 65 and ch <= 70:
+            d = ch - 55
+        else:
+            break
+        mem.write8(ds, nibs + cnt, d)
+        cnt = cnt + 1
+        i = i + 1
+    if cnt <= 1:
+        return 0
+    # Drop the lowest nibble (since 1 row = 16 bytes)
+    row = 0
+    j = 0
+    while j < cnt - 1:
+        row = cpu.shl(row, 4) | mem.read8(ds, nibs + j)
+        j = j + 1
+    return row
+
+def render_page(fd: int, fname: str, sz_txt: str, row_idx: int, total_rows: int, pbuf: int):
+    ds = cpu.ds()
+    pos_lo = cpu.shl(row_idx, 4)
+    pos_hi = cpu.shr(row_idx, 12) & 0x0F
+    fs_seek(fd, pos_lo, pos_hi, 0)
+    got = fs_read_fd(fd, pbuf, 256)
+    if got == 0xFFFF:
+        got = 0
+
+    clear_text_screen()
+    print(f"{color.LIGHT_CYAN}HEXVIEW v5.0{color.WHITE} | File: {color.YELLOW}{fname}{color.WHITE} ({sz_txt} B) | Offset: 0x{row_addr_hex(row_idx)}")
+    print(f"{color.WHITE}OFFSET   {color.CYAN}|{color.LIGHT_CYAN} 00 01 02 03 04 05 06 07  08 09 0A 0B 0C 0D 0E 0F {color.CYAN}|{color.WHITE} CP866 / ASCII")
+    print(f"{color.CYAN}---------+--------------------------------------------------+-----------------{color.WHITE}")
+
+    r = 0
+    while r < 16:
+        base = r * 16
+        if base >= got and r > 0:
+            print("")
+        else:
+            addr_s = row_addr_hex(row_idx + r)
+            hx_l = ""
+            hx_r = ""
+            asc = ""
+            c = 0
+            while c < 16:
+                idx = base + c
+                if idx < got:
+                    bv = mem.read8(ds, pbuf + idx)
+                    cell = hex2(bv) + " "
+                    if (bv >= 32 and bv <= 126) or (bv >= 128 and bv <= 254):
+                        asc = asc + chr(bv)
+                    else:
+                        asc = asc + "."
+                else:
+                    cell = "   "
+                    asc = asc + " "
+                if c < 8:
+                    hx_l = hx_l + cell
+                else:
+                    hx_r = hx_r + cell
+                c = c + 1
+            print(f"{color.LIGHT_CYAN}{addr_s} {color.CYAN}| {color.WHITE}{hx_l} {hx_r}{color.CYAN}| {color.LIGHT_GREEN}{asc}{color.WHITE}")
+        r = r + 1
+
+    print(f"{color.CYAN}---------+--------------------------------------------------+-----------------{color.WHITE}")
+    print(f"{color.YELLOW}[Up/Dn]{color.WHITE} Line  {color.YELLOW}[PgUp/PgDn/Spc]{color.WHITE} Page  {color.YELLOW}[Home/End]{color.WHITE}  {color.YELLOW}[G]{color.WHITE} Goto Hex  {color.YELLOW}[Q/ESC]{color.WHITE} Quit")
+
+def main():
+    color.set(color.WHITE)
+    mem.write8(0x0000, 0x04F0, 0x0F)
+    mem.write8(0x0000, 0x04F1, 1)
+    sbuf = mem.buffer(16)
+    pbuf = mem.buffer(256)
+    ds = cpu.ds()
+
+    arg = sys_get_arg().strip()
+    once_mode = 0
+    if arg.startswith("--once "):
+        once_mode = 1
+        arg = arg[7:].strip()
+    elif arg == "--once":
+        once_mode = 1
+        arg = ""
+
+    target = arg
+    if len(target) == 0:
+        if fs_stat("KERNEL.BIN", sbuf) == 0:
+            target = "KERNEL.BIN"
+        elif fs_stat("A:\\KERNEL.BIN", sbuf) == 0:
+            target = "A:\\KERNEL.BIN"
+        else:
+            target = input("HexView file path: ").strip()
+            if len(target) == 0:
+                return
+
+    if fs_stat(target, sbuf) != 0:
+        print(f"{color.LIGHT_RED}hexview: cannot open '{target}': File not found{color.WHITE}")
+        return
+
+    attr = mem.read16(ds, sbuf + 4)
+    if (attr & 0x10) != 0:
+        print(f"{color.LIGHT_RED}hexview: '{target}' is a directory{color.WHITE}")
+        return
+
+    sz_lo = mem.read16(ds, sbuf)
+    sz_hi = mem.read16(ds, sbuf + 2)
+    sz_txt = u32_str(sz_lo, sz_hi)
+
+    total_rows = cpu.shl(sz_hi & 0x0F, 12) | cpu.shr(sz_lo, 4)
+    if (sz_lo & 0x0F) != 0:
+        total_rows = total_rows + 1
+    if total_rows == 0:
+        total_rows = 1
+
+    max_row = 0
+    if cpu.ugt(total_rows, 16):
+        max_row = total_rows - 16
+
+    fd = fs_open(target, 0)
+    if fd == 0xFFFF:
+        print(f"{color.LIGHT_RED}hexview: VFS open failed for '{target}'{color.WHITE}")
+        return
+
+    row_idx = 0
+    need_draw = 1
+
+    if once_mode == 1:
+        render_page(fd, target, sz_txt, 0, total_rows, pbuf)
+        fs_close(fd)
+        return
+
+    running = 1
+    while running == 1:
+        if need_draw == 1:
+            render_page(fd, target, sz_txt, row_idx, total_rows, pbuf)
+            need_draw = 0
+
+        k = getch()
+        ka = k & 0xFF
+        if k == keyb.ESC or ka == 27 or ka == ord("q") or ka == ord("Q"):
+            running = 0
+        elif k == keyb.DOWN or ka == ord("j") or ka == ord("J"):
+            if cpu.ult(row_idx, max_row):
+                row_idx = row_idx + 1
+                need_draw = 1
+        elif k == keyb.UP or ka == ord("k") or ka == ord("K"):
+            if row_idx != 0:
+                row_idx = row_idx - 1
+                need_draw = 1
+        elif k == keyb.PAGE_DOWN or ka == 32:
+            if cpu.ult(row_idx + 16, max_row):
+                row_idx = row_idx + 16
+            else:
+                row_idx = max_row
+            need_draw = 1
+        elif k == keyb.PAGE_UP:
+            if cpu.ugt(row_idx, 16):
+                row_idx = row_idx - 16
+            else:
+                row_idx = 0
+            need_draw = 1
+        elif k == keyb.HOME:
+            row_idx = 0
+            need_draw = 1
+        elif k == keyb.END:
+            row_idx = max_row
+            need_draw = 1
+        elif ka == ord("g") or ka == ord("G"):
+            off_in = input("Goto hex byte offset: ")
+            target_row = parse_hex_row(off_in)
+            if cpu.ugt(target_row, max_row):
+                target_row = max_row
+            row_idx = target_row
+            need_draw = 1
+
+    fs_close(fd)
+    clear_text_screen()
+
+main()

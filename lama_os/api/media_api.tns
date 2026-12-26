@@ -1,0 +1,39 @@
+from .drv_api import sys_beep
+
+NOTE_C4 = 262
+NOTE_D4 = 294
+NOTE_E4 = 330
+NOTE_F4 = 349
+NOTE_G4 = 392
+NOTE_A4 = 440
+NOTE_B4 = 494
+NOTE_C5 = 523
+NOTE_E5 = 659
+NOTE_G5 = 784
+NOTE_C6 = 1047
+
+def media_note(freq, duration_ticks):
+    return sys_beep(freq, duration_ticks)
+
+def sfx_click():
+    sys_beep(900, 1)
+
+def sfx_open():
+    sys_beep(523, 1)
+    sys_beep(659, 1)
+
+def sfx_save():
+    sys_beep(523, 1)
+    sys_beep(784, 2)
+
+def sfx_delete():
+    sys_beep(600, 1)
+    sys_beep(300, 2)
+
+def sfx_error():
+    sys_beep(220, 3)
+
+def sfx_startup():
+    sys_beep(523, 1)
+    sys_beep(659, 1)
+    sys_beep(784, 2)

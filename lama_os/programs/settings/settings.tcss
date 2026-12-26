@@ -1,0 +1,33 @@
+/* LamaOS v3.0 - Control Center & Telemetry TCSS Stylesheet */
+:root {
+    --theme-bg: CYAN;
+    --theme-win: LIGHT_GRAY;
+    --theme-acc: BLUE;
+    --theme-fg: BLACK;
+    --theme-panel: WHITE;
+}
+
+window {
+    width: 292px;
+    height: 180px;
+    padding: 6px;
+    gap: 4px;
+    background-color: var(--theme-win);
+    accent-color: var(--theme-acc);
+}
+
+flexbox {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px;
+}
+
+panel {
+    background-color: var(--theme-panel);
+    padding: 4px;
+}
+
+button {
+    padding: 4px;
+}

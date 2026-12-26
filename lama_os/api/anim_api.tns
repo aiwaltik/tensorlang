@@ -1,0 +1,91 @@
+import cpu
+import irq
+
+def anim_lerp(a, b, step, total_steps):
+    if total_steps <= 0:
+        return b
+    if step <= 0:
+        return a
+    if step >= total_steps:
+        return b
+    diff = b - a
+    if diff == 0:
+        return a
+    abs_d = diff
+    if abs_d < 0:
+        abs_d = 0 - abs_d
+    s = step
+    tot = total_steps
+    while tot > 64 or (abs_d > 256 and tot > 16):
+        s = cpu.shr(s, 1)
+        tot = cpu.shr(tot, 1)
+    if tot <= 0:
+        return b
+    sh = 0
+    d_scaled = diff
+    while abs_d > 256:
+        if d_scaled < 0:
+            d_scaled = 0 - cpu.shr(0 - d_scaled, 1)
+        else:
+            d_scaled = cpu.shr(d_scaled, 1)
+        abs_d = cpu.shr(abs_d, 1)
+        sh = sh + 1
+    delta = (d_scaled * s) // tot
+    if sh > 0:
+        if delta < 0:
+            delta = 0 - cpu.shl(0 - delta, sh)
+        else:
+            delta = cpu.shl(delta, sh)
+    return a + delta
+
+def anim_ease_out(a, b, step, total_steps):
+    if total_steps <= 0:
+        return b
+    if step <= 0:
+        return a
+    if step >= total_steps:
+        return b
+    diff = b - a
+    if diff == 0:
+        return a
+    abs_d = diff
+    if abs_d < 0:
+        abs_d = 0 - abs_d
+    s = step
+    tot = total_steps
+    while tot > 64:
+        s = cpu.shr(s, 1)
+        tot = cpu.shr(tot, 1)
+    if tot <= 0:
+        return b
+    inv = tot - s
+    tot_sq = tot * tot
+    num = tot_sq - (inv * inv)
+    while tot_sq > 64 or (abs_d > 256 and tot_sq > 16):
+        num = cpu.shr(num, 1)
+        tot_sq = cpu.shr(tot_sq, 1)
+    if tot_sq <= 0:
+        return b
+    sh = 0
+    d_scaled = diff
+    while abs_d > 256:
+        if d_scaled < 0:
+            d_scaled = 0 - cpu.shr(0 - d_scaled, 1)
+        else:
+            d_scaled = cpu.shr(d_scaled, 1)
+        abs_d = cpu.shr(abs_d, 1)
+        sh = sh + 1
+    delta = (d_scaled * num) // tot_sq
+    if sh > 0:
+        if delta < 0:
+            delta = 0 - cpu.shl(0 - delta, sh)
+        else:
+            delta = cpu.shl(delta, sh)
+    return a + delta
+
+def anim_blink(period_ticks=9):
+    p = period_ticks
+    if p <= 0:
+        p = 9
+    t = irq.syscall(1, 0, 0, 0)
+    return (t // p) & 1

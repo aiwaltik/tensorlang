@@ -1,0 +1,109 @@
+# ==============================================================================
+# LamaOS Kernel v5.0 - Dynamic Code Overlay Loader & Dispatcher (kovl.tns)
+# Supports loading .OVL modules (OVL1 header or flat TLX1/raw image) into MCB
+# segments owned by the active process and invoking overlay entrypoints via
+# far calls without keeping cold code permanently in near DS/CS.
+#
+# OVL1 Header Layout (16 bytes at offset 0x0000):
+#   +0..+3 : 'OVL1' (0x4F, 0x56, 0x4C, 0x31 -> u16[0]=0x564F, u16[2]=0x314C)
+#   +4     : ver (u16 = 0x0100)
+#   +6     : fn_count (u16)
+#   +8     : image_bytes (u16)
+#   +10    : bss_bytes (u16)
+#   +12    : table_off (u16, array of u16 entrypoint offsets)
+#   +14    : flags (u16)
+# ==============================================================================
+
+import cpu
+import mem
+import kmcb
+import fs
+from kcb import KDATA_SEG, KCB_ACTIVE_PID
+
+# 4 global overlay slots tracked at 0x0800:0x4280 (4 * 16 = 64 bytes, inside 0x4200..0x43DF)
+KOFF_OVL_TABLE = 0x4280
+
+def kovl_init():
+    mem.fill(KDATA_SEG, KOFF_OVL_TABLE, 0, 64)
+
+def kovl_unload(slot):
+    s = slot & 3
+    base = KOFF_OVL_TABLE + s * 16
+    seg = mem.read16(KDATA_SEG, base + 2)
+    if seg != 0:
+        kmcb.mcb_free(seg)
+    mem.fill(KDATA_SEG, base, 0, 16)
+    return 0
+
+def kovl_cleanup_pid(pid):
+    if pid == 0:
+        return 0
+    s = 0
+    while s < 4:
+        base = KOFF_OVL_TABLE + s * 16
+        if mem.read16(KDATA_SEG, base) == 1 and mem.read16(KDATA_SEG, base + 4) == pid:
+            kovl_unload(s)
+        s = s + 1
+    return 1
+
+def kovl_load(path_seg, path_off, slot):
+    s = slot & 3
+    if fs.kfs_exists(path_seg, path_off) == 0:
+        return 0
+    fsize = fs.kfs_size(path_seg, path_off)
+    if fsize == 0:
+        return 0
+
+    kovl_unload(s)
+
+    hdr = mem.buffer(16)
+    mem.fill(cpu.ds(), hdr, 0, 16)
+    fs.kfs_read(path_seg, path_off, cpu.ds(), hdr, 16)
+
+    bss_extra = 2048
+    if mem.read16(cpu.ds(), hdr) == 0x564F and mem.read16(cpu.ds(), hdr + 2) == 0x314C:
+        bss_extra = mem.read16(cpu.ds(), hdr + 10) + 1024
+
+    req_para = cpu.shr(fsize + bss_extra + 31, 4)
+    if req_para < 64:
+        req_para = 64
+
+    pid = mem.read16(KDATA_SEG, KCB_ACTIVE_PID)
+    if pid == 0:
+        pid = 1
+    ovl_seg = kmcb.mcb_alloc(req_para, pid, path_seg, path_off)
+    if ovl_seg == 0:
+        return 0
+
+    secs = fs.kfs_load_seg(path_seg, path_off, ovl_seg)
+    if secs == 0:
+        kmcb.mcb_free(ovl_seg)
+        return 0
+
+    if bss_extra > 0 and cpu.ult(fsize + bss_extra, 0xFFF0):
+        mem.fill(ovl_seg, fsize, 0, bss_extra)
+
+    base = KOFF_OVL_TABLE + s * 16
+    mem.write16(KDATA_SEG, base, 1)
+    mem.write16(KDATA_SEG, base + 2, ovl_seg)
+    mem.write16(KDATA_SEG, base + 4, pid)
+    mem.write16(KDATA_SEG, base + 6, fsize)
+    return ovl_seg
+
+def kovl_call(slot, fn_idx, arg1, arg2):
+    s = slot & 3
+    base = KOFF_OVL_TABLE + s * 16
+    if mem.read16(KDATA_SEG, base) == 0:
+        return 0xFFFF
+    ovl_seg = mem.read16(KDATA_SEG, base + 2)
+    if ovl_seg == 0:
+        return 0xFFFF
+
+    entry_ip = 0
+    if mem.read16(ovl_seg, 0) == 0x564F and mem.read16(ovl_seg, 2) == 0x314C:
+        fn_cnt = mem.read16(ovl_seg, 6)
+        tbl_off = mem.read16(ovl_seg, 12)
+        if fn_idx >= fn_cnt:
+            return 0xFFFF
+        entry_ip = mem.read16(ovl_seg, tbl_off + fn_idx * 2)
+    return cpu.far_call(ovl_seg, entry_ip, arg1, arg2)

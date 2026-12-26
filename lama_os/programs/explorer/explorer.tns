@@ -1,0 +1,593 @@
+# ==============================================================================
+# LamaOS v5.0 - Hierarchical FAT12 Graphical File Manager (explorer.tns)
+# Supports real subdirectories (chdir/mkdir/rmdir), chunked VFS copy, syscall 44
+# file properties, and file-type app launching with seamless Mode 0x13 return!
+# ==============================================================================
+import vga
+import color
+import cpu
+import irq
+import keyb
+import mem
+import mouse
+import os
+from api.gfx_primitives import clear_screen_color, draw_Window, draw_Beveled_Box, draw_Button, fill_rect
+from api.gfx_api import gfx_file_icon
+from api.keyb_api import key_get_layout, key_poll_layout, key_toggle_layout, key_is_f12, key_translate_cp866
+from api.ui_api import load_theme, ui_invalidate_theme_cache, ui_scrollbar
+from api.sys_api import sys_get_cwd
+from api.fs_api import fs_count, fs_delete, fs_copy, fs_mkdir, fs_rmdir, fs_chdir, fs_stat, fs_free_kb
+from api.shell_api import classify_file_type
+from api.sound_api import sfx_click, sfx_open, sfx_delete, sfx_error
+from lib.input_ctl import MouseController
+
+def u32_str(lo: int, hi: int) -> str:
+    if lo == 0 and hi == 0:
+        return "0"
+    b = mem.buffer(8)
+    out = mem.buffer(16)
+    ds = cpu.ds()
+    mem.write8(ds, b, cpu.shr(hi, 8) & 0xFF)
+    mem.write8(ds, b + 1, hi & 0xFF)
+    mem.write8(ds, b + 2, cpu.shr(lo, 8) & 0xFF)
+    mem.write8(ds, b + 3, lo & 0xFF)
+    pos = 0
+    while 1:
+        nz = mem.read8(ds, b) | mem.read8(ds, b + 1) | mem.read8(ds, b + 2) | mem.read8(ds, b + 3)
+        if nz == 0:
+            break
+        rem = 0
+        i = 0
+        while i < 4:
+            cur = rem * 256 + mem.read8(ds, b + i)
+            mem.write8(ds, b + i, cur // 10)
+            rem = cur % 10
+            i = i + 1
+        mem.write8(ds, out + pos, 48 + rem)
+        pos = pos + 1
+    l = 0
+    r = pos - 1
+    while l < r:
+        tl = mem.read8(ds, out + l)
+        tr = mem.read8(ds, out + r)
+        mem.write8(ds, out + l, tr)
+        mem.write8(ds, out + r, tl)
+        l = l + 1
+        r = r - 1
+    mem.write8(ds, out + pos, 0)
+    return mem.read_str(ds, out, 15)
+
+def attr_short(attr: int) -> str:
+    s = ""
+    if (attr & 0x10) != 0:
+        s = s + "D"
+    if (attr & 0x20) != 0:
+        s = s + "A"
+    if (attr & 0x01) != 0:
+        s = s + "R"
+    if (attr & 0x04) != 0:
+        s = s + "S"
+    if (attr & 0x02) != 0:
+        s = s + "H"
+    if len(s) == 0:
+        s = "-"
+    return s
+
+def entry_info(idx: int, nbuf: int) -> int:
+    mem.write8(cpu.ds(), nbuf, 0)
+    return irq.syscall(15, idx, nbuf, 1)
+
+def modal_input(title: str, label: str, init_str: str, max_len: int, win_col: int, acc_col: int, mc: MouseController, ok_off: int) -> str:
+    ds = cpu.ds()
+    mem.write8(ds, ok_off, 0)
+    val = init_str
+    if len(val) > max_len:
+        val = val[:max_len]
+    lang = key_get_layout()
+    need = 1
+    while 1:
+        cur_lang = key_poll_layout()
+        if cur_lang != lang:
+            lang = cur_lang
+            need = 1
+
+        if need == 1:
+            mc.erase()
+            draw_Window(36, 56, 248, 84, win_col, acc_col, title, 0)
+            vga.draw_text(46, 73, label[:23], color.BLACK)
+            l_lbl = "EN"
+            if lang == 1:
+                l_lbl = "RU"
+            draw_Button(242, 70, 32, 13, win_col, l_lbl, lang)
+            draw_Beveled_Box(46, 86, 228, 16, color.WHITE, 1)
+            disp = val
+            if len(disp) > 26:
+                disp = disp[len(disp) - 26:]
+            vga.draw_text(50, 90, disp + "_", color.BLACK)
+            draw_Button(80, 108, 72, 16, win_col, "OK [Ent]", 0)
+            draw_Button(168, 108, 72, 16, win_col, "Cancel", 0)
+            mc.draw()
+            vga.flip()
+            need = 0
+
+        k = check_key()
+        if k != 0:
+            if key_is_f12(k) == 1:
+                lang = key_toggle_layout()
+                need = 1
+            else:
+                ka = key_translate_cp866(k)
+                if k == keyb.ESC or ka == 27:
+                    return ""
+                elif k == keyb.ENTER or ka == 13:
+                    mem.write8(ds, ok_off, 1)
+                    return val
+                elif k == keyb.BACKSPACE or ka == 8:
+                    if len(val) > 0:
+                        val = val[:len(val) - 1]
+                        need = 1
+                elif (32 <= ka <= 126) or ka >= 128:
+                    if len(val) < max_len:
+                        val = val + chr(ka)
+                        need = 1
+
+        mc.poll()
+        if mc.just_clicked:
+            mx = mc.x
+            my = mc.y
+            if 242 <= mx <= 274 and 70 <= my <= 83:
+                lang = key_toggle_layout()
+                need = 1
+            elif 80 <= mx <= 152 and 108 <= my <= 124:
+                mem.write8(ds, ok_off, 1)
+                return val
+            elif 168 <= mx <= 240 and 108 <= my <= 124:
+                return ""
+        cpu.idle()
+
+def modal_confirm(title: str, msg: str, win_col: int, acc_col: int, mc: MouseController) -> int:
+    mc.erase()
+    draw_Window(44, 62, 232, 74, win_col, acc_col, title, 0)
+    vga.draw_text(54, 82, msg[:26], color.BLACK)
+    draw_Button(76, 104, 72, 16, win_col, "Yes [Y]", 0)
+    draw_Button(168, 104, 72, 16, win_col, "No [N]", 0)
+    mc.draw()
+    vga.flip()
+    while 1:
+        k = check_key()
+        if k != 0:
+            ka = k & 0xFF
+            if ka == ord("y") or ka == ord("Y") or k == keyb.ENTER or ka == 13:
+                return 1
+            if ka == ord("n") or ka == ord("N") or k == keyb.ESC or ka == 27:
+                return 0
+        mc.poll()
+        if mc.just_clicked:
+            mx = mc.x
+            my = mc.y
+            if 76 <= mx <= 148 and 104 <= my <= 120:
+                return 1
+            if 168 <= mx <= 240 and 104 <= my <= 120:
+                return 0
+        cpu.idle()
+
+def exec_and_restore(bin_path: str, arg_str: str, mc: MouseController, cwd_save_buf: int, wait_cli: int = 0):
+    ds = cpu.ds()
+    mem.write8(ds, cwd_save_buf, 0)
+    irq.syscall(43, cwd_save_buf, 126, 0)
+
+    mouse.shutdown()
+    vga.reset()
+    color.reset()
+    color.set(color.WHITE)
+    os.clear()
+    os.set_arg(arg_str)
+    os.exec(bin_path)
+
+    if wait_cli == 1 and mem.read8(0x0000, 0x0449) == 0x03 and mem.read16(0x0000, 0x0450) != 0:
+        color.set(color.LIGHT_CYAN)
+        print("\n[Press any key to return to Explorer...]")
+        color.set(color.WHITE)
+        while check_key() == 0:
+            cpu.idle()
+
+    if mem.read8(ds, cwd_save_buf) != 0:
+        irq.syscall(42, cwd_save_buf, 0, 0)
+
+    vga.init(0x13)
+    vga.use_buffer()
+    ui_invalidate_theme_cache()
+    mc.init()
+
+def open_selected_entry(fname: str, is_dir: int, mc: MouseController, cwd_save_buf: int) -> str:
+    if is_dir == 1:
+        if fs_chdir(fname) == 0:
+            sfx_open()
+            return "Opened dir: " + fname
+        sfx_error()
+        return "Cannot enter dir: " + fname
+
+    up = fname.upper()
+    if up == "KERNEL.BIN":
+        return "KERNEL.BIN is protected core"
+    if up == "GUI.BIN":
+        return "GUI.BIN is desktop shell"
+
+    sfx_open()
+    if up.endswith(".BIN"):
+        wait_c = 1
+        if up == "SHELL.BIN":
+            wait_c = 0
+        exec_and_restore(fname, "", mc, cwd_save_buf, wait_c)
+        return "Returned from " + fname
+    elif up.endswith(".TXT") or up.endswith(".CFG") or up.endswith(".SH") or up.endswith(".TCSS"):
+        exec_and_restore("/BIN/EDITOR.BIN", fname, mc, cwd_save_buf)
+        return "Edited " + fname
+    elif up.endswith(".TNS") or up.endswith(".ASM"):
+        exec_and_restore("/BIN/IDE.BIN", fname, mc, cwd_save_buf)
+        return "Opened in Studio: " + fname
+    elif up.endswith(".PIC"):
+        exec_and_restore("/BIN/PAINT.BIN", fname, mc, cwd_save_buf)
+        return "Opened in Paint: " + fname
+    elif up.endswith(".TML"):
+        exec_and_restore("/BIN/BROWSER.BIN", fname, mc, cwd_save_buf)
+        return "Opened in Browser: " + fname
+    elif up.endswith(".CSV"):
+        exec_and_restore("/BIN/SHEET.BIN", fname, mc, cwd_save_buf)
+        return "Opened in Sheet: " + fname
+    elif up.endswith(".SLD"):
+        exec_and_restore("/BIN/SLIDES.BIN", fname, mc, cwd_save_buf)
+        return "Opened in Slides: " + fname
+    elif up.endswith(".MML"):
+        exec_and_restore("/BIN/SYNTH.BIN", fname, mc, cwd_save_buf)
+        return "Opened in Synth: " + fname
+    elif up.endswith(".LAR"):
+        exec_and_restore("/BIN/ARCHIVE.BIN", fname, mc, cwd_save_buf)
+        return "Opened in Archive: " + fname
+    elif up.endswith(".LPK"):
+        exec_and_restore("/BIN/PKG.BIN", fname, mc, cwd_save_buf)
+        return "Opened in Pkg: " + fname
+    else:
+        exec_and_restore("/BIN/EDITOR.BIN", fname, mc, cwd_save_buf)
+        return "Opened " + fname
+
+def render_explorer(scroll_top: int, sel_idx: int, total_items: int, status: str, bg_col: int, win_col: int, acc_col: int, kbd_lang: int, nbuf: int, sbuf: int):
+    ds = cpu.ds()
+    cwd = sys_get_cwd()
+    free_kb = fs_free_kb()
+
+    clear_screen_color(bg_col)
+    draw_Window(4, 4, 312, 192, win_col, acc_col, "LamaOS v5.0 File Explorer", 1)
+
+    # Top Navigation & Toolbar
+    draw_Button(10, 20, 48, 15, win_col, "Up ..", 0)
+    draw_Beveled_Box(60, 20, 162, 15, color.WHITE, 1)
+    cwd_disp = cwd
+    if len(cwd_disp) > 19:
+        cwd_disp = ".." + cwd_disp[len(cwd_disp) - 17:]
+    vga.draw_text(64, 24, cwd_disp, color.BLACK)
+    l_lbl = "EN"
+    if kbd_lang == 1:
+        l_lbl = "RU"
+    draw_Button(224, 20, 26, 15, win_col, l_lbl, kbd_lang)
+    draw_Button(252, 20, 58, 15, win_col, "NewDir", 0)
+
+    # Left File/Dir List
+    draw_Beveled_Box(10, 38, 178, 138, color.WHITE, 1)
+    sel_fg = color.WHITE
+    if acc_col == 7 or acc_col == 10 or acc_col == 11 or acc_col == 14 or acc_col == 15:
+        sel_fg = color.BLACK
+    vis = 0
+    while vis < 10:
+        idx = scroll_top + vis
+        if idx < total_items:
+            attr = entry_info(idx, nbuf)
+            ename = mem.read_str(ds, nbuf, 15)
+            is_d = 0
+            if (attr & 0x10) != 0:
+                is_d = 1
+            py = 40 + vis * 13
+            label = ename
+            fg = color.BLACK
+            if is_d == 1:
+                label = "[" + ename + "]"
+                fg = color.BLUE
+            if len(label) > 19:
+                label = label[:19]
+
+            if idx == sel_idx:
+                fill_rect(12, py, 164, 12, acc_col)
+                vga.draw_text(15, py + 2, label, sel_fg)
+            else:
+                vga.draw_text(15, py + 2, label, fg)
+        vis = vis + 1
+    ui_scrollbar(178, 39, 136, scroll_top, 10, total_items, win_col, acc_col)
+
+    # Right Properties & Actions Panel
+    draw_Beveled_Box(190, 38, 120, 138, win_col, 0)
+    if total_items <= 0:
+        vga.draw_text(202, 78, "(Empty Dir)", color.BLACK)
+    else:
+        s_attr = entry_info(sel_idx, nbuf)
+        sname = mem.read_str(ds, nbuf, 15)
+        is_sd = 0
+        if (s_attr & 0x10) != 0:
+            is_sd = 1
+
+        if is_sd == 1:
+            draw_Beveled_Box(234, 43, 32, 24, color.YELLOW, 0)
+            vga.draw_text(238, 51, "DIR", color.BLACK)
+        else:
+            gfx_file_icon(234, 42, sname, acc_col)
+
+        vga.draw_text(194, 73, sname[:14], color.BLACK)
+
+        sz_lo = 0
+        sz_hi = 0
+        cl_no = 0
+        st_at = s_attr
+        if fs_stat(sname, sbuf) == 0:
+            sz_lo = mem.read16(ds, sbuf)
+            sz_hi = mem.read16(ds, sbuf + 2)
+            st_at = mem.read16(ds, sbuf + 4)
+            cl_no = mem.read16(ds, sbuf + 6)
+
+        info_col = acc_col
+        if info_col == win_col or info_col >= 7:
+            info_col = color.BLUE
+
+        if is_sd == 1:
+            vga.draw_text(194, 85, "Type: <DIR>", info_col)
+            vga.draw_text(194, 96, "Size: Folder", color.BLACK)
+        else:
+            ft = classify_file_type(sname)
+            vga.draw_text(194, 85, ft[:14], info_col)
+            sz_txt = "Sz:" + u32_str(sz_lo, sz_hi) + "B"
+            vga.draw_text(194, 96, sz_txt[:14], color.BLACK)
+
+        ca_txt = f"Cl:{cl_no} At:{attr_short(st_at)}"
+        vga.draw_text(194, 107, ca_txt[:14], color.BLACK)
+
+        open_lbl = "Open [Ent]"
+        if is_sd == 0 and sname.upper().endswith(".BIN"):
+            open_lbl = "Run [Ent]"
+        draw_Button(195, 120, 110, 15, win_col, open_lbl, 0)
+        draw_Button(195, 138, 53, 15, win_col, "Copy", 0)
+        draw_Button(252, 138, 53, 15, win_col, "Del", 0)
+        draw_Button(195, 156, 110, 15, win_col, "HexView [H]", 0)
+
+    # Bottom Status Bar (sunken box clears dynamic text cleanly; <= 36 chars fits 300px)
+    draw_Beveled_Box(10, 179, 300, 13, win_col, 1)
+    st_line = f"{total_items} items | {free_kb}KB | {status}"
+    if len(st_line) > 36:
+        st_line = st_line[:36]
+    vga.draw_text(14, 182, st_line, color.BLACK)
+
+def main():
+    theme = load_theme()
+    nbuf = mem.buffer(20)
+    sbuf = mem.buffer(16)
+    ok_buf = mem.buffer(4)
+    cwd_save_buf = mem.buffer(128)
+    ds = cpu.ds()
+
+    vga.init(0x13)
+    vga.use_buffer()
+    mc = MouseController()
+    mc.init()
+
+    total_items = fs_count()
+    sel_idx = 0
+    scroll_top = 0
+    kbd_lang = key_get_layout()
+    status = "Ready"
+    need_draw = 1
+    running = 1
+
+    while running == 1:
+        cur_lang = key_poll_layout()
+        if cur_lang != kbd_lang:
+            kbd_lang = cur_lang
+            need_draw = 1
+
+        if need_draw == 1:
+            theme = load_theme()
+            kbd_lang = key_get_layout()
+            total_items = fs_count()
+            if total_items <= 0:
+                sel_idx = 0
+                scroll_top = 0
+            else:
+                if sel_idx >= total_items:
+                    sel_idx = total_items - 1
+                if sel_idx < scroll_top:
+                    scroll_top = sel_idx
+                elif sel_idx >= scroll_top + 10:
+                    scroll_top = sel_idx - 9
+                if scroll_top < 0:
+                    scroll_top = 0
+
+            mc.erase()
+            render_explorer(scroll_top, sel_idx, total_items, status, theme.bg_col, theme.win_col, theme.acc_col, kbd_lang, nbuf, sbuf)
+            mc.draw()
+            vga.flip()
+            need_draw = 0
+
+        act = 0
+        k = check_key()
+        if k != 0:
+            ka = k & 0xFF
+            if key_is_f12(k) == 1:
+                kbd_lang = key_toggle_layout()
+                sfx_click()
+                need_draw = 1
+            elif k == keyb.ESC or ka == 27 or ka == ord("q") or ka == ord("Q"):
+                running = 0
+            elif k == keyb.DOWN:
+                if sel_idx + 1 < total_items:
+                    sel_idx = sel_idx + 1
+                    need_draw = 1
+            elif k == keyb.UP:
+                if sel_idx > 0:
+                    sel_idx = sel_idx - 1
+                    need_draw = 1
+            elif k == keyb.PAGE_DOWN:
+                if sel_idx + 10 < total_items:
+                    sel_idx = sel_idx + 10
+                elif total_items > 0:
+                    sel_idx = total_items - 1
+                need_draw = 1
+            elif k == keyb.PAGE_UP:
+                if sel_idx >= 10:
+                    sel_idx = sel_idx - 10
+                else:
+                    sel_idx = 0
+                need_draw = 1
+            elif k == keyb.BACKSPACE or ka == 8:
+                act = 1
+            elif k == keyb.ENTER or ka == 13:
+                act = 2
+            elif ka == ord("n") or ka == ord("N") or ka == ord("m") or ka == ord("M"):
+                act = 3
+            elif ka == ord("c") or ka == ord("C"):
+                act = 4
+            elif k == keyb.DELETE or ka == ord("d") or ka == ord("D"):
+                act = 5
+            elif ka == ord("h") or ka == ord("H"):
+                act = 6
+
+        mc.poll()
+        if mc.scroll_delta > 0 and sel_idx + 1 < total_items:
+            sel_idx = sel_idx + 1
+            need_draw = 1
+        elif mc.scroll_delta < 0 and sel_idx > 0:
+            sel_idx = sel_idx - 1
+            need_draw = 1
+
+        if mc.just_clicked:
+            mx = mc.x
+            my = mc.y
+            if 302 <= mx <= 312 and 7 <= my <= 17:
+                running = 0
+            elif 10 <= mx <= 58 and 20 <= my <= 35:
+                act = 1
+            elif 224 <= mx <= 250 and 20 <= my <= 35:
+                kbd_lang = key_toggle_layout()
+                sfx_click()
+                need_draw = 1
+            elif 252 <= mx <= 310 and 20 <= my <= 35:
+                act = 3
+            elif 12 <= mx <= 176 and 40 <= my <= 169:
+                row = (my - 40) // 13
+                t_idx = scroll_top + row
+                if 0 <= row < 10 and t_idx < total_items:
+                    if t_idx == sel_idx:
+                        act = 2
+                    else:
+                        sel_idx = t_idx
+                        sfx_click()
+                        need_draw = 1
+            elif 178 <= mx <= 188 and 39 <= my <= 175:
+                if my < 107 and sel_idx >= 5:
+                    sel_idx = sel_idx - 5
+                elif my >= 107 and sel_idx + 5 < total_items:
+                    sel_idx = sel_idx + 5
+                need_draw = 1
+            elif total_items > 0:
+                if 195 <= mx <= 305 and 120 <= my <= 135:
+                    act = 2
+                elif 195 <= mx <= 248 and 138 <= my <= 153:
+                    act = 4
+                elif 252 <= mx <= 305 and 138 <= my <= 153:
+                    act = 5
+                elif 195 <= mx <= 305 and 156 <= my <= 171:
+                    act = 6
+
+        if act == 1:
+            fs_chdir("..")
+            sel_idx = 0
+            scroll_top = 0
+            sfx_click()
+            status = "Up .."
+            need_draw = 1
+        elif act == 2 and total_items > 0:
+            at = entry_info(sel_idx, nbuf)
+            fn = mem.read_str(ds, nbuf, 15)
+            is_d = 0
+            if (at & 0x10) != 0:
+                is_d = 1
+            status = open_selected_entry(fn, is_d, mc, cwd_save_buf)
+            if is_d == 1:
+                sel_idx = 0
+                scroll_top = 0
+            need_draw = 1
+        elif act == 3:
+            dname = modal_input("Create Directory", "New 8.3 Folder Name:", "", 12, theme.win_col, theme.acc_col, mc, ok_buf)
+            if mem.read8(ds, ok_buf) == 1 and len(dname.strip()) > 0:
+                dn = dname.strip().upper()
+                if fs_mkdir(dn) == 0:
+                    sfx_open()
+                    status = "Created " + dn
+                else:
+                    sfx_error()
+                    status = "mkdir failed"
+            need_draw = 1
+        elif act == 4 and total_items > 0:
+            at = entry_info(sel_idx, nbuf)
+            fn = mem.read_str(ds, nbuf, 15)
+            if (at & 0x10) != 0:
+                status = "Cannot copy folder"
+            else:
+                dst = modal_input("Copy File (VFS Chunked)", "Copy " + fn + " to:", "COPY.DAT", 28, theme.win_col, theme.acc_col, mc, ok_buf)
+                if mem.read8(ds, ok_buf) == 1 and len(dst.strip()) > 0:
+                    dn = dst.strip()
+                    if fs_copy(fn, dn) == 0:
+                        sfx_open()
+                        status = "Copied -> " + dn
+                    else:
+                        sfx_error()
+                        status = "Copy failed"
+            need_draw = 1
+        elif act == 5 and total_items > 0:
+            at = entry_info(sel_idx, nbuf)
+            fn = mem.read_str(ds, nbuf, 15)
+            up = fn.upper()
+            if up == "KERNEL.BIN" or up == "SHELL.BIN" or up == "GUI.BIN":
+                sfx_error()
+                status = "Protected core file"
+            else:
+                if modal_confirm("Confirm Delete", "Delete " + fn + "?", theme.win_col, theme.acc_col, mc) == 1:
+                    if (at & 0x10) != 0:
+                        if fs_rmdir(fn) == 0:
+                            sfx_delete()
+                            status = "Removed dir " + fn
+                        else:
+                            sfx_error()
+                            status = "Dir not empty"
+                    else:
+                        if fs_delete(fn) == 0:
+                            sfx_delete()
+                            status = "Deleted " + fn
+                        else:
+                            sfx_error()
+                            status = "Delete failed"
+            need_draw = 1
+        elif act == 6 and total_items > 0:
+            at = entry_info(sel_idx, nbuf)
+            fn = mem.read_str(ds, nbuf, 15)
+            if (at & 0x10) == 0:
+                exec_and_restore("/BIN/HEXVIEW.BIN", fn, mc, cwd_save_buf)
+                status = "HexView closed"
+            else:
+                status = "Select a file for HexView"
+            need_draw = 1
+
+        cpu.idle()
+
+    mouse.shutdown()
+    vga.reset()
+    color.reset()
+    color.set(color.WHITE)
+    os.clear()
+
+main()

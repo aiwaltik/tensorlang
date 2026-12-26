@@ -1,0 +1,68 @@
+# ==============================================================================
+# TensorLang Standard Library - 8253/8254 Programmable Interval Timer (pit.tns)
+# Pure TensorLang hardware driver for PIT channel 0 system timer
+# ==============================================================================
+
+import cpu
+
+# I/O port addresses for 8253/8254 PIT
+PIT_CH0_DATA = 0x40
+PIT_CMD = 0x43
+
+# Программирует Канал 0 системного таймера 8253/8254 PIT (порт 0x40, режим 3 меандр) 16-битным делителем частоты.
+# Параметры:
+#   - divisor: int: 16-битный делитель базовой частоты 1 193 182 Гц (0 соответствует 65536, ~18.2 Гц).
+# Пример:
+#   pit.set_divisor(11932)  # ~100 Гц
+def set_divisor(divisor):
+    cpu.outb(0x43, 0x36)
+    cpu.outb(0x40, cpu.lo(divisor))
+    cpu.outb(0x40, cpu.hi(divisor))
+
+# Вычисляет 16-битный делитель частоты таймера PIT для заданной частоты hz (1193180 / hz) без переполнения 16 бит.
+# Параметры:
+#   - hz: int: Желаемая частота прерываний таймера в герцах (от 19 до 59659 Гц).
+# Возвращает: int — рассчитанный 16-битный делитель для pit.set_divisor().
+# Пример:
+#   div = pit.compute_divisor(100)
+def compute_divisor(hz):
+    if hz <= 18:
+        return 0xFFFF
+    if hz >= 59659:
+        return 20
+    scaled = cpu.udiv(59659, hz)
+    return scaled * 20
+
+# Настраивает Канал 0 системного таймера PIT (IRQ0) на генерацию прерываний с частотой hz герц.
+# Параметры:
+#   - hz: int: Целевая частота системных тиков в Гц (например, 100 Гц = 10 мс на тик).
+# Пример:
+#   pit.set_frequency(100)
+def set_frequency(hz):
+    div = compute_divisor(hz)
+    set_divisor(div)
+
+# Фиксирует (Latch) и атомарно считывает текущее 16-битное значение счётчика Канала 0 таймера PIT (порт 0x40).
+# Возвращает: int — текущее 16-битное значение счётчика таймера.
+# Пример:
+#   cnt = pit.read_counter()
+def read_counter():
+    cpu.outb(0x43, 0x00)
+    lo = cpu.inb(0x40)
+    hi = cpu.inb(0x40)
+    return cpu.hl(hi, lo)
+
+# Восстанавливает стандартную частоту системного таймера BIOS (~18.2 Гц, делитель 65536).
+# Пример:
+#   pit.reset_default()
+def reset_default():
+    set_divisor(0)
+
+# Начинает замер времени по аппаратному счётчику PIT (Канал 0, тики ~1.193 МГц, убывающий счётчик).
+def prof_start():
+    return read_counter()
+
+# Возвращает количество аппаратных тиков PIT, прошедших с момента вызова prof_start().
+def prof_elapsed(start_cnt):
+    now_cnt = read_counter()
+    return (start_cnt - now_cnt) & 0xFFFF

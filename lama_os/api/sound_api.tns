@@ -1,0 +1,182 @@
+import irq
+
+SYS_SOUND = 27
+
+def sound_freq(hz, ms):
+    ticks = ms // 55
+    if ticks < 1:
+        ticks = 1
+    return irq.syscall(27, hz, ticks, 0)
+
+def sound_note(note_idx, octave, ms):
+    base_notes = (262, 277, 294, 311, 330, 349, 370, 392, 415, 440, 466, 494)
+    idx = note_idx % 12
+    if idx < 0:
+        idx = 0
+    hz = base_notes[idx]
+    if octave < 4:
+        shift = 4 - octave
+        hz = hz >> shift
+    elif octave > 4:
+        shift = octave - 4
+        hz = hz << shift
+    return sound_freq(hz, ms)
+
+def sound_play_mml(mml_str):
+    n = len(mml_str)
+    i = 0
+    while i < n:
+        ch = mml_str[i]
+        if ch == "C" or ch == "c":
+            sound_freq(523, 80)
+        elif ch == "D" or ch == "d":
+            sound_freq(587, 80)
+        elif ch == "E" or ch == "e":
+            sound_freq(659, 80)
+        elif ch == "F" or ch == "f":
+            sound_freq(698, 80)
+        elif ch == "G" or ch == "g":
+            sound_freq(784, 80)
+        elif ch == "A" or ch == "a":
+            sound_freq(880, 80)
+        elif ch == "B" or ch == "b":
+            sound_freq(988, 80)
+        i = i + 1
+    return 1
+
+def sound_arpeggio(f1, f2, f3, step_ms):
+    sound_freq(f1, step_ms)
+    sound_freq(f2, step_ms)
+    return sound_freq(f3, step_ms)
+
+def sound_sweep(start_hz, end_hz, step_hz, step_ms):
+    f = start_hz
+    if step_hz == 0:
+        return sound_freq(start_hz, step_ms)
+    if start_hz <= end_hz:
+        s = step_hz
+        if s < 0:
+            s = -s
+        while f <= end_hz:
+            sound_freq(f, step_ms)
+            f = f + s
+    else:
+        s = step_hz
+        if s > 0:
+            s = -s
+        while f >= end_hz:
+            sound_freq(f, step_ms)
+            f = f + s
+    return 1
+
+def sound_mute():
+    return irq.syscall(27, 1, 0, 1)
+
+def sound_unmute():
+    return irq.syscall(27, 0, 0, 1)
+
+def sound_is_muted():
+    return irq.syscall(27, 0, 0, 2)
+
+def sound_toggle_mute():
+    m = 1 - irq.syscall(27, 0, 0, 2)
+    return irq.syscall(27, m, 0, 1)
+
+def sfx_boot_chime():
+    return sound_arpeggio(523, 659, 784, 80)
+
+def sfx_shutdown_chime():
+    return sound_arpeggio(784, 659, 523, 80)
+
+def sfx_click():
+    return sound_freq(900, 40)
+
+def sfx_hover():
+    return sound_freq(1200, 25)
+
+def sfx_double_click():
+    sound_freq(950, 35)
+    return sound_freq(1150, 35)
+
+def sfx_toggle_on():
+    return sound_arpeggio(523, 659, 880, 40)
+
+def sfx_toggle_off():
+    return sound_arpeggio(880, 659, 523, 40)
+
+def sfx_key_tick():
+    return sound_freq(1400, 20)
+
+def sfx_tab_switch():
+    return sound_freq(740, 45)
+
+def sfx_window_open():
+    return sound_arpeggio(440, 554, 659, 45)
+
+def sfx_window_close():
+    return sound_arpeggio(659, 554, 440, 45)
+
+def sfx_minimize():
+    return sound_sweep(700, 400, -150, 35)
+
+def sfx_maximize():
+    return sound_sweep(400, 700, 150, 35)
+
+def sfx_toast():
+    sound_freq(659, 45)
+    return sound_freq(880, 55)
+
+def sfx_info():
+    return sound_arpeggio(523, 659, 784, 50)
+
+def sfx_warn():
+    sound_freq(440, 70)
+    return sound_freq(370, 90)
+
+def sfx_error():
+    sound_freq(220, 110)
+    return sound_freq(165, 140)
+
+def sfx_question():
+    return sound_arpeggio(523, 587, 698, 50)
+
+def sfx_save():
+    sound_freq(523, 50)
+    return sound_freq(784, 90)
+
+def sfx_open():
+    sound_freq(523, 50)
+    return sound_freq(659, 70)
+
+def sfx_delete():
+    sound_freq(600, 55)
+    return sound_freq(300, 100)
+
+def sfx_coin():
+    sound_freq(988, 55)
+    return sound_freq(1319, 120)
+
+def sfx_laser():
+    return sound_sweep(1200, 300, -300, 25)
+
+def sfx_explosion():
+    return sound_sweep(240, 90, -50, 45)
+
+def sfx_powerup():
+    return sound_arpeggio(523, 659, 1047, 60)
+
+def sfx_hit():
+    return sound_freq(190, 65)
+
+def sfx_paddle():
+    return sound_freq(480, 35)
+
+def sfx_level_up():
+    return sound_arpeggio(587, 784, 1175, 70)
+
+def sfx_victory():
+    sound_arpeggio(523, 659, 784, 70)
+    return sound_freq(1047, 150)
+
+def sfx_game_over():
+    return sound_arpeggio(392, 330, 262, 110)

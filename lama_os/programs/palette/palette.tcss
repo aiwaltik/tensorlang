@@ -1,0 +1,62 @@
+/* LamaOS v4.0 - PALETTE.BIN (LamaPalette v4.0) TCSS v4.0 Stylesheet */
+:root {
+    --bg: CYAN;
+    --win-bg: LIGHT_GRAY;
+    --accent: BLUE;
+    --pad: 4px;
+    --gap: 4px;
+    --panel-bg: BLACK;
+}
+
+window#palette_win, Window {
+    x: 6px;
+    y: 7px;
+    width: 308px;
+    height: 186px;
+    background-color: var(--win-bg);
+    accent-color: var(--accent);
+    padding: var(--pad);
+}
+
+grid#swatch_grid, Grid {
+    display: grid;
+    grid-template-columns: repeat(16, 1fr);
+    padding: 4px;
+    gap: 1px;
+}
+
+panel#inspector_panel, Panel {
+    display: flex;
+    flex-direction: column;
+    padding: 4px;
+    gap: 4px;
+    background-color: var(--win-bg);
+}
+
+button, Button {
+    background-color: var(--win-bg);
+    color: BLACK;
+    padding: 4px;
+    height: 15px;
+}
+
+button:hover, Button:hover {
+    background-color: WHITE;
+    color: var(--accent);
+}
+
+button:pressed, Button:pressed {
+    background-color: DARK_GRAY;
+    color: WHITE;
+}
+
+ProgressBar {
+    background-color: WHITE;
+    accent-color: var(--accent);
+    height: 8px;
+}
+
+Label {
+    color: BLACK;
+    padding: 0px;
+}

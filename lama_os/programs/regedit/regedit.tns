@@ -1,0 +1,367 @@
+# ==============================================================================
+# LamaOS v5.0 - Kernel Environment Registry Editor (regedit.tns)
+# Interactive 16-slot kenv viewer/editor (syscall 24) + /ETC/ENV.CFG persistence.
+# ==============================================================================
+import vga
+import color
+import cpu
+import keyb
+import mem
+import mouse
+from api.gfx_primitives import clear_screen_color, draw_Window, draw_Beveled_Box, draw_Button, fill_rect
+from api.ui_api import load_theme, ui_scrollbar, ui_hit_close
+from api.sys_api import env_line, env_set, env_unset
+from api.fs_api import fs_open, fs_read_fd, fs_write_fd, fs_close
+from api.sound_api import sfx_click, sfx_save, sfx_delete
+from lib.input_ctl import MouseController
+
+def pad2(n: int) -> str:
+    if n < 10:
+        return "0" + str(n)
+    return str(n)
+
+def split_kv(kv: str, want_val: int) -> str:
+    n = len(kv)
+    eq = -1
+    i = 0
+    while i < n:
+        if kv[i] == "=":
+            eq = i
+            break
+        i = i + 1
+    if eq == -1:
+        if want_val == 0:
+            return kv
+        return ""
+    if want_val == 0:
+        return kv[:eq]
+    return kv[eq + 1:]
+
+def modal_prompt(title: str, label: str, init_str: str, max_len: int, win_col: int, acc_col: int, mc: MouseController, ok_flag_off: int) -> str:
+    ds = cpu.ds()
+    mem.write8(ds, ok_flag_off, 0)
+    val = init_str
+    if len(val) > max_len:
+        val = val[:max_len]
+    t_str = title
+    if len(t_str) > 29:
+        t_str = t_str[:29]
+    l_str = label
+    if len(l_str) > 29:
+        l_str = l_str[:29]
+    need = 1
+    while 1:
+        if need == 1:
+            mc.erase()
+            draw_Window(32, 54, 256, 86, win_col, acc_col, t_str, 1)
+            vga.draw_text(42, 72, l_str, color.BLACK)
+            draw_Beveled_Box(42, 84, 236, 16, color.WHITE, 1)
+            shown = val + "_"
+            if len(shown) > 28:
+                shown = shown[len(shown) - 28:]
+            vga.draw_text(46, 88, shown, color.BLACK)
+            draw_Button(82, 108, 70, 16, win_col, "OK [Ent]", 0)
+            draw_Button(168, 108, 70, 16, win_col, "Cancel", 0)
+            mc.draw()
+            need = 0
+
+        k = check_key()
+        if k != 0:
+            ka = k & 0xFF
+            sc = cpu.shr(k, 8) & 0xFF
+            if k == keyb.ESC or sc == 1 or ka == 27:
+                return ""
+            elif k == keyb.ENTER or ka == 13:
+                mem.write8(ds, ok_flag_off, 1)
+                return val
+            elif k == keyb.BACKSPACE or ka == 8:
+                if len(val) > 0:
+                    val = val[:len(val) - 1]
+                    need = 1
+            elif (ka >= 32 and ka <= 126) or ka >= 128:
+                if len(val) < max_len:
+                    val = val + chr(ka)
+                    need = 1
+
+        mc.poll()
+        if mc.just_clicked:
+            mx = mc.x
+            my = mc.y
+            if ui_hit_close(mx, my, 32, 54, 256) == 1:
+                mc.wait_release()
+                return ""
+            elif 82 <= mx <= 152 and 108 <= my <= 124:
+                mc.wait_release()
+                mem.write8(ds, ok_flag_off, 1)
+                return val
+            elif 168 <= mx <= 238 and 108 <= my <= 124:
+                mc.wait_release()
+                return ""
+        cpu.idle()
+
+def save_env_cfg() -> str:
+    fd = fs_open("A:\\ETC\\ENV.CFG", 1)
+    dst_lbl = "/ETC/ENV.CFG"
+    if fd == 0xFFFF:
+        fd = fs_open("ENV.CFG", 1)
+        dst_lbl = "ENV.CFG"
+    if fd == 0xFFFF:
+        return "Save failed (VFS error)"
+
+    saved = 0
+    s = 0
+    while s < 16:
+        kv = env_line(s)
+        if len(kv) > 0:
+            line = kv + "\n"
+            fs_write_fd(fd, mem.addr(line), len(line))
+            saved = saved + 1
+        s = s + 1
+    fs_close(fd)
+    sfx_save()
+    return f"Saved {saved} keys -> {dst_lbl}"
+
+def load_env_cfg() -> str:
+    rbuf = mem.buffer(512)
+    lbuf = mem.buffer(96)
+    ds = cpu.ds()
+
+    fd = fs_open("A:\\ETC\\ENV.CFG", 0)
+    if fd == 0xFFFF:
+        fd = fs_open("ENV.CFG", 0)
+    if fd == 0xFFFF:
+        return "No ENV.CFG found on disk"
+
+    got = fs_read_fd(fd, rbuf, 510)
+    fs_close(fd)
+    if got == 0 or got == 0xFFFF:
+        return "ENV.CFG is empty"
+
+    loaded = 0
+    llen = 0
+    i = 0
+    while i <= got:
+        b = 10
+        if i < got:
+            b = mem.read8(ds, rbuf + i)
+        if b == 10 or b == 13:
+            if llen > 0:
+                mem.write8(ds, lbuf + llen, 0)
+                line = mem.read_str(ds, lbuf, 92).strip()
+                if len(line) > 0 and line[0] != "#":
+                    k = split_kv(line, 0).strip()
+                    v = split_kv(line, 1).strip()
+                    if len(k) > 0:
+                        env_set(k, v)
+                        loaded = loaded + 1
+                llen = 0
+        else:
+            if llen < 90:
+                mem.write8(ds, lbuf + llen, b)
+                llen = llen + 1
+        i = i + 1
+    sfx_click()
+    return f"Loaded {loaded} keys from ENV.CFG"
+
+def render_regedit(sel: int, scroll_top: int, status: str, bg_col: int, win_col: int, acc_col: int):
+    clear_screen_color(bg_col)
+    draw_Window(4, 4, 312, 192, win_col, acc_col, "LamaOS v5.0 kenv Registry Editor", 1)
+
+    used_cnt = 0
+    s = 0
+    while s < 16:
+        if len(env_line(s)) > 0:
+            used_cnt = used_cnt + 1
+        s = s + 1
+
+    vga.draw_text(12, 22, f"Kernel Env Table: {used_cnt}/16 slots active", color.BLACK)
+
+    draw_Beveled_Box(10, 34, 300, 114, color.WHITE, 1)
+    vis = 0
+    while vis < 8:
+        slot = scroll_top + vis
+        py = 37 + vis * 13
+        kv = env_line(slot)
+        disp = f"[{pad2(slot)}] <empty>"
+        fg = color.DARK_GRAY
+        if len(kv) > 0:
+            disp = f"[{pad2(slot)}] {kv}"
+            fg = color.BLACK
+        if len(disp) > 34:
+            disp = disp[:34]
+
+        if slot == sel:
+            fill_rect(12, py - 1, 286, 12, acc_col)
+            vga.draw_text(15, py + 1, disp, color.WHITE)
+        else:
+            vga.draw_text(15, py + 1, disp, fg)
+        vis = vis + 1
+
+    ui_scrollbar(300, 35, 112, scroll_top, 8, 16, win_col, acc_col)
+
+    draw_Button(10, 152, 58, 16, win_col, "A:Add", 0)
+    draw_Button(71, 152, 58, 16, win_col, "E:Edit", 0)
+    draw_Button(132, 152, 56, 16, win_col, "D:Del", 0)
+    draw_Button(191, 152, 58, 16, win_col, "S:Save", 0)
+    draw_Button(252, 152, 58, 16, win_col, "L:Load", 0)
+
+    draw_Beveled_Box(10, 172, 300, 16, color.BLACK, 1)
+    st_s = status
+    if len(st_s) > 36:
+        st_s = st_s[:36]
+    vga.draw_text(14, 176, st_s, color.LIGHT_GREEN)
+
+def main():
+    theme = load_theme()
+    ok_buf = mem.buffer(4)
+    ds = cpu.ds()
+
+    vga.init(0x13)
+    vga.use_buffer()
+    mc = MouseController()
+    mc.init()
+
+    sel = 0
+    scroll_top = 0
+    status = "Ready: [A]dd [E]dit [D]el [S]ave"
+    need_draw = 1
+    running = 1
+
+    while running == 1:
+        if need_draw == 1:
+            mc.erase()
+            render_regedit(sel, scroll_top, status, theme.bg_col, theme.win_col, theme.acc_col)
+            mc.draw()
+            need_draw = 0
+
+        act = 0
+        k = check_key()
+        if k != 0:
+            ka = k & 0xFF
+            sc = cpu.shr(k, 8) & 0xFF
+            if k == keyb.ESC or sc == 1 or ka == 27 or ka == ord("q") or ka == ord("Q"):
+                running = 0
+            elif k == keyb.DOWN or sc == 80:
+                if sel < 15:
+                    sel = sel + 1
+                    if sel >= scroll_top + 8:
+                        scroll_top = sel - 7
+                    need_draw = 1
+            elif k == keyb.UP or sc == 72:
+                if sel > 0:
+                    sel = sel - 1
+                    if sel < scroll_top:
+                        scroll_top = sel
+                    need_draw = 1
+            elif ka == ord("a") or ka == ord("A"):
+                act = 1
+            elif ka == ord("e") or ka == ord("E") or k == keyb.ENTER or ka == 13:
+                act = 2
+            elif ka == ord("d") or ka == ord("D") or k == keyb.DELETE or sc == 83:
+                act = 3
+            elif ka == ord("s") or ka == ord("S"):
+                act = 4
+            elif ka == ord("l") or ka == ord("L"):
+                act = 5
+
+        mc.poll()
+        if mc.scroll_delta > 0 and sel < 15:
+            sel = sel + 1
+            if sel >= scroll_top + 8:
+                scroll_top = sel - 7
+            need_draw = 1
+        elif mc.scroll_delta < 0 and sel > 0:
+            sel = sel - 1
+            if sel < scroll_top:
+                scroll_top = sel
+            need_draw = 1
+
+        if mc.just_clicked:
+            mx = mc.x
+            my = mc.y
+            if ui_hit_close(mx, my, 4, 4, 312) == 1:
+                mc.wait_release()
+                running = 0
+            elif 12 <= mx <= 298 and 36 <= my < 140:
+                row = (my - 36) // 13
+                if 0 <= row < 8:
+                    target = scroll_top + row
+                    if target == sel:
+                        act = 2
+                    else:
+                        sel = target
+                        sfx_click()
+                        need_draw = 1
+            elif 300 <= mx <= 308 and 35 <= my <= 147:
+                if my < 91 and scroll_top > 0:
+                    scroll_top = scroll_top - 1
+                elif my >= 91 and scroll_top < 8:
+                    scroll_top = scroll_top + 1
+                need_draw = 1
+            elif 152 <= my <= 168:
+                if 10 <= mx <= 68:
+                    act = 1
+                elif 71 <= mx <= 129:
+                    act = 2
+                elif 132 <= mx <= 188:
+                    act = 3
+                elif 191 <= mx <= 249:
+                    act = 4
+                elif 252 <= mx <= 310:
+                    act = 5
+
+        if act == 1:
+            k_in = modal_prompt("Set Environment Key", "Variable Name (KEY):", "", 20, theme.win_col, theme.acc_col, mc, ok_buf)
+            if mem.read8(ds, ok_buf) == 1 and len(k_in.strip()) > 0:
+                key_clean = k_in.strip().upper()
+                v_in = modal_prompt("Set Environment Value", "Value for " + key_clean + ":", "", 48, theme.win_col, theme.acc_col, mc, ok_buf)
+                if mem.read8(ds, ok_buf) == 1:
+                    if env_set(key_clean, v_in) == 1:
+                        status = "Set " + key_clean + "=" + v_in
+                        sfx_save()
+                    else:
+                        status = "kenv full (16 slots max)"
+            need_draw = 1
+        elif act == 2:
+            cur_kv = env_line(sel)
+            if len(cur_kv) == 0:
+                k_in = modal_prompt("New Slot Entry", "Variable Name (KEY):", "", 20, theme.win_col, theme.acc_col, mc, ok_buf)
+                if mem.read8(ds, ok_buf) == 1 and len(k_in.strip()) > 0:
+                    key_clean = k_in.strip().upper()
+                    v_in = modal_prompt("Set Environment Value", "Value for " + key_clean + ":", "", 48, theme.win_col, theme.acc_col, mc, ok_buf)
+                    if mem.read8(ds, ok_buf) == 1:
+                        env_set(key_clean, v_in)
+                        status = "Set " + key_clean + "=" + v_in
+                        sfx_save()
+            else:
+                ekey = split_kv(cur_kv, 0)
+                eval_s = split_kv(cur_kv, 1)
+                v_in = modal_prompt("Edit " + ekey, "New Value:", eval_s, 48, theme.win_col, theme.acc_col, mc, ok_buf)
+                if mem.read8(ds, ok_buf) == 1:
+                    env_set(ekey, v_in)
+                    status = "Updated " + ekey
+                    sfx_save()
+            need_draw = 1
+        elif act == 3:
+            cur_kv = env_line(sel)
+            if len(cur_kv) > 0:
+                ekey = split_kv(cur_kv, 0)
+                env_unset(ekey)
+                sfx_delete()
+                status = "Deleted key: " + ekey
+            else:
+                status = "Selected slot is already empty"
+            need_draw = 1
+        elif act == 4:
+            status = save_env_cfg()
+            need_draw = 1
+        elif act == 5:
+            status = load_env_cfg()
+            need_draw = 1
+
+        cpu.idle()
+
+    mouse.shutdown()
+    vga.reset()
+
+main()

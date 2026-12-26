@@ -1,0 +1,210 @@
+# ==============================================================================
+# LamaOS TLCC v5.0 - Native Self-Hosted TensorLang Compiler (tlcc.tns)
+# Streams .TNS source from VFS, compiles structured procedures, control flow,
+# and expressions into LASM-compatible 16-bit x86 TLX1 assembly in an MCB
+# far segment, writes MAIN.ASM + <STEM>.ASM, and optionally invokes LASM.BIN.
+# ==============================================================================
+import cpu
+import os
+import color
+import irq
+import mem
+from api.sys_api import sys_mcb_alloc, sys_mcb_free, sys_get_arg, sys_set_arg
+from api.fs_api import (
+    fs_exists,
+    fs_touch,
+    fs_write_str,
+    fs_open,
+    fs_read_fd,
+    fs_close,
+    fs_read_into,
+)
+from tlcc_lexer import is_ws, trim_str
+from tlcc_codegen import (
+    init_tlcc_ws,
+    compile_tns_line,
+    finish_tlcc_unit,
+    write_compiled_asm_file,
+    compile_tns_source,
+)
+
+g_src_name = "APP.TNS"
+g_do_build = 0
+g_do_run = 0
+
+
+def normalize_tns_name(tok: str) -> str:
+    s = tok.upper()
+    if len(s) == 0:
+        return "APP.TNS"
+    if s.endswith(".TNS"):
+        return s
+    dot = s.find(".")
+    if dot > 0:
+        return s[:dot] + ".TNS"
+    return s + ".TNS"
+
+
+def stem_of(fname: str) -> str:
+    dot = fname.find(".")
+    if dot > 0:
+        return fname[:dot]
+    return fname
+
+
+def parse_tlcc_cli(raw_arg: str):
+    global g_src_name, g_do_build, g_do_run
+    g_src_name = "APP.TNS"
+    g_do_build = 0
+    g_do_run = 0
+
+    s = trim_str(raw_arg)
+    n = len(s)
+    i = 0
+    got_file = 0
+    while i < n:
+        while i < n and is_ws(ord(s[i])) == 1:
+            i = i + 1
+        if i >= n:
+            break
+        j = i
+        while j < n and is_ws(ord(s[j])) == 0:
+            j = j + 1
+        tok = s[i:j]
+        utok = tok.upper()
+        if utok == "--RUN" or utok == "-R":
+            g_do_build = 1
+            g_do_run = 1
+        elif utok == "-B" or utok == "--BUILD":
+            g_do_build = 1
+        elif got_file == 0:
+            g_src_name = normalize_tns_name(tok)
+            got_file = 1
+        i = j
+
+
+def stream_compile_tns(src_name: str) -> int:
+    chunk_buf = mem.buffer(512)
+    line_buf = mem.buffer(240)
+    ds_seg = cpu.ds()
+    line_len = 0
+    line_cnt = 0
+
+    fd = fs_open(src_name, 0)
+    if fd >= 0 and fd < 16:
+        try:
+            while 1:
+                got = fs_read_fd(fd, chunk_buf, 512)
+                if got == 0 or got == 0xFFFF or got < 0:
+                    break
+                k = 0
+                while k < got:
+                    b = mem.read8(ds_seg, chunk_buf + k)
+                    if b == 10:
+                        mem.write8(ds_seg, line_buf + line_len, 0)
+                        line_cnt = line_cnt + 1
+                        compile_tns_line(mem.read_str(ds_seg, line_buf, 239))
+                        line_len = 0
+                    elif b != 13:
+                        if line_len < 238:
+                            mem.write8(ds_seg, line_buf + line_len, b)
+                            line_len = line_len + 1
+                    k = k + 1
+            if line_len > 0:
+                mem.write8(ds_seg, line_buf + line_len, 0)
+                line_cnt = line_cnt + 1
+                compile_tns_line(mem.read_str(ds_seg, line_buf, 239))
+        finally:
+            fs_close(fd)
+        finish_tlcc_unit()
+        return line_cnt
+
+    fb = mem.buffer(2048)
+    fblen = fs_read_into(src_name, fb, 2047)
+    p = 0
+    while p < fblen:
+        ch = mem.read8(ds_seg, fb + p)
+        if ch == 0:
+            break
+        if ch == 10:
+            mem.write8(ds_seg, line_buf + line_len, 0)
+            line_cnt = line_cnt + 1
+            compile_tns_line(mem.read_str(ds_seg, line_buf, 239))
+            line_len = 0
+        elif ch != 13:
+            if line_len < 238:
+                mem.write8(ds_seg, line_buf + line_len, ch)
+                line_len = line_len + 1
+        p = p + 1
+    if line_len > 0:
+        mem.write8(ds_seg, line_buf + line_len, 0)
+        line_cnt = line_cnt + 1
+        compile_tns_line(mem.read_str(ds_seg, line_buf, 239))
+    finish_tlcc_unit()
+    return line_cnt
+
+
+def main():
+    color.set(color.LIGHT_CYAN)
+    print("LamaOS TLCC v5.0 - Structured Self-Hosted TensorLang Compiler")
+    color.set(color.WHITE)
+    raw_arg = sys_get_arg()
+    parse_tlcc_cli(raw_arg)
+
+    if fs_exists(g_src_name) == 0:
+        default_src = "print(\"Hello from TLCC v5.0!\")\x0ax = 6 * 7\x0aprint(x)\x0abeep(880, 1)\x0a"
+        fs_touch(g_src_name)
+        fs_write_str(g_src_name, default_src)
+
+    stem = stem_of(g_src_name)
+    stem_asm = stem + ".ASM"
+    out_bin = stem + ".BIN"
+
+    ws_seg = sys_mcb_alloc(2048)
+    asm_bytes = 0
+    src_lines = 0
+    compile_ok = 0
+
+    try:
+        init_tlcc_ws(ws_seg)
+        src_lines = stream_compile_tns(g_src_name)
+        asm_bytes = write_compiled_asm_file("MAIN.ASM")
+        if stem_asm != "MAIN.ASM":
+            write_compiled_asm_file(stem_asm)
+        compile_ok = 1
+    except Exception as ex:
+        color.set(color.LIGHT_RED)
+        print("[!] TLCC Error: ", end="")
+        print(ex)
+    finally:
+        if ws_seg != 0 and ws_seg != 0xFFFF:
+            sys_mcb_free(ws_seg)
+
+    if compile_ok == 0:
+        color.reset()
+        color.set(color.WHITE)
+        return
+
+    color.set(color.LIGHT_GREEN)
+    print(f"[1/2] Compiled {g_src_name} ({src_lines} ln) -> {stem_asm} ({asm_bytes} B)")
+
+    ok_msg = "TLCC_OK"
+    irq.syscall(25, 0, mem.addr(ok_msg), 0)
+
+    if g_do_build == 1:
+        color.set(color.WHITE)
+        print(f"[2/2] Assembling {stem_asm} via LASM.BIN -> {out_bin}")
+        sys_set_arg(stem_asm)
+        rc = os.exec("LASM.BIN")
+        if g_do_run == 1 and rc == 0 and fs_exists(out_bin) != 0:
+            color.set(color.LIGHT_CYAN)
+            print(f"[*] Executing {out_bin}...")
+            color.set(color.WHITE)
+            sys_set_arg("")
+            os.exec(out_bin)
+
+    color.reset()
+    color.set(color.WHITE)
+
+
+main()

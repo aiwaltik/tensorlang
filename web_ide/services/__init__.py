@@ -1,0 +1,73 @@
+"""Modular backend services for TensorLang Web IDE."""
+
+from .auth import (
+    AUTH_HEADER,
+    SESSION_TOKEN,
+    check_request_auth,
+    get_session_token,
+    inject_auth_token_html,
+    require_auth,
+    resolve_jailed_path,
+    validate_origin_request,
+)
+from .fat12_sync import (
+    DEFAULT_USER_PREFIXES,
+    canonicalize_fat_dest,
+    clear_cached_overlay,
+    decode_files_map_payload,
+    extract_guest_user_files,
+    get_cached_overlay,
+    reapply_cached_overlay_to_image,
+    sync_floppy_differential,
+    upsert_binary_into_image,
+)
+from .pkg_repo import (
+    LPK_HEADER_STRUCT,
+    LPK_MAGIC,
+    build_lpk_package,
+    build_repo_index_text,
+    collect_repo_entries,
+    crc16_ccitt,
+    get_tml_page,
+    parse_lpk_package,
+    register_pkg_repo_routes,
+)
+from .repl_sandbox import (
+    DEFAULT_REPL_SANDBOX,
+    DEFAULT_REPL_TIMEOUT,
+    ReplSandbox,
+    execute_repl_snippet,
+)
+
+__all__ = [
+    "AUTH_HEADER",
+    "SESSION_TOKEN",
+    "check_request_auth",
+    "get_session_token",
+    "inject_auth_token_html",
+    "require_auth",
+    "resolve_jailed_path",
+    "validate_origin_request",
+    "DEFAULT_USER_PREFIXES",
+    "canonicalize_fat_dest",
+    "clear_cached_overlay",
+    "decode_files_map_payload",
+    "extract_guest_user_files",
+    "get_cached_overlay",
+    "reapply_cached_overlay_to_image",
+    "sync_floppy_differential",
+    "upsert_binary_into_image",
+    "LPK_HEADER_STRUCT",
+    "LPK_MAGIC",
+    "build_lpk_package",
+    "build_repo_index_text",
+    "collect_repo_entries",
+    "crc16_ccitt",
+    "get_tml_page",
+    "parse_lpk_package",
+    "register_pkg_repo_routes",
+    "DEFAULT_REPL_SANDBOX",
+    "DEFAULT_REPL_TIMEOUT",
+    "ReplSandbox",
+    "execute_repl_snippet",
+]

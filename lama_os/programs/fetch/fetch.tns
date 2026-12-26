@@ -1,0 +1,81 @@
+# ==============================================================================
+# LamaOS v5.0 - System Telemetry Summary (fetch.tns)
+# ==============================================================================
+import color
+import cpu
+import mem
+from api.sys_api import kver, kticks, ksyscalls, kheap_used, kheap_free, sys_mcb_used_kb, sys_mcb_free_kb, sys_get_cwd, env_get
+from api.fs_api import fs_free_kb
+from api.drv_api import rtc_packed_time, rtc_packed_date, rtc_total_ram_kb, rtc_year, drv_status_mask, drv_net_status
+
+def pad2(n: int) -> str:
+    if n < 10:
+        return "0" + str(n)
+    return str(n)
+
+def hex2(val: int) -> str:
+    digits = "0123456789ABCDEF"
+    return digits[cpu.shr(val, 4) & 0x0F] + digits[val & 0x0F]
+
+def main():
+    color.set(color.WHITE)
+    mem.write8(0x0000, 0x04F0, 0x0F)
+    mem.write8(0x0000, 0x04F1, 1)
+    ver = kver()
+    maj = cpu.shr(ver, 8) & 0xFF
+    min_v = cpu.shr(ver, 4) & 0x0F
+
+    user = env_get("USER")
+    if len(user) == 0:
+        user = "root"
+    host = env_get("HOSTNAME")
+    if len(host) == 0:
+        host = env_get("HOST")
+    if len(host) == 0:
+        host = "lama-pc"
+
+    ticks = kticks()
+    up_sec = cpu.shr(ticks, 1) // 9
+    up_min = up_sec // 60
+    rem_sec = up_sec % 60
+
+    mcb_used = sys_mcb_used_kb()
+    mcb_free = sys_mcb_free_kb()
+    mcb_tot = mcb_used + mcb_free
+    bios_kb = rtc_total_ram_kb()
+    kh_used = kheap_used()
+    kh_free = kheap_free()
+
+    disk_free = fs_free_kb()
+    cwd = sys_get_cwd()
+    scalls = ksyscalls()
+
+    pt = rtc_packed_time()
+    hh = cpu.shr(pt, 8) & 0xFF
+    mm = pt & 0xFF
+    pd = rtc_packed_date()
+    mon = cpu.shr(pd, 8) & 0xFF
+    day = pd & 0xFF
+    yr = rtc_year()
+
+    net_st = drv_net_status()
+    dmask = drv_status_mask()
+    net_lbl = "Offline (Loopback)"
+    if net_st != 0:
+        net_lbl = "Online (NIC Ready)"
+
+    print("")
+    print(f"  {color.LIGHT_CYAN}    __                       {color.YELLOW}{user}{color.WHITE}@{color.LIGHT_GREEN}{host}{color.WHITE}")
+    print(f"  {color.LIGHT_CYAN}   / /  ___ ___ _  ___ _     {color.CYAN}----------------------------{color.WHITE}")
+    print(f"  {color.LIGHT_CYAN}  / /__/ _ `/  ' \\/ _ `/     {color.LIGHT_CYAN}OS:{color.WHITE}      LamaOS v{maj}.{min_v} (16-bit x86)")
+    print(f"  {color.LIGHT_CYAN} /____/\\_,_/_/_/_/\\_,_/      {color.LIGHT_CYAN}Kernel:{color.WHITE}  INT 0x80 ({scalls} syscalls)")
+    print(f"  {color.YELLOW}   ____  _____       __      {color.LIGHT_CYAN}Uptime:{color.WHITE}  {up_min}m {pad2(rem_sec)}s ({ticks} ticks)")
+    print(f"  {color.YELLOW}  / __ \\/ ___/ _   _/ /      {color.LIGHT_CYAN}RTC:{color.WHITE}     {yr}-{pad2(mon)}-{pad2(day)} {pad2(hh)}:{pad2(mm)}")
+    print(f"  {color.YELLOW} / /_/ /\\__ \\ | | / /__      {color.LIGHT_CYAN}MCB RAM:{color.WHITE} {mcb_used} / {mcb_tot} KB (BIOS {bios_kb} KB)")
+    print(f"  {color.YELLOW} \\____/____/  |__/____/      {color.LIGHT_CYAN}KHeap:{color.WHITE}   {kh_used} B used / {kh_free} B free")
+    print(f"                               {color.LIGHT_CYAN}FAT12:{color.WHITE}   {disk_free} KB free (CWD {cwd})")
+    print(f"                               {color.LIGHT_CYAN}Net/Drv:{color.WHITE} {net_lbl} [0x{hex2(dmask)}]")
+    print(f"                               {color.RED}\xDB\xDB{color.GREEN}\xDB\xDB{color.YELLOW}\xDB\xDB{color.BLUE}\xDB\xDB{color.MAGENTA}\xDB\xDB{color.CYAN}\xDB\xDB{color.LIGHT_GREEN}\xDB\xDB{color.LIGHT_CYAN}\xDB\xDB{color.WHITE}")
+    print("")
+
+main()

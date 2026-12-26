@@ -1,0 +1,103 @@
+# ==============================================================================
+# LamaOS Kernel v5.0 - DMA-Safe Floppy Disk Driver (drv_disk.tns)
+# Uses KDATA_SEG (0x0800:0x1A00, physical 0x09A00 < 0x10000) bounce buffer so
+# BIOS INT 13h never fails with error 0x09 across 64 KB DMA boundaries, with
+# 3 automatic retries + FDC controller reset (AH=00h).
+# ==============================================================================
+
+import cpu
+import mem
+import bios
+
+DISK_KSEG = 0x0800
+DISK_BOUNCE_OFF = 0x1A00
+DISK_IN_BIOS_OFF = 0x0032
+
+def disk_init(drive=0):
+    mem.write16(DISK_KSEG, DISK_IN_BIOS_OFF, 1)
+    rc = bios.reset_disk(drive)
+    mem.write16(DISK_KSEG, DISK_IN_BIOS_OFF, 0)
+    return rc
+
+def _needs_bounce(seg, off):
+    if seg == DISK_KSEG and cpu.ult(off, 0x7E00):
+        return 0
+    return 1
+
+def _read_one_sector(lba, dst_seg, dst_off):
+    use_bounce = _needs_bounce(dst_seg, dst_off)
+    io_seg = dst_seg
+    io_off = dst_off
+    if use_bounce == 1:
+        io_seg = DISK_KSEG
+        io_off = DISK_BOUNCE_OFF
+
+    mem.write16(DISK_KSEG, DISK_IN_BIOS_OFF, 1)
+    attempt = 0
+    err = 1
+    while attempt < 3:
+        err = bios.read_lba144(lba, 1, io_seg, io_off, 0)
+        if err == 0:
+            break
+        bios.reset_disk(0)
+        attempt = attempt + 1
+    mem.write16(DISK_KSEG, DISK_IN_BIOS_OFF, 0)
+
+    if err != 0:
+        return err
+    if use_bounce == 1:
+        mem.copy(dst_seg, dst_off, DISK_KSEG, DISK_BOUNCE_OFF, 512)
+    return 0
+
+def _write_one_sector(lba, src_seg, src_off):
+    use_bounce = _needs_bounce(src_seg, src_off)
+    io_seg = src_seg
+    io_off = src_off
+    if use_bounce == 1:
+        mem.copy(DISK_KSEG, DISK_BOUNCE_OFF, src_seg, src_off, 512)
+        io_seg = DISK_KSEG
+        io_off = DISK_BOUNCE_OFF
+
+    mem.write16(DISK_KSEG, DISK_IN_BIOS_OFF, 1)
+    attempt = 0
+    err = 1
+    while attempt < 3:
+        err = bios.write_lba144(lba, 1, io_seg, io_off, 0)
+        if err == 0:
+            break
+        bios.reset_disk(0)
+        attempt = attempt + 1
+    mem.write16(DISK_KSEG, DISK_IN_BIOS_OFF, 0)
+    return err
+
+def disk_read_lba(lba, count, seg, off):
+    cur_seg = seg
+    cur_off = off
+    i = 0
+    while i < count:
+        err = _read_one_sector(lba + i, cur_seg, cur_off)
+        if err != 0:
+            return err
+        if cpu.ugt(cur_off, 0xFDFF):
+            cur_seg = cur_seg + 0x0020
+            cur_off = cur_off - 0x0200 + 512
+        else:
+            cur_off = cur_off + 512
+        i = i + 1
+    return 0
+
+def disk_write_lba(lba, count, seg, off):
+    cur_seg = seg
+    cur_off = off
+    i = 0
+    while i < count:
+        err = _write_one_sector(lba + i, cur_seg, cur_off)
+        if err != 0:
+            return err
+        if cpu.ugt(cur_off, 0xFDFF):
+            cur_seg = cur_seg + 0x0020
+            cur_off = cur_off - 0x0200 + 512
+        else:
+            cur_off = cur_off + 512
+        i = i + 1
+    return 0

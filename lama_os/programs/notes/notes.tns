@@ -1,0 +1,733 @@
+# ==============================================================================
+# LamaNotes v5.0 - Persistent Multi-Note Manager (/HOME/NOTES.DAT)
+# Supports up to 8 titled notes: Create, Switch, Edit Title/Body, Delete, Save
+# ==============================================================================
+
+import vga
+import color
+import mouse
+import keyb
+import cpu
+import mem
+import irq
+from api.sys_api import sys_get_arg
+from api.fs_api import fs_exists, fs_open, fs_read_fd, fs_write_fd, fs_close, fs_mkdir
+
+MAX_NOTES = 8
+TITLE_STRIDE = 24
+BODY_STRIDE = 384
+WRAP_COLS = 25
+MAX_VIS_LINES = 13
+
+DEFAULT_NOTES = "Welcome|LamaOS v5.0 runs in pure 16-bit Real Mode with MCB segments and hierarchical FAT12.\nTodo|1. Open IDE.BIN and press F5 on /SRC/HELLO.TNS  2. Open SHEET.BIN on /HOME/BUDGET.CSV\n"
+
+# .bss zero-disk buffers
+titles_buf = mem.buffer(192)
+bodies_buf = mem.buffer(3072)
+io_buf = mem.buffer(4096)
+line_buf = mem.buffer(32)
+num_tmp = mem.buffer(12)
+vrow_start = mem.buffer(80)
+vrow_len = mem.buffer(40)
+
+bg_col = 3
+win_col = 7
+acc_col = 1
+
+note_count = 0
+cur_note = 0
+focus_field = 1
+t_cur = 0
+b_cur = 0
+cur_vrow = 0
+cur_vcol = 0
+top_vrow = 0
+active_path = "/HOME/NOTES.DAT"
+status_msg = "^S:Save"
+
+
+def load_sys_theme():
+    global bg_col, win_col, acc_col
+    if mem.read16(0x0800, 0x001E) == 1:
+        packed = irq.int86(0x81, 4, 0, 0, 0)
+        if packed != 0xFFFF:
+            bg_col = packed & 0xFF
+            win_col = cpu.shr(packed, 8) & 0xFF
+            acc_col = irq.bx() & 0xFF
+
+
+def ui_box(x: int, y: int, w: int, h: int, bg: int, sunken: int):
+    vga.fill_rect(x, y, w, h, bg)
+    tl = color.WHITE
+    br = color.DARK_GRAY
+    if sunken == 1:
+        tl = color.DARK_GRAY
+        br = color.WHITE
+    vga.hline(x, y, w, tl)
+    vga.vline(x, y, h, tl)
+    vga.hline(x, y + h - 1, w, br)
+    vga.vline(x + w - 1, y, h, br)
+
+
+def ui_btn(x: int, y: int, w: int, h: int, lbl: str):
+    ui_box(x, y, w, h, win_col, 0)
+    slen = mem.str_len(cpu.ds(), mem.addr(lbl), 10)
+    tx = x + ((w - slen * 8) // 2)
+    ty = y + ((h - 8) // 2)
+    vga.draw_text(tx, ty, lbl, color.BLACK)
+
+
+def title_off(idx: int) -> int:
+    return titles_buf + idx * TITLE_STRIDE
+
+
+def body_off(idx: int) -> int:
+    return bodies_buf + idx * BODY_STRIDE
+
+
+def sync_cursors_to_end():
+    global t_cur, b_cur
+    ds = cpu.ds()
+    t_cur = mem.str_len(ds, title_off(cur_note), TITLE_STRIDE - 2)
+    b_cur = mem.str_len(ds, body_off(cur_note), BODY_STRIDE - 2)
+
+
+def reset_all_notes():
+    global note_count, cur_note
+    ds = cpu.ds()
+    mem.fill(ds, titles_buf, 0, 192)
+    mem.fill(ds, bodies_buf, 0, 3072)
+    note_count = 0
+    cur_note = 0
+
+
+def parse_notes_bytes(n: int):
+    global note_count, cur_note
+    ds = cpu.ds()
+    reset_all_notes()
+
+    i = 0
+    while i < n and note_count < MAX_NOTES:
+        while i < n and (mem.read8(ds, io_buf + i) == 13 or mem.read8(ds, io_buf + i) == 10):
+            i = i + 1
+        if i >= n:
+            break
+
+        line_start = i
+        pipe_idx = -1
+        while i < n:
+            b = mem.read8(ds, io_buf + i)
+            if b == 10 or b == 13:
+                break
+            if b == 124 and pipe_idx < 0:
+                pipe_idx = i
+            i = i + 1
+        line_end = i
+
+        toff = title_off(note_count)
+        boff = body_off(note_count)
+        if pipe_idx >= line_start:
+            tp = 0
+            tk = line_start
+            while tk < pipe_idx and tp < TITLE_STRIDE - 2:
+                tb = mem.read8(ds, io_buf + tk)
+                if (tb >= 32 and tb <= 126) or tb >= 128:
+                    mem.write8(ds, toff + tp, tb)
+                    tp = tp + 1
+                tk = tk + 1
+            if tp == 0:
+                mem.copy_str(ds, toff, ds, mem.addr("Untitled"), 10)
+            b_src = pipe_idx + 1
+        else:
+            mem.copy_str(ds, toff, ds, mem.addr("Note"), 6)
+            b_src = line_start
+
+        bp = 0
+        k = b_src
+        while k < line_end and bp < BODY_STRIDE - 2:
+            ch = mem.read8(ds, io_buf + k)
+            if ch == 92 and k + 1 < line_end:
+                nx = mem.read8(ds, io_buf + k + 1)
+                if nx == 110:
+                    mem.write8(ds, boff + bp, 10)
+                    bp = bp + 1
+                    k = k + 2
+                    continue
+                elif nx == 92:
+                    mem.write8(ds, boff + bp, 92)
+                    bp = bp + 1
+                    k = k + 2
+                    continue
+            if (ch >= 32 and ch <= 126) or ch >= 128:
+                mem.write8(ds, boff + bp, ch)
+                bp = bp + 1
+            k = k + 1
+
+        note_count = note_count + 1
+
+    if note_count == 0:
+        mem.copy_str(ds, title_off(0), ds, mem.addr("Note 1"), 8)
+        note_count = 1
+    cur_note = 0
+    sync_cursors_to_end()
+
+
+def load_notes_file(path: str) -> int:
+    if fs_exists(path) == 0:
+        return 0
+    fd = fs_open(path, 0)
+    if fd == 0xFFFF:
+        return 0
+    ds = cpu.ds()
+    mem.fill(ds, io_buf, 0, 4096)
+    n = fs_read_fd(fd, io_buf, 4090)
+    fs_close(fd)
+    if n == 0xFFFF:
+        return 0
+    parse_notes_bytes(n)
+    return 1
+
+
+def save_notes_file(path: str) -> int:
+    ds = cpu.ds()
+    out_len = 0
+    idx = 0
+    while idx < note_count:
+        toff = title_off(idx)
+        boff = body_off(idx)
+        k = 0
+        if mem.read8(ds, toff) == 0:
+            mem.copy_str(ds, toff, ds, mem.addr("Untitled"), 10)
+        while k < TITLE_STRIDE - 1:
+            ch = mem.read8(ds, toff + k)
+            if ch == 0:
+                break
+            if ch == 124:
+                ch = 45
+            if out_len < 4080:
+                mem.write8(ds, io_buf + out_len, ch)
+                out_len = out_len + 1
+            k = k + 1
+
+        if out_len < 4080:
+            mem.write8(ds, io_buf + out_len, 124)
+            out_len = out_len + 1
+
+        k = 0
+        while k < BODY_STRIDE - 1:
+            ch = mem.read8(ds, boff + k)
+            if ch == 0:
+                break
+            if ch == 10:
+                if out_len < 4078:
+                    mem.write8(ds, io_buf + out_len, 92)
+                    mem.write8(ds, io_buf + out_len + 1, 110)
+                    out_len = out_len + 2
+            elif ch == 92:
+                if out_len < 4078:
+                    mem.write8(ds, io_buf + out_len, 92)
+                    mem.write8(ds, io_buf + out_len + 1, 92)
+                    out_len = out_len + 2
+            elif out_len < 4080:
+                mem.write8(ds, io_buf + out_len, ch)
+                out_len = out_len + 1
+            k = k + 1
+
+        if out_len < 4080:
+            mem.write8(ds, io_buf + out_len, 10)
+            out_len = out_len + 1
+        idx = idx + 1
+
+    fd = fs_open(path, 1)
+    if fd == 0xFFFF:
+        fs_mkdir("/HOME")
+        fd = fs_open(path, 1)
+        if fd == 0xFFFF:
+            return 0
+    w = fs_write_fd(fd, io_buf, out_len)
+    fs_close(fd)
+    if w == 0xFFFF:
+        return 0
+    return 1
+
+
+def seed_default_notes():
+    ds = cpu.ds()
+    mem.fill(ds, io_buf, 0, 512)
+    n = mem.str_len(ds, mem.addr(DEFAULT_NOTES), 500)
+    mem.copy(ds, io_buf, ds, mem.addr(DEFAULT_NOTES), n)
+    parse_notes_bytes(n)
+
+
+def create_new_note() -> int:
+    global note_count, cur_note, focus_field
+    if note_count >= MAX_NOTES:
+        return 0
+    ds = cpu.ds()
+    idx = note_count
+    mem.fill(ds, title_off(idx), 0, TITLE_STRIDE)
+    mem.fill(ds, body_off(idx), 0, BODY_STRIDE)
+    mem.copy_str(ds, title_off(idx), ds, mem.addr("Note "), 6)
+    mem.write8(ds, title_off(idx) + 5, 49 + idx)
+    mem.write8(ds, title_off(idx) + 6, 0)
+    note_count = note_count + 1
+    cur_note = idx
+    focus_field = 0
+    sync_cursors_to_end()
+    return 1
+
+
+def delete_current_note():
+    global note_count, cur_note
+    ds = cpu.ds()
+    if note_count <= 1:
+        mem.fill(ds, title_off(0), 0, TITLE_STRIDE)
+        mem.fill(ds, body_off(0), 0, BODY_STRIDE)
+        mem.copy_str(ds, title_off(0), ds, mem.addr("Note 1"), 8)
+        cur_note = 0
+        sync_cursors_to_end()
+        return
+
+    k = cur_note
+    while k < note_count - 1:
+        mem.copy(ds, title_off(k), ds, title_off(k + 1), TITLE_STRIDE)
+        mem.copy(ds, body_off(k), ds, body_off(k + 1), BODY_STRIDE)
+        k = k + 1
+    mem.fill(ds, title_off(note_count - 1), 0, TITLE_STRIDE)
+    mem.fill(ds, body_off(note_count - 1), 0, BODY_STRIDE)
+    note_count = note_count - 1
+    if cur_note >= note_count:
+        cur_note = note_count - 1
+    sync_cursors_to_end()
+
+
+def insert_char_buf(buf_off: int, cap: int, cur: int, ch: int) -> int:
+    ds = cpu.ds()
+    slen = mem.str_len(ds, buf_off, cap - 2)
+    if slen >= cap - 2:
+        return cur
+    if cur > slen:
+        cur = slen
+    j = slen
+    while j > cur:
+        mem.write8(ds, buf_off + j, mem.read8(ds, buf_off + j - 1))
+        j = j - 1
+    mem.write8(ds, buf_off + cur, ch)
+    mem.write8(ds, buf_off + slen + 1, 0)
+    return cur + 1
+
+
+def backspace_buf(buf_off: int, cap: int, cur: int) -> int:
+    if cur <= 0:
+        return 0
+    ds = cpu.ds()
+    slen = mem.str_len(ds, buf_off, cap - 2)
+    j = cur - 1
+    while j < slen:
+        mem.write8(ds, buf_off + j, mem.read8(ds, buf_off + j + 1))
+        j = j + 1
+    mem.write8(ds, buf_off + slen, 0)
+    return cur - 1
+
+
+def delete_at_buf(buf_off: int, cap: int, cur: int):
+    ds = cpu.ds()
+    slen = mem.str_len(ds, buf_off, cap - 2)
+    if cur >= slen:
+        return
+    j = cur
+    while j < slen:
+        mem.write8(ds, buf_off + j, mem.read8(ds, buf_off + j + 1))
+        j = j + 1
+    mem.write8(ds, buf_off + slen, 0)
+
+
+# ==============================================================================
+# Mode 0x13 Renderer: Sidebar + Title Field + Wrapped Multi-Line Body + Cursor
+# ==============================================================================
+
+def layout_body_rows() -> int:
+    global cur_vrow, cur_vcol, top_vrow
+    ds = cpu.ds()
+    boff = body_off(cur_note)
+    blen = mem.str_len(ds, boff, BODY_STRIDE - 2)
+
+    mem.fill(ds, vrow_start, 0, 80)
+    mem.fill(ds, vrow_len, 0, 40)
+
+    r = 0
+    col = 0
+    cur_vrow = 0
+    cur_vcol = 0
+    bi = 0
+    while bi < blen and r < 38:
+        if bi == b_cur:
+            cur_vrow = r
+            cur_vcol = col
+        ch = mem.read8(ds, boff + bi)
+        if ch == 10:
+            mem.write8(ds, vrow_len + r, col)
+            r = r + 1
+            col = 0
+            mem.write16(ds, vrow_start + r * 2, bi + 1)
+        else:
+            col = col + 1
+            mem.write8(ds, vrow_len + r, col)
+            if col >= WRAP_COLS:
+                r = r + 1
+                col = 0
+                mem.write16(ds, vrow_start + r * 2, bi + 1)
+        bi = bi + 1
+
+    if b_cur >= blen:
+        cur_vrow = r
+        cur_vcol = col
+
+    if cur_vrow < top_vrow:
+        top_vrow = cur_vrow
+    elif cur_vrow >= top_vrow + MAX_VIS_LINES:
+        top_vrow = cur_vrow - MAX_VIS_LINES + 1
+    if top_vrow < 0:
+        top_vrow = 0
+
+    return r + 1
+
+
+def move_body_vert(delta: int):
+    global focus_field, b_cur
+    ds = cpu.ds()
+    total_r = layout_body_rows()
+    if delta < 0:
+        if cur_vrow == 0:
+            focus_field = 0
+            return
+        tr = cur_vrow - 1
+    else:
+        if cur_vrow + 1 >= total_r:
+            return
+        tr = cur_vrow + 1
+
+    rs = mem.read16(ds, vrow_start + tr * 2)
+    rl = mem.read8(ds, vrow_len + tr)
+    tc = cur_vcol
+    if tc > rl:
+        tc = rl
+    if rl == WRAP_COLS and tc == WRAP_COLS:
+        tc = WRAP_COLS - 1
+    b_cur = rs + tc
+
+
+def render_notes():
+    ds = cpu.ds()
+    vga.fill_rect(0, 0, 320, 200, bg_col)
+    ui_box(2, 2, 316, 196, win_col, 0)
+    vga.fill_rect(4, 4, 312, 12, acc_col)
+    vga.draw_text(8, 6, "LamaNotes v5.0", color.WHITE)
+    mem.fill(ds, line_buf, 0, 24)
+    mem.copy_str(ds, line_buf, ds, mem.addr(active_path), 20)
+    vga.draw_text(132, 6, mem.read_str(ds, line_buf, 20), color.YELLOW)
+    ui_box(302, 5, 12, 10, win_col, 0)
+    vga.draw_text(304, 6, "X", color.BLACK)
+
+    # Left Sidebar: 8 slots (x=6, y=18, w=92 -> sidebar_w // 8 = 11; 10 chars + pad)
+    ui_box(6, 18, 92, 156, color.WHITE, 1)
+    vga.fill_rect(7, 19, 90, 11, color.DARK_GRAY)
+    vga.draw_text(16, 21, "NOTES 1-8", color.WHITE)
+
+    idx = 0
+    while idx < note_count:
+        ry = 32 + idx * 17
+        row_bg = color.WHITE
+        row_fg = color.BLACK
+        if idx == cur_note:
+            row_bg = acc_col
+            row_fg = color.WHITE
+        vga.fill_rect(8, ry, 88, 15, row_bg)
+        vga.hline(8, ry + 15, 88, color.LIGHT_GRAY)
+        mem.fill(ds, line_buf, 0, 14)
+        mem.copy_str(ds, line_buf, ds, title_off(idx), 10)
+        vga.draw_text(10, ry + 4, mem.read_str(ds, line_buf, 10), row_fg)
+        idx = idx + 1
+
+    # Right Title Box (x=102, y=18, w=212, h=15 -> max 22 chars at x=124)
+    t_border = color.DARK_GRAY
+    if focus_field == 0:
+        t_border = color.YELLOW
+    ui_box(102, 18, 212, 15, color.WHITE, 1)
+    vga.fill_rect(103, 19, 210, 13, color.WHITE)
+    if focus_field == 0:
+        vga.rect(102, 18, 212, 15, t_border)
+    vga.draw_text(106, 22, "T:", color.DARK_GRAY)
+
+    toff = title_off(cur_note)
+    vga.draw_text(124, 22, mem.read_str(ds, toff, TITLE_STRIDE - 2), color.BLACK)
+    if focus_field == 0:
+        cx_t = 124 + t_cur * 8
+        if cx_t <= 304:
+            vga.fill_rect(cx_t, 30, 7, 2, color.LIGHT_RED)
+
+    # Right Body Editor (x=102, y=36, w=212, h=138 -> WRAP_COLS=25 <= editor_w//8)
+    ui_box(102, 36, 212, 138, color.WHITE, 1)
+    vga.fill_rect(103, 37, 210, 136, color.WHITE)
+    if focus_field == 1:
+        vga.rect(102, 36, 212, 138, color.BLUE)
+
+    boff = body_off(cur_note)
+    total_rows = layout_body_rows()
+
+    vr = top_vrow
+    while vr < total_rows and (vr - top_vrow) < MAX_VIS_LINES:
+        rs = mem.read16(ds, vrow_start + vr * 2)
+        rl = mem.read8(ds, vrow_len + vr)
+        if rl > 0:
+            mem.fill(ds, line_buf, 0, WRAP_COLS + 2)
+            mem.copy(ds, line_buf, ds, boff + rs, rl)
+            vga.draw_text(107, 41 + (vr - top_vrow) * 10, mem.read_str(ds, line_buf, WRAP_COLS), color.BLACK)
+        vr = vr + 1
+
+    if focus_field == 1:
+        vis_r = cur_vrow - top_vrow
+        if vis_r >= 0 and vis_r < MAX_VIS_LINES:
+            cur_x = 107 + cur_vcol * 8
+            cur_y = 41 + vis_r * 10
+            vga.fill_rect(cur_x, cur_y + 8, 7, 2, color.LIGHT_RED)
+
+    # Bottom Toolbar (y=178, h=15) & Clipped Status Box (x=186..271, max 10 chars)
+    ui_btn(6, 178, 40, 15, "+New")
+    ui_btn(48, 178, 40, 15, "-Del")
+    ui_btn(90, 178, 52, 15, "Save^S")
+    ui_btn(144, 178, 40, 15, "Load")
+    ui_btn(274, 178, 40, 15, "Exit")
+
+    ui_box(186, 178, 86, 15, color.BLACK, 1)
+    vga.fill_rect(187, 179, 84, 13, color.BLACK)
+    mem.fill(ds, line_buf, 0, 14)
+    mem.copy_str(ds, line_buf, ds, mem.addr(status_msg), 10)
+    vga.draw_text(189, 182, mem.read_str(ds, line_buf, 10), color.LIGHT_GREEN)
+
+
+def do_save():
+    global status_msg
+    if save_notes_file("/HOME/NOTES.DAT") == 1:
+        if active_path != "/HOME/NOTES.DAT":
+            save_notes_file(active_path)
+        status_msg = "Saved OK!"
+    else:
+        status_msg = "Save Err!"
+
+
+def main():
+    global cur_note, focus_field, t_cur, b_cur, active_path, status_msg
+
+    load_sys_theme()
+    arg = sys_get_arg()
+    if arg != "":
+        active_path = arg
+
+    if load_notes_file(active_path) == 1:
+        status_msg = "Loaded OK"
+    elif active_path != "/HOME/NOTES.DAT" and load_notes_file("/HOME/NOTES.DAT") == 1:
+        active_path = "/HOME/NOTES.DAT"
+        status_msg = "NOTES.DAT"
+    else:
+        seed_default_notes()
+        status_msg = "Ready"
+
+    vga.init(0x13)
+    vga.use_buffer()
+    mouse.init()
+
+    mx = mouse.x()
+    my = mouse.y()
+    prev_btn = mouse.click()
+    ds = cpu.ds()
+
+    render_notes()
+    mouse.draw(mx, my)
+
+    running = 1
+    while running == 1:
+        need_redraw = 0
+
+        mouse.update()
+        mx = mouse.x()
+        my = mouse.y()
+        btn = mouse.click()
+        just_clicked = 0
+        if btn == 1 and prev_btn == 0:
+            just_clicked = 1
+        prev_btn = btn
+
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            if k == keyb.ESC or ka == 27:
+                running = 0
+            elif k == keyb.CTRL_S or ka == 19 or k == keyb.F2:
+                do_save()
+                need_redraw = 1
+            elif ka == 14:
+                # Ctrl+N -> New note
+                if create_new_note() == 1:
+                    status_msg = "Created!"
+                else:
+                    status_msg = "Max 8!"
+                need_redraw = 1
+            elif k == keyb.PAGE_UP:
+                if cur_note > 0:
+                    cur_note = cur_note - 1
+                    sync_cursors_to_end()
+                    need_redraw = 1
+            elif k == keyb.PAGE_DOWN:
+                if cur_note < note_count - 1:
+                    cur_note = cur_note + 1
+                    sync_cursors_to_end()
+                    need_redraw = 1
+            elif k == keyb.TAB or ka == 9:
+                focus_field = 1 - focus_field
+                need_redraw = 1
+            elif k == keyb.UP:
+                if focus_field == 1:
+                    move_body_vert(-1)
+                    need_redraw = 1
+            elif k == keyb.DOWN:
+                if focus_field == 0:
+                    focus_field = 1
+                else:
+                    move_body_vert(1)
+                need_redraw = 1
+            elif k == keyb.LEFT:
+                if focus_field == 0 and t_cur > 0:
+                    t_cur = t_cur - 1
+                elif focus_field == 1 and b_cur > 0:
+                    b_cur = b_cur - 1
+                need_redraw = 1
+            elif k == keyb.RIGHT:
+                if focus_field == 0:
+                    tl = mem.str_len(ds, title_off(cur_note), TITLE_STRIDE - 2)
+                    if t_cur < tl:
+                        t_cur = t_cur + 1
+                else:
+                    bl = mem.str_len(ds, body_off(cur_note), BODY_STRIDE - 2)
+                    if b_cur < bl:
+                        b_cur = b_cur + 1
+                need_redraw = 1
+            elif k == keyb.HOME:
+                if focus_field == 0:
+                    t_cur = 0
+                else:
+                    b_cur = 0
+                need_redraw = 1
+            elif k == keyb.END:
+                sync_cursors_to_end()
+                need_redraw = 1
+            elif k == keyb.BACKSPACE or ka == 8:
+                if focus_field == 0:
+                    t_cur = backspace_buf(title_off(cur_note), TITLE_STRIDE, t_cur)
+                else:
+                    b_cur = backspace_buf(body_off(cur_note), BODY_STRIDE, b_cur)
+                need_redraw = 1
+            elif k == keyb.DELETE:
+                if focus_field == 0:
+                    delete_at_buf(title_off(cur_note), TITLE_STRIDE, t_cur)
+                else:
+                    delete_at_buf(body_off(cur_note), BODY_STRIDE, b_cur)
+                need_redraw = 1
+            elif k == keyb.ENTER or ka == 13:
+                if focus_field == 0:
+                    focus_field = 1
+                else:
+                    b_cur = insert_char_buf(body_off(cur_note), BODY_STRIDE, b_cur, 10)
+                need_redraw = 1
+            elif (ka >= 32 and ka <= 126) or ka >= 128:
+                if focus_field == 0:
+                    t_cur = insert_char_buf(title_off(cur_note), TITLE_STRIDE, t_cur, ka)
+                else:
+                    b_cur = insert_char_buf(body_off(cur_note), BODY_STRIDE, b_cur, ka)
+                need_redraw = 1
+
+        if just_clicked == 1:
+            if (mx >= 302 and mx < 314 and my >= 5 and my < 15) or (mx >= 274 and mx < 314 and my >= 178 and my < 193):
+                running = 0
+            # Sidebar note selection (x=8..95, y=32..167)
+            elif mx >= 8 and mx < 96 and my >= 32 and my < 168:
+                idx = (my - 32) // 17
+                if idx >= 0 and idx < note_count:
+                    cur_note = idx
+                    top_vrow = 0
+                    sync_cursors_to_end()
+                    status_msg = "Switched"
+                    need_redraw = 1
+            # Title box click (position cursor accurately)
+            elif mx >= 102 and mx < 314 and my >= 18 and my < 33:
+                focus_field = 0
+                tl = mem.str_len(ds, title_off(cur_note), TITLE_STRIDE - 2)
+                if mx >= 124:
+                    nc = (mx - 120) // 8
+                    if nc > tl:
+                        nc = tl
+                    t_cur = nc
+                else:
+                    t_cur = 0
+                need_redraw = 1
+            # Body box click (position cursor on clicked visual line/col)
+            elif mx >= 102 and mx < 314 and my >= 36 and my < 174:
+                focus_field = 1
+                tot_r = layout_body_rows()
+                cr = top_vrow + ((my - 41) // 10)
+                if my < 41:
+                    cr = top_vrow
+                if cr >= tot_r:
+                    cr = tot_r - 1
+                if cr < 0:
+                    cr = 0
+                cc = 0
+                if mx >= 107:
+                    cc = (mx - 103) // 8
+                rl = mem.read8(ds, vrow_len + cr)
+                if cc > rl:
+                    cc = rl
+                if rl == WRAP_COLS and cc == WRAP_COLS:
+                    cc = WRAP_COLS - 1
+                b_cur = mem.read16(ds, vrow_start + cr * 2) + cc
+                need_redraw = 1
+            # [+New]
+            elif mx >= 6 and mx < 46 and my >= 178 and my < 193:
+                if create_new_note() == 1:
+                    top_vrow = 0
+                    status_msg = "Created!"
+                else:
+                    status_msg = "Max 8!"
+                need_redraw = 1
+            # [-Del]
+            elif mx >= 48 and mx < 88 and my >= 178 and my < 193:
+                delete_current_note()
+                top_vrow = 0
+                status_msg = "Deleted!"
+                need_redraw = 1
+            # [Save^S]
+            elif mx >= 90 and mx < 142 and my >= 178 and my < 193:
+                do_save()
+                need_redraw = 1
+            # [Load]
+            elif mx >= 144 and mx < 184 and my >= 178 and my < 193:
+                if load_notes_file(active_path) == 1:
+                    top_vrow = 0
+                    status_msg = "Reloaded"
+                else:
+                    status_msg = "No file"
+                need_redraw = 1
+
+        if running == 1 and need_redraw == 1:
+            render_notes()
+            mouse.draw(mx, my)
+
+        cpu.idle()
+
+    while mouse.click() == 1:
+        mouse.update()
+    mouse.shutdown()
+    vga.reset()
+
+
+main()

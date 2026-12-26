@@ -1,0 +1,520 @@
+# ==============================================================================
+# LamaOS v5.0 - LamaMines (Safe First Click, Iterative BFS, Mouse+Key, PIT Timer)
+# ==============================================================================
+import vga
+import keyb
+import mouse
+import cpu
+import mem
+import irq
+from api.sys_api import kticks
+
+GRID_W = 16
+GRID_H = 12
+GRID_N = 192
+NUM_MINES = 20
+SAFE_TOTAL = 172
+
+CELL_SZ = 12
+BOARD_X = 12
+BOARD_Y = 42
+
+# Zero-disk-size .bss buffers
+mine_buf = mem.buffer(192)
+adj_buf = mem.buffer(192)
+st_buf = mem.buffer(192)
+bfs_q = mem.buffer(256)
+
+cur_x = 7
+cur_y = 5
+mines_ready = 0
+flag_cnt = 0
+revealed_cnt = 0
+game_over = 0
+hit_idx = -1
+elapsed_sec = 0
+last_sec_tick = 0
+rng_seed = 0x51A7
+
+
+def beep(freq: int, dur: int):
+    irq.syscall(27, freq, dur, 0)
+
+
+def silence_speaker():
+    cpu.outb(0x61, cpu.inb(0x61) & 0xFC)
+
+
+def gtext(x: int, y: int, s: str, c: int):
+    vga.draw_text(x, y, s, c)
+
+
+def draw_bevel(x: int, y: int, w: int, h: int, bg: int, sunken: int):
+    hi = 15
+    lo = 8
+    if sunken == 1:
+        hi = 8
+        lo = 15
+    vga.fill_rect(x, y, w, h, bg)
+    vga.hline(x, y, w, hi)
+    vga.vline(x, y, h, hi)
+    vga.hline(x, y + h - 1, w, lo)
+    vga.vline(x + w - 1, y, h, lo)
+
+
+def next_rand(mod_v: int) -> int:
+    global rng_seed
+    rng_seed = (rng_seed * 25173 + 13849 + kticks()) & 0x7FFF
+    return rng_seed % mod_v
+
+
+def pad3(n: int) -> str:
+    v = n
+    if v < 0:
+        v = 0
+    if v > 999:
+        v = 999
+    if v < 10:
+        return "00" + str(v)
+    if v < 100:
+        return "0" + str(v)
+    return str(v)
+
+
+def count_color(cnt: int) -> int:
+    if cnt == 1:
+        return 1
+    if cnt == 2:
+        return 2
+    if cnt == 3:
+        return 4
+    if cnt == 4:
+        return 5
+    if cnt == 5:
+        return 6
+    if cnt == 6:
+        return 3
+    if cnt == 7:
+        return 0
+    return 8
+
+
+def reset_game():
+    global mines_ready, flag_cnt, revealed_cnt, game_over, hit_idx, elapsed_sec
+    ds = cpu.ds()
+    mem.fill(ds, mine_buf, 0, GRID_N)
+    mem.fill(ds, adj_buf, 0, GRID_N)
+    mem.fill(ds, st_buf, 0, GRID_N)
+    mines_ready = 0
+    flag_cnt = 0
+    revealed_cnt = 0
+    game_over = 0
+    hit_idx = -1
+    elapsed_sec = 0
+
+
+def place_mines_safe(safe_cx: int, safe_cy: int):
+    global mines_ready, last_sec_tick, elapsed_sec, rng_seed
+    ds = cpu.ds()
+    rng_seed = ((rng_seed ^ kticks()) + safe_cx * 41 + safe_cy * 97) & 0x7FFF
+    if rng_seed == 0:
+        rng_seed = 0x3C71
+
+    placed = 0
+    while placed < NUM_MINES:
+        idx = next_rand(GRID_N)
+        mx = idx % GRID_W
+        my = idx // GRID_W
+        dx = mx - safe_cx
+        if dx < 0:
+            dx = -dx
+        dy = my - safe_cy
+        if dy < 0:
+            dy = -dy
+        # Exclude clicked cell AND all 8 neighbors
+        if dx > 1 or dy > 1:
+            if mem.read8(ds, mine_buf + idx) == 0:
+                mem.write8(ds, mine_buf + idx, 1)
+                placed = placed + 1
+
+    # Precompute neighbor mine counts 0..8
+    cy = 0
+    while cy < GRID_H:
+        cx = 0
+        while cx < GRID_W:
+            idx = cy * GRID_W + cx
+            if mem.read8(ds, mine_buf + idx) == 0:
+                cnt = 0
+                dy = -1
+                while dy <= 1:
+                    ny = cy + dy
+                    if ny >= 0 and ny < GRID_H:
+                        dx = -1
+                        while dx <= 1:
+                            nx = cx + dx
+                            if nx >= 0 and nx < GRID_W:
+                                if dx != 0 or dy != 0:
+                                    if mem.read8(ds, mine_buf + ny * GRID_W + nx) == 1:
+                                        cnt = cnt + 1
+                            dx = dx + 1
+                    dy = dy + 1
+                mem.write8(ds, adj_buf + idx, cnt)
+            cx = cx + 1
+        cy = cy + 1
+
+    mines_ready = 1
+    elapsed_sec = 0
+    last_sec_tick = kticks()
+
+
+def toggle_flag(cx: int, cy: int):
+    global flag_cnt
+    if game_over != 0:
+        return
+    if cx < 0 or cx >= GRID_W or cy < 0 or cy >= GRID_H:
+        return
+    ds = cpu.ds()
+    idx = cy * GRID_W + cx
+    st = mem.read8(ds, st_buf + idx)
+    if st == 0:
+        if flag_cnt < NUM_MINES:
+            mem.write8(ds, st_buf + idx, 2)
+            flag_cnt = flag_cnt + 1
+            beep(780, 1)
+    elif st == 2:
+        mem.write8(ds, st_buf + idx, 0)
+        if flag_cnt > 0:
+            flag_cnt = flag_cnt - 1
+        beep(520, 1)
+
+
+def reveal_at(cx: int, cy: int):
+    global revealed_cnt, game_over, hit_idx, flag_cnt
+    if game_over != 0:
+        return
+    if cx < 0 or cx >= GRID_W or cy < 0 or cy >= GRID_H:
+        return
+
+    ds = cpu.ds()
+    start_idx = cy * GRID_W + cx
+    st = mem.read8(ds, st_buf + start_idx)
+    if st != 0:
+        return
+
+    if mines_ready == 0:
+        place_mines_safe(cx, cy)
+
+    if mem.read8(ds, mine_buf + start_idx) == 1:
+        mem.write8(ds, st_buf + start_idx, 1)
+        hit_idx = start_idx
+        game_over = 2
+        beep(220, 1)
+        beep(150, 3)
+        return
+
+    # Iterative queue-based BFS zero-cascade in mem.buffer (zero recursion!)
+    mem.write8(ds, st_buf + start_idx, 1)
+    revealed_cnt = revealed_cnt + 1
+    mem.write8(ds, bfs_q, start_idx)
+    q_head = 0
+    q_tail = 1
+
+    while q_head < q_tail:
+        cur_idx = mem.read8(ds, bfs_q + q_head)
+        q_head = q_head + 1
+        if mem.read8(ds, adj_buf + cur_idx) == 0:
+            ccx = cur_idx % GRID_W
+            ccy = cur_idx // GRID_W
+            dy = -1
+            while dy <= 1:
+                ny = ccy + dy
+                if ny >= 0 and ny < GRID_H:
+                    dx = -1
+                    while dx <= 1:
+                        nx = ccx + dx
+                        if nx >= 0 and nx < GRID_W:
+                            nidx = ny * GRID_W + nx
+                            if mem.read8(ds, st_buf + nidx) == 0 and mem.read8(ds, mine_buf + nidx) == 0:
+                                mem.write8(ds, st_buf + nidx, 1)
+                                revealed_cnt = revealed_cnt + 1
+                                mem.write8(ds, bfs_q + q_tail, nidx)
+                                q_tail = q_tail + 1
+                        dx = dx + 1
+                dy = dy + 1
+
+    beep(640, 1)
+
+    if revealed_cnt >= SAFE_TOTAL:
+        game_over = 1
+        flag_cnt = NUM_MINES
+        i = 0
+        while i < GRID_N:
+            if mem.read8(ds, mine_buf + i) == 1:
+                mem.write8(ds, st_buf + i, 2)
+            i = i + 1
+        beep(523, 1)
+        beep(659, 1)
+        beep(784, 2)
+
+
+def draw_mine_icon(px: int, py: int):
+    vga.fill_rect(px + 3, py + 3, 6, 6, 0)
+    vga.hline(px + 2, py + 5, 8, 0)
+    vga.vline(px + 5, py + 2, 8, 0)
+    vga.pixel(px + 4, py + 4, 15)
+
+
+def draw_flag_icon(px: int, py: int):
+    vga.vline(px + 6, py + 2, 8, 0)
+    vga.hline(px + 3, py + 9, 6, 0)
+    vga.fill_rect(px + 3, py + 2, 4, 4, 12)
+
+
+def render_frame():
+    ds = cpu.ds()
+    vga.fill_rect(0, 0, 320, 200, 3)
+    draw_bevel(4, 4, 312, 192, 7, 0)
+    vga.fill_rect(6, 6, 308, 12, 1)
+    gtext(10, 8, "LamaMines v5.0 - 16x12 (20 Mines)", 15)
+    draw_bevel(302, 7, 10, 10, 12, 0)
+    gtext(303, 8, "X", 15)
+
+    # Top status bar over board (width 196 at x=10, y=21)
+    draw_bevel(10, 21, 196, 18, 7, 1)
+    vga.fill_rect(14, 24, 30, 12, 0)
+    rem = NUM_MINES - flag_cnt
+    if rem < 0:
+        rem = 0
+    gtext(17, 26, pad3(rem), 12)
+
+    # Smiley reset button (x=96, y=23, w=24, h=14)
+    draw_bevel(96, 23, 24, 14, 7, 0)
+    if game_over == 1:
+        gtext(100, 26, "B)", 2)
+    elif game_over == 2:
+        gtext(100, 26, "X(", 4)
+    else:
+        gtext(100, 26, ":)", 14)
+
+    # Live timer display
+    vga.fill_rect(172, 24, 30, 12, 0)
+    gtext(175, 26, pad3(elapsed_sec), 12)
+
+    # Minefield frame (192x144 inner at BOARD_X=12, BOARD_Y=42)
+    draw_bevel(BOARD_X - 2, BOARD_Y - 2, GRID_W * CELL_SZ + 4, GRID_H * CELL_SZ + 4, 8, 1)
+
+    cy = 0
+    while cy < GRID_H:
+        cx = 0
+        while cx < GRID_W:
+            idx = cy * GRID_W + cx
+            px = BOARD_X + cx * CELL_SZ
+            py = BOARD_Y + cy * CELL_SZ
+            st = mem.read8(ds, st_buf + idx)
+            is_mine = mem.read8(ds, mine_buf + idx)
+
+            if st == 1:
+                bg = 7
+                if idx == hit_idx:
+                    bg = 12
+                vga.fill_rect(px, py, CELL_SZ, CELL_SZ, bg)
+                vga.rect(px, py, CELL_SZ, CELL_SZ, 8)
+                if is_mine == 1:
+                    draw_mine_icon(px, py)
+                else:
+                    cnt = mem.read8(ds, adj_buf + idx)
+                    if cnt > 0:
+                        gtext(px + 2, py + 2, str(cnt), count_color(cnt))
+            else:
+                # Hidden or flagged cell (unless game_over == 2 reveals unflagged mines)
+                if game_over == 2 and is_mine == 1 and st == 0:
+                    vga.fill_rect(px, py, CELL_SZ, CELL_SZ, 7)
+                    vga.rect(px, py, CELL_SZ, CELL_SZ, 8)
+                    draw_mine_icon(px, py)
+                else:
+                    draw_bevel(px, py, CELL_SZ, CELL_SZ, 7, 0)
+                    if st == 2:
+                        draw_flag_icon(px, py)
+                        if game_over == 2 and is_mine == 0:
+                            vga.line(px + 2, py + 2, px + 9, py + 9, 4)
+                            vga.line(px + 9, py + 2, px + 2, py + 9, 4)
+
+            if cx == cur_x and cy == cur_y:
+                vga.rect(px, py, CELL_SZ, CELL_SZ, 1)
+                vga.rect(px + 1, py + 1, CELL_SZ - 2, CELL_SZ - 2, 14)
+
+            cx = cx + 1
+        cy = cy + 1
+
+    # Legible Win / Boom board banner (placed away from hit_idx so mine stays visible)
+    if game_over != 0:
+        by = 150
+        if hit_idx >= 0 and (hit_idx // GRID_W) >= 6:
+            by = 48
+        draw_bevel(36, by, 144, 28, 7, 0)
+        if game_over == 1:
+            vga.fill_rect(38, by + 2, 140, 12, 2)
+            gtext(48, by + 4, "YOU WIN! CLEAR!", 15)
+            gtext(48, by + 17, "Press [R] Again", 0)
+        else:
+            vga.fill_rect(38, by + 2, 140, 12, 4)
+            gtext(48, by + 4, "BOOM! GAME OVER", 15)
+            gtext(48, by + 17, "Press [R] Retry", 0)
+
+    # Right sidebar info & controls (x=212..309, inner x=213..308)
+    draw_bevel(212, 21, 98, 128, 15, 1)
+    gtext(218, 27, "SAFE LEFT", 8)
+    vga.fill_rect(216, 36, 90, 11, 15)
+    gtext(218, 37, str(SAFE_TOTAL - revealed_cnt), 1)
+    gtext(218, 51, "FLAGS", 8)
+    vga.fill_rect(216, 60, 90, 11, 15)
+    gtext(218, 61, str(flag_cnt) + "/20", 4)
+    gtext(218, 75, "STATUS", 8)
+    vga.fill_rect(216, 84, 90, 11, 15)
+    if game_over == 1:
+        vga.fill_rect(216, 84, 90, 11, 2)
+        gtext(229, 86, "YOU WIN!", 15)
+    elif game_over == 2:
+        vga.fill_rect(216, 84, 90, 11, 4)
+        gtext(241, 86, "BOOM!", 15)
+    elif mines_ready == 0:
+        gtext(218, 85, "SAFE 1ST", 3)
+    else:
+        gtext(218, 85, "SWEEPING", 1)
+
+    vga.hline(216, 98, 90, 8)
+    gtext(218, 104, "LClick/Spc", 0)
+    gtext(218, 113, "  Reveal", 8)
+    gtext(218, 124, "RClick / F", 0)
+    gtext(218, 133, "  Flag", 8)
+
+    # Sidebar buttons
+    draw_bevel(212, 153, 98, 16, 7, 0)
+    gtext(217, 157, "Restart (R)", 0)
+    draw_bevel(212, 172, 98, 16, 7, 0)
+    gtext(221, 176, "Quit (ESC)", 0)
+
+
+def main():
+    global cur_x, cur_y, elapsed_sec, last_sec_tick, rng_seed
+
+    rng_seed = (kticks() ^ 0x51A7) & 0x7FFF
+    vga.init(0x13)
+    vga.use_buffer()
+    mouse.init()
+
+    reset_game()
+    mx = mouse.x()
+    my = mouse.y()
+    prev_mx = mx
+    prev_my = my
+    prev_lb = mouse.click()
+    prev_rb = mouse.rclick()
+
+    render_frame()
+    mouse.draw(mx, my)
+
+    last_tick = kticks()
+    last_sec_tick = last_tick
+    need_redraw = 0
+    running = 1
+
+    while running == 1:
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            sc = (k >> 8) & 0xFF
+            if ka == 27 or sc == 1:
+                running = 0
+            elif ka == 114 or ka == 82 or ka == 110 or ka == 78:
+                reset_game()
+                beep(523, 1)
+                need_redraw = 1
+            elif sc == 72 or ka == 119 or ka == 87:
+                if cur_y > 0:
+                    cur_y = cur_y - 1
+                    need_redraw = 1
+            elif sc == 80 or ka == 115 or ka == 83:
+                if cur_y < GRID_H - 1:
+                    cur_y = cur_y + 1
+                    need_redraw = 1
+            elif sc == 75 or ka == 97 or ka == 65:
+                if cur_x > 0:
+                    cur_x = cur_x - 1
+                    need_redraw = 1
+            elif sc == 77 or ka == 100 or ka == 68:
+                if cur_x < GRID_W - 1:
+                    cur_x = cur_x + 1
+                    need_redraw = 1
+            elif ka == 32 or ka == 13:
+                reveal_at(cur_x, cur_y)
+                need_redraw = 1
+            elif ka == 102 or ka == 70:
+                toggle_flag(cur_x, cur_y)
+                need_redraw = 1
+
+        mx = mouse.x()
+        my = mouse.y()
+        lb = mouse.click()
+        rb = mouse.rclick()
+        just_lb = 0
+        if lb == 1 and prev_lb == 0:
+            just_lb = 1
+        just_rb = 0
+        if rb == 1 and prev_rb == 0:
+            just_rb = 1
+        moved = 0
+        if mx != prev_mx or my != prev_my:
+            moved = 1
+        prev_mx = mx
+        prev_my = my
+        prev_lb = lb
+        prev_rb = rb
+
+        if just_lb == 1:
+            if (mx >= 300 and mx <= 314 and my >= 6 and my <= 18) or (mx >= 212 and mx <= 310 and my >= 172 and my <= 188):
+                running = 0
+            elif (mx >= 96 and mx <= 120 and my >= 23 and my <= 37) or (mx >= 212 and mx <= 310 and my >= 153 and my <= 169):
+                reset_game()
+                beep(523, 1)
+                need_redraw = 1
+            elif mx >= BOARD_X and mx < BOARD_X + GRID_W * CELL_SZ and my >= BOARD_Y and my < BOARD_Y + GRID_H * CELL_SZ:
+                cur_x = (mx - BOARD_X) // CELL_SZ
+                cur_y = (my - BOARD_Y) // CELL_SZ
+                reveal_at(cur_x, cur_y)
+                need_redraw = 1
+
+        if just_rb == 1:
+            if mx >= BOARD_X and mx < BOARD_X + GRID_W * CELL_SZ and my >= BOARD_Y and my < BOARD_Y + GRID_H * CELL_SZ:
+                cur_x = (mx - BOARD_X) // CELL_SZ
+                cur_y = (my - BOARD_Y) // CELL_SZ
+                toggle_flag(cur_x, cur_y)
+                need_redraw = 1
+
+        now_tick = kticks()
+        if now_tick != last_tick:
+            last_tick = now_tick
+            if mines_ready == 1 and game_over == 0:
+                if cpu.uge(now_tick - last_sec_tick, 18) == 1:
+                    last_sec_tick = now_tick
+                    if elapsed_sec < 999:
+                        elapsed_sec = elapsed_sec + 1
+                        need_redraw = 1
+
+        if running == 1:
+            if need_redraw == 1:
+                vga.vsync()
+                render_frame()
+                mouse.draw(mx, my)
+                need_redraw = 0
+            elif moved == 1:
+                mouse.draw(mx, my)
+            else:
+                cpu.idle()
+
+    silence_speaker()
+    mouse.shutdown()
+    vga.reset()
+
+
+main()

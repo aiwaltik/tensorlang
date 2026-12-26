@@ -1,0 +1,163 @@
+# ==============================================================================
+# LamaOS v5.0 - Hardware & Kernel Subsystem Benchmark (sysbench.tns)
+# PIT-timed (kticks) CPU ALU, MCB mem.copy_far, and FAT12 VFS read/write bench!
+# ==============================================================================
+import color
+import cpu
+import mem
+from api.sys_api import kver, kticks, sys_mcb_alloc_named, sys_mcb_free, sys_mcb_free_kb
+from api.fs_api import fs_open, fs_read_fd, fs_write_fd, fs_close, fs_delete, fs_free_kb
+
+def sync_tick() -> int:
+    t0 = kticks()
+    guard = 0
+    while guard < 20000:
+        t1 = kticks()
+        if t1 != t0:
+            return t1
+        guard = guard + 1
+    return kticks()
+
+def hex4(val: int) -> str:
+    digits = "0123456789ABCDEF"
+    d3 = digits[cpu.shr(val, 12) & 0x0F]
+    d2 = digits[cpu.shr(val, 8) & 0x0F]
+    d1 = digits[cpu.shr(val, 4) & 0x0F]
+    d0 = digits[val & 0x0F]
+    return d3 + d2 + d1 + d0
+
+def bench_cpu_alu() -> int:
+    t0 = sync_tick()
+    batches = 0
+    acc = 0x1234
+    while cpu.ult(kticks() - t0, 9) and batches < 16000:
+        i = 0
+        while i < 100:
+            acc = (acc + i) ^ cpu.shl(acc & 0x00FF, 3)
+            acc = acc + cpu.shr(acc, 2) + 7
+            i = i + 1
+        batches = batches + 1
+    dt = kticks() - t0
+    if dt == 0 or cpu.ugt(dt, 1000):
+        dt = 1
+
+    b_per_tick = cpu.udiv(batches, dt)
+    tot_ops_s = "0"
+    if batches > 0:
+        tot_ops_s = ustr(batches) + "00"
+
+    if b_per_tick > 0:
+        rate_s = ustr(b_per_tick) + "00"
+        alu_pts = b_per_tick
+        if cpu.ugt(alu_pts, 2500):
+            alu_pts = 2500
+        alu_pts = alu_pts * 12 + cpu.shr(alu_pts, 1)
+    else:
+        sub_ops = cpu.udiv(batches * 100, dt)
+        rate_s = ustr(sub_ops)
+        alu_pts = cpu.shr(sub_ops, 3)
+
+    print(f"  {color.LIGHT_GREEN}[1/3] CPU ALU:{color.WHITE} {tot_ops_s} ops in {ustr(dt)}t -> {color.YELLOW}{rate_s} ops/tick{color.WHITE} (0x{hex4(acc)})")
+    return alu_pts
+
+def bench_mcb_copy() -> int:
+    seg = sys_mcb_alloc_named(512, "BENCHMEM")
+    if seg == 0:
+        print(f"  {color.LIGHT_RED}[2/3] MCB Copy:{color.WHITE} Allocation failed")
+        return 0
+    mem.fill(seg, 0, 0x5A, 4096)
+    mem.fill(seg, 4096, 0x00, 4096)
+
+    t0 = sync_tick()
+    copies = 0
+    while cpu.ult(kticks() - t0, 9) and copies < 8000:
+        mem.copy_far(seg, 4096, seg, 0, 4096)
+        copies = copies + 1
+    dt = kticks() - t0
+    if dt == 0 or cpu.ugt(dt, 1000):
+        dt = 1
+
+    ok_byte = mem.read8(seg, 8191)
+    sys_mcb_free(seg)
+
+    kb_total = copies * 4
+    kb_per_tick = cpu.udiv(kb_total, dt)
+    if kb_per_tick == 0 and kb_total > 0:
+        kb_per_tick = 1
+    v_str = "OK"
+    if ok_byte != 0x5A:
+        v_str = "ERR"
+    print(f"  {color.LIGHT_GREEN}[2/3] Far Copy:{color.WHITE} {ustr(kb_total)} KB @ 0x{hex4(seg)} in {ustr(dt)}t -> {color.YELLOW}{ustr(kb_per_tick)} KB/tick{color.WHITE} ({v_str})")
+    mem_pts = kb_per_tick
+    if cpu.ugt(mem_pts, 4000):
+        mem_pts = 4000
+    return mem_pts * 4
+
+def bench_vfs_io() -> int:
+    buf = mem.buffer(512)
+    ds = cpu.ds()
+    i = 0
+    while i < 512:
+        mem.write8(ds, buf + i, (i * 7 + 0x33) & 0xFF)
+        i = i + 1
+
+    tmp_name = "BENCH$.TMP"
+    t0 = sync_tick()
+
+    wfd = fs_open(tmp_name, 1)
+    if wfd == 0xFFFF:
+        print(f"  {color.LIGHT_RED}[3/3] FAT12 VFS:{color.WHITE} Cannot create {tmp_name}")
+        return 0
+
+    w_ok = 0
+    s = 0
+    while s < 4:
+        if fs_write_fd(wfd, buf, 512) == 512:
+            w_ok = w_ok + 1
+        s = s + 1
+    fs_close(wfd)
+
+    mem.write8(ds, buf, 0)
+    rfd = fs_open(tmp_name, 0)
+    r_ok = 0
+    if rfd != 0xFFFF:
+        s = 0
+        while s < 4:
+            if fs_read_fd(rfd, buf, 512) == 512:
+                r_ok = r_ok + 1
+            s = s + 1
+        fs_close(rfd)
+
+    chk = mem.read8(ds, buf)
+    fs_delete(tmp_name)
+
+    dt = kticks() - t0
+    if dt == 0 or cpu.ugt(dt, 1000):
+        dt = 1
+    total_bytes = (w_ok + r_ok) * 512
+    bytes_per_tick = cpu.udiv(total_bytes, dt)
+    v_str = "OK"
+    if chk != 0x33:
+        v_str = "ERR"
+    print(f"  {color.LIGHT_GREEN}[3/3] FAT12 VFS:{color.WHITE} {ustr(total_bytes)} B (W+R) in {ustr(dt)}t -> {color.YELLOW}{ustr(bytes_per_tick)} B/tick{color.WHITE} ({v_str})")
+    return cpu.shr(bytes_per_tick, 2)
+
+def main():
+    color.set(color.WHITE)
+    ver = kver()
+    maj = cpu.shr(ver, 8) & 0xFF
+    min_v = cpu.shr(ver, 4) & 0x0F
+
+    print(f"{color.LIGHT_CYAN}=== LamaOS v{maj}.{min_v} System Benchmark (PIT 18.2 Hz) ==={color.WHITE}")
+    print(f"{color.LIGHT_CYAN}Pre-flight:{color.WHITE} MCB Free={ustr(sys_mcb_free_kb())} KB | Disk Free={ustr(fs_free_kb())} KB")
+
+    alu_pts = bench_cpu_alu()
+    mem_pts = bench_mcb_copy()
+    vfs_pts = bench_vfs_io()
+
+    composite = alu_pts + mem_pts + vfs_pts
+    print(f"{color.LIGHT_CYAN}------------------------------------------------------------{color.WHITE}")
+    print(f"  {color.LIGHT_CYAN}LamaMark v5.0 Score:{color.WHITE} {color.YELLOW}{ustr(composite)}{color.WHITE} pts (Post MCB Free={ustr(sys_mcb_free_kb())} KB)")
+    color.reset()
+
+main()

@@ -1,0 +1,571 @@
+# @tcss debug.tcss
+# ==============================================================================
+# LamaOS v5.0 LamaDbg - Real 8086 Disassembler & Live KCB/MCB/Process/IVT
+# Hardware Inspector (debug.tns)
+# ==============================================================================
+import os
+import vga
+import color
+import keyb
+import cpu
+import mem
+import mouse
+from api.ui_api import load_theme, ui_window, ui_bevel_box, ui_button, ui_hit_rect, ui_hit_close
+from api.sys_api import (
+    KDATA_SEG,
+    kheap_used,
+    kticks,
+    sys_mcb_enum,
+    sys_proc_enum,
+    sys_mcb_free_kb,
+    sys_mcb_used_kb,
+)
+from api.media_api import sfx_click
+from debug_tables import (
+    get_inst_len,
+    get_inst_hex,
+    get_goto_seg,
+    get_goto_off,
+    hex2,
+    hex4,
+    parse_seg_off_str,
+    disasm_at,
+)
+
+use_tcss("debug.tcss")
+
+REG_SEGS = [0x0800, 0x1000, 0x2000, 0x2800, 0x0000, 0x0040]
+REG_NAMES = ["KCB", "Kernel", "SYSUI", "SYSNET", "IVT", "BDA"]
+
+bg_col = color.CYAN
+win_col = color.LIGHT_GRAY
+acc_col = color.BLUE
+
+cur_tab = 1
+cur_seg = 0x1000
+cur_off = 0x0000
+reg_idx = 1
+top_step_len = 1
+mcb_scroll = 0
+status_msg = "1000:0000 Kernel [1-3:Tab G:Goto F1]"
+
+dlg_open = 0
+dlg_inp = ""
+
+
+def pad_right(s: str, width: int) -> str:
+    out = s
+    while len(out) < width:
+        out = out + " "
+    if len(out) > width:
+        return out[:width]
+    return out
+
+
+def select_preset_region(idx: int):
+    global cur_seg, cur_off, reg_idx, status_msg
+    r = idx % 6
+    reg_idx = r
+    cur_seg = REG_SEGS[r]
+    cur_off = 0x0000
+    status_msg = hex4(cur_seg) + ":0000 " + REG_NAMES[r]
+
+
+def update_hex_status():
+    global status_msg
+    if cur_seg == 0x0000 and cpu.ult(cur_off, 0x0400) == 1:
+        int_n = cpu.shr(cur_off, 2) & 255
+        vec_off = mem.read16(0x0000, int_n * 4)
+        vec_seg = mem.read16(0x0000, int_n * 4 + 2)
+        status_msg = "IVT INT 0x" + hex2(int_n) + " -> " + hex4(vec_seg) + ":" + hex4(vec_off)
+    else:
+        status_msg = "Addr " + hex4(cur_seg) + ":" + hex4(cur_off) + " [Arrows/PgUp/PgDn/G]"
+
+
+def draw_header_and_tabs():
+    ui_button(8, 18, 48, 13, win_col, "1:Hex", cur_tab == 0)
+    ui_button(58, 18, 64, 13, win_col, "2:Disasm", cur_tab == 1)
+    ui_button(124, 18, 72, 13, win_col, "3:MCB/Prc", cur_tab == 2)
+    ui_button(198, 18, 56, 13, win_col, "G:Goto", dlg_open == 1)
+    ui_button(256, 18, 56, 13, win_col, "R:Regn", 0)
+
+    # Live Hardware CPU & KCB Register Strip (zero mock values)
+    ui_bevel_box(8, 33, 304, 21, color.BLACK, 1)
+    cs_v = cpu.cs()
+    ds_v = cpu.ds()
+    ss_v = cpu.ss()
+    sp_v = cpu.sp()
+
+    kmag = mem.read16(KDATA_SEG, 0x0000)
+    kver = mem.read16(KDATA_SEG, 0x0002)
+    ktk_lo = mem.read16(KDATA_SEG, 0x0004)
+    kpid = mem.read16(KDATA_SEG, 0x001A)
+
+    l1 = "CS:" + hex4(cs_v) + " DS:" + hex4(ds_v) + " SS:" + hex4(ss_v) + " SP:" + hex4(sp_v)
+    l2 = "KCB:" + hex4(kmag) + " V:" + hex4(kver) + " PID:" + str(kpid) + " TK:" + str(ktk_lo)
+    if len(l1) > 37:
+        l1 = l1[:37]
+    if len(l2) > 37:
+        l2 = l2[:37]
+    vga.draw_text(11, 35, l1, color.LIGHT_CYAN)
+    vga.draw_text(11, 44, l2, color.YELLOW)
+
+
+def draw_region_strip():
+    i = 0
+    while i < 6:
+        bx = 8 + i * 51
+        bw = 49
+        if i == 5:
+            bw = 49
+        active = 0
+        if cur_seg == REG_SEGS[i]:
+            active = 1
+        ui_button(bx, 56, bw, 12, win_col, REG_NAMES[i], active)
+        i = i + 1
+
+
+def draw_hex_tab():
+    draw_region_strip()
+    ui_bevel_box(8, 70, 304, 98, color.BLACK, 1)
+
+    row = 0
+    while row < 10:
+        r_off = (cur_off + row * 8) & 65535
+        ry = 73 + row * 9
+        if row == 0:
+            vga.fill_rect(10, ry - 1, 300, 9, color.BLUE)
+
+        hx_line = hex4(r_off) + " "
+        asc_line = ""
+        col = 0
+        while col < 8:
+            b = mem.read8(cur_seg, (r_off + col) & 65535)
+            hx_line = hx_line + hex2(b) + " "
+            if (32 <= b <= 126) or (128 <= b <= 254):
+                asc_line = asc_line + chr(b)
+            else:
+                asc_line = asc_line + "."
+            col = col + 1
+
+        fg = color.WHITE
+        if row == 0:
+            fg = color.YELLOW
+        vga.draw_text(11, ry, hx_line + asc_line, fg)
+        row = row + 1
+
+
+def draw_disasm_tab():
+    global top_step_len
+    draw_region_strip()
+    ui_bevel_box(8, 70, 304, 98, color.BLACK, 1)
+
+    pc = cur_off & 65535
+    row = 0
+    while row < 9:
+        mnem = disasm_at(cur_seg, pc)
+        ilen = get_inst_len()
+        hbytes = pad_right(get_inst_hex(), 12)
+        if row == 0:
+            top_step_len = ilen
+
+        ry = 73 + row * 10
+        fg = color.WHITE
+        if row == 0:
+            vga.fill_rect(10, ry - 1, 300, 9, color.BLUE)
+            fg = color.YELLOW
+
+        line_s = hex4(pc) + " " + hbytes + " " + mnem
+        if len(line_s) > 37:
+            line_s = line_s[:37]
+        vga.draw_text(11, ry, line_s, fg)
+        pc = (pc + ilen) & 65535
+        row = row + 1
+
+
+def draw_mcb_proc_tab():
+    ui_bevel_box(8, 56, 304, 112, color.BLACK, 1)
+
+    used_kb = sys_mcb_used_kb()
+    free_kb = sys_mcb_free_kb()
+    mhdr = "MCB Chain (Used:" + str(used_kb) + "K Free:" + str(free_kb) + "K)"
+    if len(mhdr) > 37:
+        mhdr = mhdr[:37]
+    vga.draw_text(11, 59, mhdr, color.LIGHT_GREEN)
+
+    mbuf = mem.buffer(20)
+    ds_s = cpu.ds()
+    shown_m = 0
+    idx = mcb_scroll
+    while shown_m < 4 and idx < 64:
+        mem.fill(ds_s, mbuf, 0, 16)
+        pseg = sys_mcb_enum(idx, mbuf)
+        if pseg == 0:
+            break
+        sz_p = mem.read16(ds_s, mbuf + 2)
+        opid = mem.read16(ds_s, mbuf + 4)
+        in_u = mem.read8(ds_s, mbuf + 6)
+        tag_b = mem.read8(ds_s, mbuf + 7)
+        mem.write8(ds_s, mbuf + 16, 0)
+        oname = mem.read_str(ds_s, mbuf + 8, 8)
+        if len(oname) == 0:
+            if in_u == 0:
+                oname = "<FREE>"
+            else:
+                oname = "<ANON>"
+        tag_ch = "M"
+        if tag_b == 0x5A:
+            tag_ch = "Z"
+        st_ch = "F"
+        mcol = color.LIGHT_CYAN
+        if in_u != 0:
+            st_ch = "U"
+            mcol = color.WHITE
+        mline = tag_ch + ":" + hex4(pseg) + " P:" + hex4(sz_p) + " " + st_ch + " #" + str(opid) + " " + oname
+        if len(mline) > 37:
+            mline = mline[:37]
+        vga.draw_text(11, 69 + shown_m * 9, mline, mcol)
+        shown_m = shown_m + 1
+        idx = idx + 1
+
+    if shown_m == 0:
+        empty_s = "(No MCB entries at scroll " + str(mcb_scroll) + ")"
+        if len(empty_s) > 37:
+            empty_s = empty_s[:37]
+        vga.draw_text(11, 69, empty_s, color.WHITE)
+
+    # Active ProcessTable via sys_proc_enum (syscall 46, sub 3)
+    vga.draw_text(11, 107, "ProcessTable (Slots 0..7) & KCB:", color.LIGHT_CYAN)
+    pbuf = mem.buffer(36)
+    shown_p = 0
+    pslot = 0
+    while pslot < 8 and shown_p < 3:
+        mem.fill(ds_s, pbuf, 0, 34)
+        pst = sys_proc_enum(pslot, pbuf)
+        if pst != 0:
+            ppid_v = mem.read16(ds_s, pbuf)
+            par_v = mem.read16(ds_s, pbuf + 4)
+            cseg_v = mem.read16(ds_s, pbuf + 6)
+            csp_v = mem.read16(ds_s, pbuf + 10)
+            mem.write8(ds_s, pbuf + 32, 0)
+            pname = mem.read_str(ds_s, pbuf + 20, 12)
+            st_lbl = "RUN"
+            if pst == 2:
+                st_lbl = "SUS"
+            pline = "P" + str(ppid_v) + "(" + str(par_v) + ") " + st_lbl + " " + hex4(cseg_v) + ":" + hex4(csp_v) + " " + pname
+            if len(pline) > 37:
+                pline = pline[:37]
+            vga.draw_text(11, 117 + shown_p * 9, pline, color.YELLOW)
+            shown_p = shown_p + 1
+        pslot = pslot + 1
+
+    if shown_p == 0:
+        vga.draw_text(11, 117, "PID 0 Kernel Resident Context Active", color.YELLOW)
+
+    # KCB live telemetry 0x0800:0x0008..0x003A
+    k_sc = mem.read16(KDATA_SEG, 0x0008)
+    k_drv = mem.read16(KDATA_SEG, 0x000E)
+    k_mlo = mem.read16(KDATA_SEG, 0x0034)
+    k_mhi = mem.read16(KDATA_SEG, 0x0036)
+    k_ui = mem.read16(KDATA_SEG, 0x001E)
+    k_net = mem.read16(KDATA_SEG, 0x0020)
+    k_fat = mem.read16(KDATA_SEG, 0x0038)
+    k_dsk = mem.read16(KDATA_SEG, 0x003A)
+    hu = kheap_used()
+
+    kl1 = "SC:" + str(k_sc) + " Drv:" + hex2(k_drv) + " MCB:" + hex4(k_mlo) + "-" + hex4(k_mhi)
+    kl2 = "UI:" + str(k_ui) + " Net:" + str(k_net) + " FAT:" + str(k_fat) + " Dsk:" + str(k_dsk) + " Hp:" + str(hu)
+    if len(kl1) > 37:
+        kl1 = kl1[:37]
+    if len(kl2) > 37:
+        kl2 = kl2[:37]
+    vga.draw_text(11, 146, kl1, color.LIGHT_GREEN)
+    vga.draw_text(11, 156, kl2, color.WHITE)
+
+
+def draw_goto_dialog():
+    ui_window(42, 70, 236, 62, win_col, acc_col, "Jump to SEG:OFF (Hex)", 0)
+    vga.draw_text(50, 88, "Enter SEG:OFF or OFF:", color.BLACK)
+    ui_bevel_box(50, 98, 220, 14, color.BLACK, 1)
+    vga.draw_text(54, 101, dlg_inp + "_", color.YELLOW)
+    ui_button(96, 115, 64, 13, win_col, "Enter:OK", 0)
+    ui_button(168, 115, 68, 13, win_col, "ESC:Close", 0)
+
+
+def draw_help_dialog():
+    ui_window(36, 58, 248, 82, win_col, acc_col, "LamaDbg v5.0 Help", 0)
+    ui_bevel_box(44, 74, 232, 44, color.BLACK, 1)
+    vga.draw_text(48, 78, "1/2/3/Tab : Hex/Disasm/MCB", color.WHITE)
+    vga.draw_text(48, 88, "G : Goto SEG:OFF  R : Region", color.LIGHT_CYAN)
+    vga.draw_text(48, 98, "Arrows/PgUp/PgDn : Navigate", color.LIGHT_GREEN)
+    vga.draw_text(48, 108, "ESC/F10/^Q/Q : Exit cleanly", color.YELLOW)
+    ui_button(126, 122, 68, 13, win_col, "OK / ESC", 0)
+
+
+def render_debugger(mx: int, my: int):
+    vga.fill_rect(0, 0, 320, 200, bg_col)
+    ui_window(2, 2, 316, 196, win_col, acc_col, "LamaDbg v5.0 - 8086 Disassembler", 1)
+
+    draw_header_and_tabs()
+
+    if cur_tab == 0:
+        draw_hex_tab()
+    elif cur_tab == 1:
+        draw_disasm_tab()
+    else:
+        draw_mcb_proc_tab()
+
+    vga.draw_text(8, 171, pad_right(status_msg, 38), color.BLUE)
+
+    ui_button(8, 181, 44, 13, win_col, "Up", 0)
+    ui_button(55, 181, 44, 13, win_col, "Down", 0)
+    ui_button(102, 181, 52, 13, win_col, "PgUp", 0)
+    ui_button(157, 181, 52, 13, win_col, "PgDn", 0)
+    ui_button(212, 181, 48, 13, win_col, "Home", 0)
+    ui_button(263, 181, 49, 13, win_col, "Exit", 0)
+
+    if dlg_open == 1:
+        draw_goto_dialog()
+    elif dlg_open == 2:
+        draw_help_dialog()
+
+    mouse.draw(mx, my)
+    vga.flip()
+
+
+def step_offset(delta: int):
+    global cur_off, mcb_scroll
+    if cur_tab == 2:
+        if delta > 0:
+            mcb_scroll = mcb_scroll + 1
+        elif delta < 0 and mcb_scroll > 0:
+            mcb_scroll = mcb_scroll - 1
+        return
+    cur_off = (cur_off + delta) & 65535
+    update_hex_status()
+
+
+def open_goto_modal():
+    global dlg_open, dlg_inp
+    dlg_open = 1
+    dlg_inp = hex4(cur_seg) + ":" + hex4(cur_off)
+
+
+def commit_goto_modal():
+    global dlg_open, cur_seg, cur_off, status_msg
+    if parse_seg_off_str(dlg_inp, cur_seg) == 1:
+        cur_seg = get_goto_seg()
+        cur_off = get_goto_off()
+        dlg_open = 0
+        update_hex_status()
+    else:
+        status_msg = "Invalid hex SEG:OFF '" + dlg_inp + "'"
+        dlg_open = 0
+
+
+def handle_dialog_key(k: int, ka: int):
+    global dlg_open, dlg_inp
+    if k == keyb.ESC or ka == 27:
+        dlg_open = 0
+        return
+    if k == keyb.ENTER or ka == 13:
+        commit_goto_modal()
+        return
+    if ka == 8:
+        if len(dlg_inp) > 0:
+            dlg_inp = dlg_inp[:len(dlg_inp) - 1]
+        return
+    if len(dlg_inp) >= 11:
+        return
+    if (48 <= ka <= 57) or ka == 58:
+        dlg_inp = dlg_inp + chr(ka)
+    elif 65 <= ka <= 70:
+        dlg_inp = dlg_inp + chr(ka)
+    elif 97 <= ka <= 102:
+        dlg_inp = dlg_inp + chr(ka - 32)
+
+
+def main():
+    global bg_col, win_col, acc_col, cur_tab, cur_off, dlg_open, mcb_scroll, status_msg
+
+    th = load_theme()
+    bg_col = th.bg_col
+    win_col = th.win_col
+    acc_col = th.acc_col
+
+    vga.init(0x13)
+    vga.use_buffer()
+    mouse.init()
+
+    mx = mouse.x()
+    my = mouse.y()
+    old_mx = mx
+    old_my = my
+    prev_lb = mouse.click()
+
+    update_hex_status()
+    render_debugger(mx, my)
+
+    last_refresh_tk = kticks()
+    running = 1
+
+    while running == 1:
+        need_draw = 0
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 255
+            need_draw = 1
+            if dlg_open == 1:
+                handle_dialog_key(k, ka)
+            elif dlg_open == 2:
+                if k == keyb.ESC or k == keyb.ENTER or ka == 27 or ka == 13 or ka == 32 or k == keyb.F1:
+                    dlg_open = 0
+            else:
+                if k == keyb.ESC or k == keyb.F10 or ka == 27 or ka == 17 or ka == ord("q") or ka == ord("Q"):
+                    sfx_click()
+                    running = 0
+                    need_draw = 0
+                elif k == keyb.F1 or ka == ord("?"):
+                    dlg_open = 2
+                elif ka == ord("1"):
+                    cur_tab = 0
+                elif ka == ord("2"):
+                    cur_tab = 1
+                elif ka == ord("3"):
+                    cur_tab = 2
+                elif k == keyb.TAB or ka == 9:
+                    cur_tab = (cur_tab + 1) % 3
+                elif ka == ord("g") or ka == ord("G"):
+                    open_goto_modal()
+                elif ka == ord("r") or ka == ord("R"):
+                    select_preset_region(reg_idx + 1)
+                elif k == keyb.DOWN or ka == ord("j") or ka == ord("J"):
+                    if cur_tab == 1:
+                        step_offset(top_step_len)
+                    else:
+                        step_offset(8)
+                elif k == keyb.UP or ka == ord("k") or ka == ord("K"):
+                    if cur_tab == 1:
+                        step_offset(-1)
+                    else:
+                        step_offset(-8)
+                elif k == keyb.RIGHT:
+                    step_offset(1)
+                elif k == keyb.LEFT:
+                    step_offset(-1)
+                elif k == keyb.PAGE_DOWN:
+                    if cur_tab == 1:
+                        step_offset(32)
+                    else:
+                        step_offset(64)
+                elif k == keyb.PAGE_UP:
+                    if cur_tab == 1:
+                        step_offset(-32)
+                    else:
+                        step_offset(-64)
+                elif k == keyb.HOME:
+                    if cur_tab == 2:
+                        mcb_scroll = 0
+                    else:
+                        cur_off = 0
+                        update_hex_status()
+                else:
+                    need_draw = 0
+
+        old_mx = mx
+        old_my = my
+        mouse.update()
+        mx = mouse.x()
+        my = mouse.y()
+        lb = mouse.click()
+        just_clicked = 0
+        if lb == 1 and prev_lb == 0:
+            just_clicked = 1
+        moved = 0
+        if mx != old_mx or my != old_my:
+            moved = 1
+        prev_lb = lb
+
+        if just_clicked == 1 and running == 1:
+            need_draw = 1
+            if dlg_open == 1:
+                if ui_hit_rect(mx, my, 96, 115, 64, 13) == 1:
+                    sfx_click()
+                    commit_goto_modal()
+                elif ui_hit_rect(mx, my, 168, 115, 68, 13) == 1:
+                    sfx_click()
+                    dlg_open = 0
+            elif dlg_open == 2:
+                if ui_hit_rect(mx, my, 126, 122, 68, 13) == 1 or ui_hit_close(mx, my, 36, 58, 248) == 1:
+                    sfx_click()
+                    dlg_open = 0
+            elif ui_hit_close(mx, my, 2, 2, 316) == 1 or ui_hit_rect(mx, my, 263, 181, 49, 13) == 1:
+                sfx_click()
+                running = 0
+                need_draw = 0
+            elif ui_hit_rect(mx, my, 8, 18, 48, 13) == 1:
+                sfx_click()
+                cur_tab = 0
+            elif ui_hit_rect(mx, my, 58, 18, 64, 13) == 1:
+                sfx_click()
+                cur_tab = 1
+            elif ui_hit_rect(mx, my, 124, 18, 72, 13) == 1:
+                sfx_click()
+                cur_tab = 2
+            elif ui_hit_rect(mx, my, 198, 18, 56, 13) == 1:
+                sfx_click()
+                open_goto_modal()
+            elif ui_hit_rect(mx, my, 256, 18, 56, 13) == 1:
+                sfx_click()
+                select_preset_region(reg_idx + 1)
+            elif cur_tab != 2 and my >= 56 and my <= 68:
+                ri = 0
+                while ri < 6:
+                    if ui_hit_rect(mx, my, 8 + ri * 51, 56, 49, 12) == 1:
+                        sfx_click()
+                        select_preset_region(ri)
+                        break
+                    ri = ri + 1
+            elif ui_hit_rect(mx, my, 8, 181, 44, 13) == 1:
+                if cur_tab == 1:
+                    step_offset(-1)
+                else:
+                    step_offset(-8)
+            elif ui_hit_rect(mx, my, 55, 181, 44, 13) == 1:
+                if cur_tab == 1:
+                    step_offset(top_step_len)
+                else:
+                    step_offset(8)
+            elif ui_hit_rect(mx, my, 102, 181, 52, 13) == 1:
+                step_offset(-64)
+            elif ui_hit_rect(mx, my, 157, 181, 52, 13) == 1:
+                step_offset(64)
+            elif ui_hit_rect(mx, my, 212, 181, 48, 13) == 1:
+                cur_off = 0
+                mcb_scroll = 0
+                update_hex_status()
+            else:
+                need_draw = 0
+
+        now_tk = kticks()
+        if running == 1 and dlg_open == 0 and cpu.uge(now_tk - last_refresh_tk, 18) == 1:
+            last_refresh_tk = now_tk
+            need_draw = 1
+
+        if running == 1:
+            if need_draw == 1:
+                render_debugger(mx, my)
+            elif moved == 1:
+                mouse.erase(old_mx, old_my)
+                mouse.draw(mx, my)
+                vga.flip()
+            cpu.idle()
+
+    mouse.shutdown()
+    vga.reset()
+    color.reset()
+    color.set(color.WHITE)
+    os.clear()
+
+
+main()

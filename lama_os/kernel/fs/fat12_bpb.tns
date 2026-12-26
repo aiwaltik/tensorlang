@@ -1,0 +1,107 @@
+# ==============================================================================
+# LamaOS Kernel v5.0 - Pure-TensorLang FAT12 Cluster Table Manager (fat12_bpb.tns)
+# Segment 0x0800 (KDATA_SEG, strictly < 0x8000 DMA boundary):
+#   0x0400..0x15FF: Resident FAT12 table cache (9 sectors = 4,608 bytes)
+#   0x1600..0x17FF: File data sector scratch buffer (512 bytes)
+#   0x1800..0x19FF: Dedicated directory sector buffer (512 bytes)
+#   0x2800..0x29FF: VFS path & metadata scratch area (512 bytes)
+#   0x2A00..0x2DFF: VFS Open File Descriptor Table (16 * 64 = 1,024 bytes)
+# ==============================================================================
+
+import cpu
+import mem
+import drivers
+
+KDATA_SEG = 0x0800
+KCB_FS_LOCK = 0x0014
+KCB_ACTIVE_PID = 0x001A
+KCB_CWD_CLUSTER = 0x002A
+KCB_FAT_VALID = 0x0038
+
+KOFF_CWD_STR = 0x0080
+KOFF_FAT_CACHE = 0x0400
+KOFF_DMA_SEC0 = 0x1600
+KOFF_DMA_DIR = 0x1800
+KOFF_VFS_SCRATCH = 0x2800
+KOFF_VFS_FDT = 0x2A00
+
+FAT1_LBA = 1
+FAT2_LBA = 10
+FAT_SECTORS = 9
+ROOT_LBA = 19
+ROOT_SECTORS = 14
+DATA_LBA = 33
+
+FAT12_MIN_CL = 2
+FAT12_MAX_CL = 2848
+FAT12_EOF_MIN = 0x0FF8
+FAT12_EOF = 0x0FFF
+
+def fat12_load_fat():
+    rc = drivers.disk_read_lba(FAT1_LBA, FAT_SECTORS, KDATA_SEG, KOFF_FAT_CACHE)
+    if rc == 0:
+        mem.write16(KDATA_SEG, KCB_FAT_VALID, 1)
+    return rc
+
+def fat12_ensure_loaded():
+    if mem.read16(KDATA_SEG, KCB_FAT_VALID) == 0:
+        return fat12_load_fat()
+    return 0
+
+def fat12_flush_fat():
+    rc1 = drivers.disk_write_lba(FAT1_LBA, FAT_SECTORS, KDATA_SEG, KOFF_FAT_CACHE)
+    rc2 = drivers.disk_write_lba(FAT2_LBA, FAT_SECTORS, KDATA_SEG, KOFF_FAT_CACHE)
+    if rc1 != 0:
+        return rc1
+    return rc2
+
+def fat12_cluster_to_lba(cluster):
+    return DATA_LBA + (cluster - 2)
+
+def fat12_get_next(cluster):
+    off = KOFF_FAT_CACHE + cluster + cpu.shr(cluster, 1)
+    w = mem.read16(KDATA_SEG, off)
+    if (cluster & 1) == 0:
+        return w & 0x0FFF
+    else:
+        return cpu.shr(w, 4) & 0x0FFF
+
+def fat12_set_next(cluster, val):
+    off = KOFF_FAT_CACHE + cluster + cpu.shr(cluster, 1)
+    w = mem.read16(KDATA_SEG, off)
+    v12 = val & 0x0FFF
+    if (cluster & 1) == 0:
+        w = (w & 0xF000) | v12
+    else:
+        w = (w & 0x000F) | cpu.shl(v12, 4)
+    mem.write16(KDATA_SEG, off, w)
+
+def fat12_alloc_cluster():
+    fat12_ensure_loaded()
+    c = FAT12_MIN_CL
+    while c <= FAT12_MAX_CL:
+        if fat12_get_next(c) == 0:
+            fat12_set_next(c, FAT12_EOF)
+            return c
+        c = c + 1
+    return 0xFFFF
+
+def fat12_free_chain(start_cluster):
+    fat12_ensure_loaded()
+    c = start_cluster
+    guard = 0
+    while c >= FAT12_MIN_CL and c <= FAT12_MAX_CL and guard < 2880:
+        nxt = fat12_get_next(c)
+        fat12_set_next(c, 0)
+        c = nxt
+        guard = guard + 1
+
+def fat12_free_clusters_count():
+    fat12_ensure_loaded()
+    cnt = 0
+    c = FAT12_MIN_CL
+    while c <= FAT12_MAX_CL:
+        if fat12_get_next(c) == 0:
+            cnt = cnt + 1
+        c = c + 1
+    return cnt

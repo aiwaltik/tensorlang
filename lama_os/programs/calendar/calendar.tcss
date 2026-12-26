@@ -1,0 +1,35 @@
+/* LamaCal v4.0 - CMOS RTC Calendar & Event Planner TCSS v4.0 Stylesheet */
+
+:root {
+    --bg: CYAN;
+    --win-bg: LIGHT_GRAY;
+    --accent: BLUE;
+    --pad: 4px;
+}
+
+window, Window, window#cal_win {
+    width: 308px;
+    height: 186px;
+    padding: 4px;
+    gap: 4px;
+    title: "LamaCal v4.0 - CMOS RTC Calendar";
+}
+
+panel, Panel, panel#events_panel {
+    display: flex;
+    flex-direction: column;
+    padding: 4px;
+    gap: 4px;
+}
+
+grid, Grid, grid#month_grid {
+    display: grid;
+    grid-template-columns: repeat(7, 1fr);
+    padding: 4px;
+    gap: 2px;
+}
+
+button, Button {
+    padding: 4px;
+    height: 16px;
+}

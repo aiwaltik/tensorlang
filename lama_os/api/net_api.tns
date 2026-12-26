@@ -1,0 +1,178 @@
+# ==============================================================================
+# LamaOS Kernel v5.0 - Network & Internet Syscall/SYSNET SDK (net_api.tns)
+# Routes through Resident SYSNET.BIN (INT 0x82 @ 0x2800) when KCB_SYSNET_READY=1
+# with graceful standalone fallback when invoked without SYSNET loaded.
+# ==============================================================================
+
+import cpu
+import mem
+import irq
+import net
+
+KDATA_SEG = 0x0800
+KCB_NIC_STATUS = 0x0016
+KCB_SYSNET_READY = 0x0020
+
+SYSNET_VEC = 0x82
+SYSNET_STATUS = 0
+SYSNET_GET_INFO = 1
+SYSNET_RESOLVE = 2
+SYSNET_PING = 3
+SYSNET_TCP_CONNECT = 4
+SYSNET_TCP_SEND = 5
+SYSNET_TCP_RECV = 6
+SYSNET_TCP_CLOSE = 7
+SYSNET_HTTP_GET = 8
+SYSNET_ENUM_ARP_SOCK = 9
+SYSNET_SET_CONFIG = 10
+
+def net_sysnet_ready() -> int:
+    if mem.read16(0x0800, 0x0020) == 1:
+        return 1
+    return 0
+
+def net_is_up() -> int:
+    if mem.read16(0x0800, 0x0020) == 1:
+        return irq.int86(0x82, 0, 0, 0, 0) & 1
+    if mem.read16(0x0800, 0x0016) == 1:
+        return 1
+    return irq.syscall(19, 1, 0, 0)
+
+def net_init_card() -> int:
+    if mem.read16(0x0800, 0x0020) == 1:
+        return irq.int86(0x82, 0, 0, 0, 0) & 1
+    return net.init()
+
+def net_get_ip() -> str:
+    if mem.read16(0x0800, 0x0020) == 1:
+        buf = mem.buffer(20)
+        mem.write8(cpu.ds(), buf, 0)
+        irq.int86(0x82, 1, buf, 0, 0)
+        return mem.read_str(cpu.ds(), buf, 19)
+    return net.ip()
+
+def net_get_mac() -> str:
+    if mem.read16(0x0800, 0x0020) == 1:
+        buf = mem.buffer(24)
+        mem.write8(cpu.ds(), buf, 0)
+        irq.int86(0x82, 1, buf, 1, 0)
+        return mem.read_str(cpu.ds(), buf, 23)
+    return net.mac()
+
+def net_get_gateway() -> str:
+    if mem.read16(0x0800, 0x0020) == 1:
+        buf = mem.buffer(20)
+        mem.write8(cpu.ds(), buf, 0)
+        irq.int86(0x82, 1, buf, 2, 0)
+        return mem.read_str(cpu.ds(), buf, 19)
+    return "10.0.2.2"
+
+def net_resolve_host(hostname: str) -> str:
+    if mem.read16(0x0800, 0x0020) == 1:
+        buf = mem.buffer(20)
+        mem.write8(cpu.ds(), buf, 0)
+        ok = irq.int86(0x82, 2, mem.addr(hostname), buf, 0)
+        if ok == 0:
+            return ""
+        return mem.read_str(cpu.ds(), buf, 19)
+    if hostname == "localhost" or hostname == "127.0.0.1" or hostname == "lama.local":
+        return "127.0.0.1"
+    if net_is_up() == 0:
+        return ""
+    return net.resolve(hostname)
+
+def net_ping_ms(host: str, seq: int = 1) -> int:
+    if mem.read16(0x0800, 0x0020) == 1:
+        return irq.int86(0x82, 3, mem.addr(host), seq, 0)
+    if host == "127.0.0.1" or host == "localhost" or host == "lama.local":
+        return 1
+    return 0xFFFF
+
+def net_ping_host(host: str):
+    if mem.read16(0x0800, 0x0020) == 1:
+        ip_str = net_resolve_host(host)
+        if len(ip_str) == 0:
+            print("Ping: could not resolve host " + host)
+            return
+        print("PING " + host + " (" + ip_str + "): 24 data bytes")
+        ok_cnt = 0
+        seq = 1
+        while seq <= 4:
+            rtt = net_ping_ms(ip_str, seq)
+            if rtt == 0xFFFF:
+                print("Request timed out for icmp_seq=" + str(seq))
+            else:
+                print("Reply from " + ip_str + ": icmp_seq=" + str(seq) + " time=" + str(rtt) + "ms")
+                ok_cnt = ok_cnt + 1
+            seq = seq + 1
+        lost = 4 - ok_cnt
+        print("--- " + host + " ping statistics: 4 tx, " + str(ok_cnt) + " rx, " + str(lost) + " lost ---")
+        return
+    if host == "127.0.0.1" or host == "localhost":
+        print("PING " + host + " (127.0.0.1): 24 data bytes")
+        print("Reply from 127.0.0.1: icmp_seq=1 time=1ms")
+        return
+    net.ping(host)
+
+def net_stats(dst_buf_off: int) -> int:
+    if mem.read16(0x0800, 0x0020) == 1:
+        return irq.int86(0x82, 1, dst_buf_off, 3, 0)
+    if dst_buf_off != 0:
+        mem.fill(cpu.ds(), dst_buf_off, 0, 16)
+    return 0
+
+def net_arp_entry(idx: int, dst_buf_off: int) -> int:
+    if mem.read16(0x0800, 0x0020) == 1:
+        return irq.int86(0x82, 9, idx, dst_buf_off, 0)
+    if dst_buf_off != 0:
+        mem.fill(cpu.ds(), dst_buf_off, 0, 16)
+    return 0
+
+def net_sock_entry(idx: int, dst_buf_off: int) -> int:
+    if mem.read16(0x0800, 0x0020) == 1:
+        return irq.int86(0x82, 9, idx, dst_buf_off, 1)
+    if dst_buf_off != 0:
+        mem.fill(cpu.ds(), dst_buf_off, 0, 16)
+    return 0
+
+def net_tcp_connect(ip_str: str, port: int) -> int:
+    if mem.read16(0x0800, 0x0020) == 1:
+        return irq.int86(0x82, 4, mem.addr(ip_str), port, 0)
+    return 0xFFFF
+
+def net_tcp_send(sock: int, buf_off: int, length: int) -> int:
+    if mem.read16(0x0800, 0x0020) == 1:
+        return irq.int86(0x82, 5, sock, buf_off, length)
+    return 0
+
+def net_tcp_recv(sock: int, buf_off: int, max_len: int) -> int:
+    if mem.read16(0x0800, 0x0020) == 1:
+        return irq.int86(0x82, 6, sock, buf_off, max_len)
+    return 0
+
+def net_tcp_close(sock: int) -> int:
+    if mem.read16(0x0800, 0x0020) == 1:
+        return irq.int86(0x82, 7, sock, 0, 0)
+    return 0
+
+def net_http_get_buf(url: str, dst_off: int, max_len: int) -> int:
+    if mem.read16(0x0800, 0x0020) == 1:
+        return irq.int86(0x82, 8, mem.addr(url), dst_off, max_len)
+    if max_len > 0:
+        mem.write8(cpu.ds(), dst_off, 0)
+        if url == "http://127.0.0.1/" or url == "http://localhost/":
+            n = irq.syscall(12, mem.addr("A:\\DOC\\WELCOME.TML"), dst_off, max_len - 1)
+            if n > 0 and n != 0xFFFF:
+                mem.write8(cpu.ds(), dst_off + n, 0)
+                return 200
+    return 0
+
+def net_http_get_file(url: str, dst_path: str) -> int:
+    if mem.read16(0x0800, 0x0020) == 1:
+        return irq.int86(0x82, 8, mem.addr(url), mem.addr(dst_path), 0)
+    return 0
+
+def net_set_config(ip_str: str, field: int) -> int:
+    if mem.read16(0x0800, 0x0020) == 1:
+        return irq.int86(0x82, 10, mem.addr(ip_str), field, 0)
+    return 0

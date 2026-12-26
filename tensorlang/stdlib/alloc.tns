@@ -1,0 +1,200 @@
+# ==============================================================================
+# TensorLang Standard Library - Procedural Arena / Bump Allocator
+# Module: alloc.tns
+# Metadata layout at seg:meta_off:
+#   +0: cur_off   (current allocation cursor offset)
+#   +2: start_off (initial base offset of arena)
+#   +4: limit_off (upper bound offset of arena)
+# ==============================================================================
+
+import cpu
+import mem
+
+# Инициализирует 6-байтный блок метаданных линейного аллокатора кучи (Bump Allocator) по адресу seg:meta_off.
+# Параметры:
+#   - seg: int: Сегмент, в котором размещена арена памяти.
+#   - meta_off: int: Смещение 6-байтного заголовка метаданных арены (+0 курсор, +2 начало, +4 предел).
+#   - start_off: int: Начальное смещение пула выделяемой памяти.
+#   - limit_off: int: Верхняя граница (предельное смещение) арены памяти.
+# Пример:
+#   alloc.bump_init(cpu.ds(), 0x8000, 0x8010, 0xC000)
+def bump_init(seg, meta_off, start_off, limit_off):
+    mem.write16(seg, meta_off, start_off)
+    mem.write16(seg, meta_off + 2, start_off)
+    mem.write16(seg, meta_off + 4, limit_off)
+
+# Выделяет выровненный по 2 байтам и обнулённый блок памяти размером size байт из арены seg:meta_off.
+# Параметры:
+#   - seg: int: Сегмент арены памяти.
+#   - meta_off: int: Смещение метаданных арены.
+#   - size: int: Запрашиваемый размер блока в байтах.
+# Возвращает: int — 16-битное смещение выделенного блока или 0 при нехватке памяти (OOM).
+# Пример:
+#   ptr = alloc.bump_alloc(cpu.ds(), 0x8000, 64)
+def bump_alloc(seg, meta_off, size):
+    if size == 0:
+        return 0
+    if (size & 1) != 0:
+        size = size + 1
+        if size == 0:
+            return 0
+    cur = mem.read16(seg, meta_off)
+    lim = mem.read16(seg, meta_off + 4)
+    if cpu.ugt(cur, lim):
+        return 0
+    if cpu.ugt(size, lim - cur):
+        return 0
+    mem.write16(seg, meta_off, cur + size)
+    mem.fill(seg, cur, 0, size)
+    return cur
+
+# Мгновенно освобождает всю память арены, возвращая указатель выделения к начальному смещению start_off.
+# Параметры:
+#   - seg: int: Сегмент арены памяти.
+#   - meta_off: int: Смещение метаданных арены.
+# Пример:
+#   alloc.bump_reset(cpu.ds(), 0x8000)
+def bump_reset(seg, meta_off):
+    start = mem.read16(seg, meta_off + 2)
+    mem.write16(seg, meta_off, start)
+
+# Возвращает количество занятых (выделенных) байт в арене памяти seg:meta_off.
+# Параметры:
+#   - seg: int: Сегмент арены.
+#   - meta_off: int: Смещение метаданных арены.
+# Возвращает: int — количество использованных байт.
+# Пример:
+#   used = alloc.bump_used(cpu.ds(), 0x8000)
+def bump_used(seg, meta_off):
+    return mem.read16(seg, meta_off) - mem.read16(seg, meta_off + 2)
+
+# Возвращает количество свободных (доступных для выделения) байт в арене памяти seg:meta_off.
+# Параметры:
+#   - seg: int: Сегмент арены.
+#   - meta_off: int: Смещение метаданных арены.
+# Возвращает: int — остаток свободной памяти в байтах.
+# Пример:
+#   free_b = alloc.bump_free_bytes(cpu.ds(), 0x8000)
+def bump_free_bytes(seg, meta_off):
+    return mem.read16(seg, meta_off + 4) - mem.read16(seg, meta_off)
+
+# Возвращает текущее смещение указателя (курсора) выделения памяти в арене seg:meta_off.
+# Параметры:
+#   - seg: int: Сегмент арены.
+#   - meta_off: int: Смещение метаданных арены.
+# Возвращает: int — текущее смещение курсора.
+# Пример:
+#   cur = alloc.bump_cursor(cpu.ds(), 0x8000)
+def bump_cursor(seg, meta_off):
+    return mem.read16(seg, meta_off)
+
+# Возвращает верхнюю границу (предельное смещение limit_off) арены памяти seg:meta_off.
+# Параметры:
+#   - seg: int: Сегмент арены.
+#   - meta_off: int: Смещение метаданных арены.
+# Возвращает: int — предельное смещение арены.
+# Пример:
+#   lim = alloc.bump_limit(cpu.ds(), 0x8000)
+def bump_limit(seg, meta_off):
+    return mem.read16(seg, meta_off + 4)
+
+# ==============================================================================
+# Coalescing Free-List Heap Allocator (4-byte block headers)
+# Metadata layout at seg:meta_off (8 bytes):
+#   +0: start_off  (first block header offset)
+#   +2: limit_off  (exclusive upper offset of pool)
+#   +4: used_bytes (payload + headers currently allocated)
+#   +6: block_cnt  (active allocated block count)
+# Block header at seg:hdr_off (4 bytes):
+#   +0: payload_size (even byte count >= 2)
+#   +2: flags        (0 = FREE, 1 = USED)
+# ==============================================================================
+
+def heap_init(seg, meta_off, start_off, limit_off):
+    if (start_off & 1) != 0:
+        start_off = start_off + 1
+    total = limit_off - start_off
+    mem.write16(seg, meta_off, start_off)
+    mem.write16(seg, meta_off + 2, limit_off)
+    mem.write16(seg, meta_off + 4, 0)
+    mem.write16(seg, meta_off + 6, 0)
+    mem.write16(seg, start_off, total - 4)
+    mem.write16(seg, start_off + 2, 0)
+
+def heap_alloc(seg, meta_off, size):
+    if size == 0:
+        return 0
+    if (size & 1) != 0:
+        size = size + 1
+        if size == 0:
+            return 0
+    cur = mem.read16(seg, meta_off)
+    lim = mem.read16(seg, meta_off + 2)
+    guard = 0
+    while cpu.ult(cur, lim) and guard < 4096:
+        bsize = mem.read16(seg, cur)
+        bflag = mem.read16(seg, cur + 2)
+        if bflag == 0 and cpu.uge(bsize, size):
+            rem = bsize - size
+            if cpu.uge(rem, 8):
+                next_hdr = cur + 4 + size
+                mem.write16(seg, next_hdr, rem - 4)
+                mem.write16(seg, next_hdr + 2, 0)
+                mem.write16(seg, cur, size)
+                bsize = size
+            mem.write16(seg, cur + 2, 1)
+            used = mem.read16(seg, meta_off + 4) + bsize + 4
+            cnt = mem.read16(seg, meta_off + 6) + 1
+            mem.write16(seg, meta_off + 4, used)
+            mem.write16(seg, meta_off + 6, cnt)
+            payload = cur + 4
+            mem.fill(seg, payload, 0, bsize)
+            return payload
+        cur = cur + 4 + bsize
+        guard = guard + 1
+    return 0
+
+def heap_free(seg, meta_off, ptr):
+    start = mem.read16(seg, meta_off)
+    lim = mem.read16(seg, meta_off + 2)
+    if cpu.ult(ptr, start + 4) or cpu.uge(ptr, lim):
+        return 0
+    hdr = ptr - 4
+    if mem.read16(seg, hdr + 2) != 1:
+        return 0
+    bsize = mem.read16(seg, hdr)
+    mem.write16(seg, hdr + 2, 0)
+    used = mem.read16(seg, meta_off + 4)
+    if cpu.uge(used, bsize + 4):
+        mem.write16(seg, meta_off + 4, used - (bsize + 4))
+    else:
+        mem.write16(seg, meta_off + 4, 0)
+    cnt = mem.read16(seg, meta_off + 6)
+    if cnt > 0:
+        mem.write16(seg, meta_off + 6, cnt - 1)
+    # Forward & full linear coalesce of adjacent FREE blocks
+    cur = start
+    guard = 0
+    while cpu.ult(cur, lim) and guard < 4096:
+        csz = mem.read16(seg, cur)
+        cfl = mem.read16(seg, cur + 2)
+        nxt = cur + 4 + csz
+        if cfl == 0 and cpu.ult(nxt, lim) and mem.read16(seg, nxt + 2) == 0:
+            nsz = mem.read16(seg, nxt)
+            mem.write16(seg, cur, csz + 4 + nsz)
+        else:
+            cur = nxt
+        guard = guard + 1
+    return 1
+
+def heap_used(seg, meta_off):
+    return mem.read16(seg, meta_off + 4)
+
+def heap_free_bytes(seg, meta_off):
+    start = mem.read16(seg, meta_off)
+    lim = mem.read16(seg, meta_off + 2)
+    total = lim - start
+    used = mem.read16(seg, meta_off + 4)
+    if cpu.ugt(used, total):
+        return 0
+    return total - used

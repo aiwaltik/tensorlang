@@ -1,0 +1,33 @@
+/* LamaSheet v4.0 TCSS 4.0 Stylesheet */
+
+:root {
+    --bg: CYAN;
+    --win-bg: LIGHT_GRAY;
+    --accent: BLUE;
+    --pad: 4px;
+}
+
+window, window#sheet_win {
+    width: 308px;
+    height: 188px;
+    padding: 4px;
+    title: "LamaSheet v4.0 - Spreadsheet";
+}
+
+panel, panel#formula_bar {
+    display: flex;
+    padding: 4px;
+    gap: 4px;
+}
+
+grid, grid#cell_grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    padding: 4px;
+    gap: 2px;
+}
+
+button {
+    padding: 4px;
+    height: 16px;
+}

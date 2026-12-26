@@ -1,0 +1,491 @@
+# ==============================================================================
+# LamaOS v5.0 - LamaPong Arcade (1P Smart AI & 2P Versus, 18.2 Hz PIT Paced)
+# ==============================================================================
+import vga
+import keyb
+import mouse
+import cpu
+import irq
+from api.sys_api import kticks
+
+ARENA_X = 10
+ARENA_Y = 24
+ARENA_W = 300
+ARENA_H = 148
+PAD_W = 5
+PAD_H = 28
+P1_X = 18
+P2_X = 297
+WIN_SCORE = 7
+
+p1_y = 84
+p2_y = 84
+p1_vy = 0
+p2_vy = 0
+bx2 = 320
+by2 = 196
+vx2 = 7
+vy2 = 3
+rally = 0
+s1 = 0
+s2 = 0
+mode_2p = 0
+paused = 0
+serving = 1
+winner = 0
+sfx_on = 1
+rng_seed = 0x3A71
+
+
+def beep(freq: int, dur: int):
+    if sfx_on == 1:
+        irq.syscall(27, freq, dur, 0)
+
+
+def silence_speaker():
+    cpu.outb(0x61, cpu.inb(0x61) & 0xFC)
+
+
+def gtext(x: int, y: int, s: str, c: int):
+    vga.draw_text(x, y, s, c)
+
+
+def next_rand(mod_v: int) -> int:
+    global rng_seed
+    rng_seed = (rng_seed * 25173 + 13849 + kticks()) & 0x7FFF
+    return rng_seed % mod_v
+
+
+def draw_bevel(x: int, y: int, w: int, h: int, bg: int, sunken: int):
+    hi = 15
+    lo = 8
+    if sunken == 1:
+        hi = 8
+        lo = 15
+    vga.fill_rect(x, y, w, h, bg)
+    vga.hline(x, y, w, hi)
+    vga.vline(x, y, h, hi)
+    vga.hline(x, y + h - 1, w, lo)
+    vga.vline(x + w - 1, y, h, lo)
+
+
+def draw_seg_digit(x: int, y: int, d: int, col: int):
+    # 7-segment arcade digit (14x24 px)
+    top = 0
+    tl = 0
+    tr = 0
+    mid = 0
+    bl = 0
+    br = 0
+    bot = 0
+    if d != 1 and d != 4:
+        top = 1
+    if d != 1 and d != 2 and d != 3 and d != 7:
+        tl = 1
+    if d != 5 and d != 6:
+        tr = 1
+    if d != 0 and d != 1 and d != 7:
+        mid = 1
+    if d == 0 or d == 2 or d == 6 or d == 8:
+        bl = 1
+    if d != 2:
+        br = 1
+    if d != 1 and d != 4 and d != 7:
+        bot = 1
+
+    if top == 1:
+        vga.fill_rect(x + 2, y, 10, 3, col)
+    if tl == 1:
+        vga.fill_rect(x, y + 2, 3, 9, col)
+    if tr == 1:
+        vga.fill_rect(x + 11, y + 2, 3, 9, col)
+    if mid == 1:
+        vga.fill_rect(x + 2, y + 10, 10, 3, col)
+    if bl == 1:
+        vga.fill_rect(x, y + 12, 3, 9, col)
+    if br == 1:
+        vga.fill_rect(x + 11, y + 12, 3, 9, col)
+    if bot == 1:
+        vga.fill_rect(x + 2, y + 20, 10, 3, col)
+
+
+def reset_serve(dir_right: int):
+    global bx2, by2, vx2, vy2, rally, serving
+    bx2 = 158 * 2
+    by2 = (86 + next_rand(24)) * 2
+    if dir_right == 1:
+        vx2 = 7
+    else:
+        vx2 = -7
+    r = next_rand(4)
+    if r == 0:
+        vy2 = -4
+    elif r == 1:
+        vy2 = -2
+    elif r == 2:
+        vy2 = 2
+    else:
+        vy2 = 4
+    rally = 0
+    serving = 0
+
+
+def reset_match():
+    global p1_y, p2_y, p1_vy, p2_vy, s1, s2, paused, winner, serving, bx2, by2
+    p1_y = 84
+    p2_y = 84
+    p1_vy = 0
+    p2_vy = 0
+    s1 = 0
+    s2 = 0
+    paused = 0
+    winner = 0
+    bx2 = 158 * 2
+    by2 = 96 * 2
+    serving = 1
+
+
+def clamp_paddles():
+    global p1_y, p2_y
+    min_y = ARENA_Y + 3
+    max_y = ARENA_Y + ARENA_H - PAD_H - 3
+    if p1_y < min_y:
+        p1_y = min_y
+    elif p1_y > max_y:
+        p1_y = max_y
+    if p2_y < min_y:
+        p2_y = min_y
+    elif p2_y > max_y:
+        p2_y = max_y
+
+
+def reflect_from_paddle(pad_y: int, go_right: int):
+    global vx2, vy2, rally
+    ball_cy = (by2 >> 1) + 2
+    offset = ball_cy - (pad_y + (PAD_H // 2))
+    rally = rally + 1
+    spd = 7 + (rally // 4)
+    if spd > 12:
+        spd = 12
+
+    if offset <= -9:
+        vy2 = -7
+        spd = spd + 1
+    elif offset <= -4:
+        vy2 = -4
+    elif offset < 0:
+        vy2 = -2
+    elif offset == 0:
+        if vy2 < 0:
+            vy2 = -2
+        else:
+            vy2 = 2
+    elif offset < 5:
+        vy2 = 2
+    elif offset < 10:
+        vy2 = 4
+    else:
+        vy2 = 7
+        spd = spd + 1
+
+    if spd > 13:
+        spd = 13
+    if go_right == 1:
+        vx2 = spd
+    else:
+        vx2 = -spd
+    beep(540, 1)
+
+
+def step_ai():
+    global p2_y
+    pad_cy = p2_y + (PAD_H // 2)
+    if vx2 > 0:
+        # Smart tracking: anticipate trajectory with slight lead
+        target_y = (by2 >> 1) + vy2
+        if target_y < ARENA_Y + 14:
+            target_y = ARENA_Y + 14
+        elif target_y > ARENA_Y + ARENA_H - 14:
+            target_y = ARENA_Y + ARENA_H - 14
+        diff = target_y - pad_cy
+        if diff > 3:
+            if diff > 6:
+                p2_y = p2_y + 4
+            else:
+                p2_y = p2_y + 3
+        elif diff < -3:
+            if diff < -6:
+                p2_y = p2_y - 4
+            else:
+                p2_y = p2_y - 3
+    else:
+        # Drift smoothly back toward court center while ball moves away
+        center_y = ARENA_Y + (ARENA_H // 2)
+        if pad_cy < center_y - 4:
+            p2_y = p2_y + 2
+        elif pad_cy > center_y + 4:
+            p2_y = p2_y - 2
+
+
+def step_physics():
+    global p1_y, p2_y, p1_vy, p2_vy, bx2, by2, vx2, vy2, s1, s2, winner, serving
+
+    if paused == 0 and winner == 0:
+        if p1_vy != 0:
+            p1_y = p1_y + p1_vy
+            if p1_vy > 0:
+                p1_vy = p1_vy - 1
+            else:
+                p1_vy = p1_vy + 1
+
+        if mode_2p == 1:
+            if p2_vy != 0:
+                p2_y = p2_y + p2_vy
+                if p2_vy > 0:
+                    p2_vy = p2_vy - 1
+                else:
+                    p2_vy = p2_vy + 1
+        else:
+            step_ai()
+
+    clamp_paddles()
+
+    if serving == 1 or paused == 1 or winner != 0:
+        return
+
+    bx2 = bx2 + vx2
+    by2 = by2 + vy2
+    bx = bx2 >> 1
+    by = by2 >> 1
+
+    # Top and bottom wall bounce
+    top_lim = ARENA_Y + 3
+    bot_lim = ARENA_Y + ARENA_H - 8
+    if by <= top_lim:
+        by = top_lim
+        by2 = by * 2
+        if vy2 < 0:
+            vy2 = -vy2
+        beep(310, 1)
+    elif by >= bot_lim:
+        by = bot_lim
+        by2 = by * 2
+        if vy2 > 0:
+            vy2 = -vy2
+        beep(310, 1)
+
+    # Left paddle collision
+    if vx2 < 0 and bx <= P1_X + PAD_W and bx >= P1_X - 3:
+        if by + 5 >= p1_y and by <= p1_y + PAD_H:
+            bx2 = (P1_X + PAD_W + 1) * 2
+            reflect_from_paddle(p1_y, 1)
+
+    # Right paddle collision
+    if vx2 > 0 and bx + 5 >= P2_X and bx <= P2_X + PAD_W + 2:
+        if by + 5 >= p2_y and by <= p2_y + PAD_H:
+            bx2 = (P2_X - 6) * 2
+            reflect_from_paddle(p2_y, 0)
+
+    # Scoring checks (clamp ball inside court on match end so border walls stay clean)
+    bx = bx2 >> 1
+    if bx < ARENA_X + 2:
+        s2 = s2 + 1
+        if s2 >= WIN_SCORE:
+            winner = 2
+            serving = 1
+            bx2 = 158 * 2
+            by2 = 96 * 2
+            beep(330, 1)
+            beep(262, 2)
+        else:
+            beep(220, 2)
+            reset_serve(1)
+    elif bx > ARENA_X + ARENA_W - 7:
+        s1 = s1 + 1
+        if s1 >= WIN_SCORE:
+            winner = 1
+            serving = 1
+            bx2 = 158 * 2
+            by2 = 96 * 2
+            beep(523, 1)
+            beep(659, 1)
+            beep(784, 2)
+        else:
+            beep(660, 2)
+            reset_serve(0)
+
+
+def render_frame():
+    vga.fill_rect(0, 0, 320, 200, 3)
+    draw_bevel(4, 4, 312, 192, 7, 0)
+    vga.fill_rect(6, 6, 308, 13, 1)
+    if mode_2p == 1:
+        gtext(10, 9, "LamaPong v5.0 - 2P Versus", 15)
+    else:
+        gtext(10, 9, "LamaPong v5.0 - 1P vs AI", 15)
+
+    vga.fill_rect(250, 7, 62, 11, 1)
+    if sfx_on == 1:
+        gtext(258, 9, "SFX:ON", 14)
+    else:
+        gtext(252, 9, "SFX:OFF", 7)
+
+    # Court background and borders
+    draw_bevel(ARENA_X - 1, ARENA_Y - 1, ARENA_W + 2, ARENA_H + 2, 0, 1)
+    vga.hline(ARENA_X + 1, ARENA_Y + 1, ARENA_W - 2, 15)
+    vga.hline(ARENA_X + 1, ARENA_Y + ARENA_H - 2, ARENA_W - 2, 15)
+
+    # Center net
+    ny = ARENA_Y + 5
+    while ny < ARENA_Y + ARENA_H - 6:
+        vga.fill_rect(159, ny, 2, 5, 8)
+        ny = ny + 9
+
+    # Scoreboard digits (clear background boxes before drawing)
+    vga.fill_rect(120, ARENA_Y + 8, 18, 27, 0)
+    vga.fill_rect(182, ARENA_Y + 8, 18, 27, 0)
+    draw_seg_digit(122, ARENA_Y + 10, s1 % 10, 11)
+    draw_seg_digit(184, ARENA_Y + 10, s2 % 10, 12)
+
+    # Paddles
+    vga.fill_rect(P1_X, p1_y, PAD_W, PAD_H, 11)
+    vga.vline(P1_X, p1_y, PAD_H, 15)
+    vga.fill_rect(P2_X, p2_y, PAD_W, PAD_H, 12)
+    vga.vline(P2_X + PAD_W - 1, p2_y, PAD_H, 15)
+
+    # Ball (hidden under match-winner modal)
+    if winner == 0:
+        bx = bx2 >> 1
+        by = by2 >> 1
+        vga.fill_rect(bx, by, 5, 5, 14)
+        vga.fill_rect(bx + 1, by + 1, 2, 2, 15)
+
+    # Overlay banners
+    if winner != 0:
+        draw_bevel(76, 80, 168, 40, 7, 0)
+        if winner == 1:
+            vga.fill_rect(78, 82, 164, 13, 1)
+            gtext(104, 85, "PLAYER 1 WINS!", 15)
+        elif mode_2p == 1:
+            vga.fill_rect(78, 82, 164, 13, 4)
+            gtext(104, 85, "PLAYER 2 WINS!", 15)
+        else:
+            vga.fill_rect(78, 82, 164, 13, 4)
+            gtext(104, 85, "SMART AI WINS!", 15)
+        gtext(88, 104, "Press [R] or [SPC]", 0)
+    elif paused == 1:
+        draw_bevel(104, 86, 112, 26, 7, 0)
+        gtext(116, 95, "GAME PAUSED", 1)
+    elif serving == 1:
+        draw_bevel(82, 84, 156, 30, 7, 0)
+        gtext(92, 90, "FIRST TO 7 POINTS", 0)
+        gtext(92, 101, "Press [SPACE] Serve", 1)
+
+    # Footer controls bar (x=10..309, inner x=11..308)
+    draw_bevel(10, 176, 300, 15, 15, 1)
+    vga.fill_rect(12, 178, 296, 11, 15)
+    if mode_2p == 1:
+        gtext(14, 180, "W/S:P1 Up/Dn:P2 M:1P P:Pau R:Rst ESC", 0)
+    else:
+        gtext(14, 180, "W/S/Mouse:P1 M:2P B:SFX P:Pau ESC", 0)
+
+    vga.vsync()
+    vga.flip()
+
+
+def main():
+    global p1_y, p1_vy, p2_vy, mode_2p, paused, sfx_on, rng_seed
+    rng_seed = (kticks() ^ 0x5A39) & 0x7FFF
+    vga.init(0x13)
+    vga.use_buffer()
+    mouse.init()
+    reset_match()
+    render_frame()
+
+    prev_my = mouse.y()
+    prev_lb = mouse.click()
+    last_tick = kticks()
+    running = 1
+
+    while running == 1:
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            sc = (k >> 8) & 0xFF
+            if ka == 27 or sc == 1:
+                running = 0
+            elif ka == 112 or ka == 80:
+                if winner == 0:
+                    paused = 1 - paused
+                    beep(700, 1)
+            elif ka == 114 or ka == 82 or ka == 110 or ka == 78:
+                reset_match()
+                beep(523, 1)
+            elif ka == 109 or ka == 77 or ka == 9:
+                mode_2p = 1 - mode_2p
+                reset_match()
+                beep(660, 1)
+            elif ka == 98 or ka == 66:
+                sfx_on = 1 - sfx_on
+                if sfx_on == 1:
+                    beep(880, 1)
+            elif ka == 32:
+                if winner != 0:
+                    reset_match()
+                if serving == 1:
+                    reset_serve(1)
+                    beep(523, 1)
+            elif ka == 119 or ka == 87:
+                p1_vy = -6
+                if serving == 1 and winner == 0 and paused == 0:
+                    reset_serve(1)
+            elif ka == 115 or ka == 83:
+                p1_vy = 6
+                if serving == 1 and winner == 0 and paused == 0:
+                    reset_serve(1)
+            elif sc == 72:
+                if mode_2p == 1:
+                    p2_vy = -6
+                else:
+                    p1_vy = -6
+                if serving == 1 and winner == 0 and paused == 0:
+                    reset_serve(1)
+            elif sc == 80:
+                if mode_2p == 1:
+                    p2_vy = 6
+                else:
+                    p1_vy = 6
+                if serving == 1 and winner == 0 and paused == 0:
+                    reset_serve(1)
+
+        my = mouse.y()
+        lb = mouse.click()
+        if mode_2p == 0:
+            if my != prev_my and paused == 0 and winner == 0:
+                p1_y = my - (PAD_H // 2)
+                p1_vy = 0
+                clamp_paddles()
+            if lb == 1 and prev_lb == 0:
+                if winner != 0:
+                    reset_match()
+                if serving == 1 and paused == 0:
+                    reset_serve(1)
+                    beep(523, 1)
+        prev_my = my
+        prev_lb = lb
+
+        now_tick = kticks()
+        if now_tick != last_tick:
+            last_tick = now_tick
+            if running == 1:
+                step_physics()
+                render_frame()
+        else:
+            cpu.idle()
+
+    silence_speaker()
+    mouse.shutdown()
+    vga.reset()
+
+
+main()

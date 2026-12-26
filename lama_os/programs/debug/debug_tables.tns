@@ -1,0 +1,494 @@
+# ==============================================================================
+# LamaOS v5.0 LamaDbg - Table-Driven 16-bit 8086 Disassembler & Hex Parsers
+# (debug_tables.tns)
+# ==============================================================================
+import cpu
+import mem
+
+HEX_DIGS = "0123456789ABCDEF"
+
+REG8_TAB = ("al", "cl", "dl", "bl", "ah", "ch", "dh", "bh")
+REG16_TAB = ("ax", "cx", "dx", "bx", "sp", "bp", "si", "di")
+SREG_TAB = ("es", "cs", "ss", "ds")
+ALU_TAB = ("add", "or", "adc", "sbb", "and", "sub", "xor", "cmp")
+JCC_TAB = (
+    "jo", "jno", "jb", "jae", "je", "jne", "jbe", "ja",
+    "js", "jns", "jp", "jnp", "jl", "jge", "jle", "jg",
+)
+SHF_TAB = ("rol", "ror", "rcl", "rcr", "shl", "shr", "sal", "sar")
+GRP3_TAB = ("test", "test", "not", "neg", "mul", "imul", "div", "idiv")
+EA_TAB = ("bx+si", "bx+di", "bp+si", "bp+di", "si", "di", "bp", "bx")
+
+g_inst_len = 1
+g_inst_hex = ""
+g_ea_len = 1
+g_goto_seg = 0
+g_goto_off = 0
+
+
+def get_inst_len() -> int:
+    return g_inst_len
+
+
+def get_inst_hex() -> str:
+    return g_inst_hex
+
+
+def get_goto_seg() -> int:
+    return g_goto_seg
+
+
+def get_goto_off() -> int:
+    return g_goto_off
+
+
+def hex2(val: int) -> str:
+    v = val & 255
+    return HEX_DIGS[cpu.shr(v, 4) & 15] + HEX_DIGS[v & 15]
+
+
+def hex4(val: int) -> str:
+    v = val & 65535
+    return hex2(cpu.shr(v, 8)) + hex2(v & 255)
+
+
+def hex_nibble(ch: int) -> int:
+    if 48 <= ch <= 57:
+        return ch - 48
+    if 65 <= ch <= 70:
+        return ch - 55
+    if 97 <= ch <= 102:
+        return ch - 87
+    return -1
+
+
+def parse_hex_word(s: str) -> int:
+    n = len(s)
+    i = 0
+    if n >= 2 and ord(s[0]) == 48 and (ord(s[1]) == 120 or ord(s[1]) == 88):
+        i = 2
+    if i >= n:
+        return -1
+    val = 0
+    while i < n:
+        d = hex_nibble(ord(s[i]))
+        if d < 0:
+            return -1
+        val = (cpu.shl(val, 4) | d) & 65535
+        i = i + 1
+    return val
+
+
+def parse_seg_off_str(inp: str, def_seg: int) -> int:
+    global g_goto_seg, g_goto_off
+    if len(inp) == 0:
+        return 0
+    col = inp.find(":")
+    if col >= 0:
+        sv = parse_hex_word(inp[:col])
+        ov = parse_hex_word(inp[col + 1:])
+        if sv < 0 or ov < 0:
+            return 0
+        g_goto_seg = sv
+        g_goto_off = ov
+        return 1
+    ov_only = parse_hex_word(inp)
+    if ov_only < 0:
+        return 0
+    g_goto_seg = def_seg
+    g_goto_off = ov_only
+    return 1
+
+
+def sign_ext8(b: int) -> int:
+    v = b & 255
+    if v >= 128:
+        return v - 256
+    return v
+
+
+def build_hex_bytes(seg: int, start_off: int, count: int) -> str:
+    lim = count
+    if lim > 6:
+        lim = 6
+    out = ""
+    i = 0
+    while i < lim:
+        b = mem.read8(seg, (start_off + i) & 65535)
+        out = out + hex2(b)
+        i = i + 1
+    return out
+
+
+def decode_modrm_ea(seg: int, mrm_off: int, is_w: int, seg_pfx: str) -> str:
+    global g_ea_len
+    mrm = mem.read8(seg, mrm_off & 65535)
+    mod = cpu.shr(mrm, 6) & 3
+    rm = mrm & 7
+
+    if mod == 3:
+        g_ea_len = 1
+        if is_w == 1:
+            return REG16_TAB[rm]
+        return REG8_TAB[rm]
+
+    if mod == 0 and rm == 6:
+        d16 = mem.read16(seg, (mrm_off + 1) & 65535)
+        g_ea_len = 3
+        return "[" + seg_pfx + "0x" + hex4(d16) + "]"
+
+    base_s = EA_TAB[rm]
+    if mod == 0:
+        g_ea_len = 1
+        return "[" + seg_pfx + base_s + "]"
+
+    if mod == 1:
+        d8 = mem.read8(seg, (mrm_off + 1) & 65535)
+        g_ea_len = 2
+        if d8 == 0:
+            return "[" + seg_pfx + base_s + "]"
+        if d8 >= 128:
+            return "[" + seg_pfx + base_s + "-0x" + hex2((256 - d8) & 255) + "]"
+        return "[" + seg_pfx + base_s + "+0x" + hex2(d8) + "]"
+
+    dw = mem.read16(seg, (mrm_off + 1) & 65535)
+    g_ea_len = 3
+    return "[" + seg_pfx + base_s + "+0x" + hex4(dw) + "]"
+
+
+def reg_name_by_size(reg_idx: int, is_w: int) -> str:
+    if is_w == 1:
+        return REG16_TAB[reg_idx & 7]
+    return REG8_TAB[reg_idx & 7]
+
+
+def finish_disasm(seg: int, base_off: int, total_len: int, text: str) -> str:
+    global g_inst_len, g_inst_hex
+    g_inst_len = total_len
+    g_inst_hex = build_hex_bytes(seg, base_off, total_len)
+    return text
+
+
+def disasm_at(seg: int, off: int) -> str:
+    cur = off & 65535
+    plen = 0
+    seg_pfx = ""
+    rep_pfx = ""
+
+    # Optional segment override / REP prefix
+    b0 = mem.read8(seg, cur)
+    if b0 == 0x26:
+        seg_pfx = "es:"
+        plen = 1
+    elif b0 == 0x2E:
+        seg_pfx = "cs:"
+        plen = 1
+    elif b0 == 0x36:
+        seg_pfx = "ss:"
+        plen = 1
+    elif b0 == 0x3E:
+        seg_pfx = "ds:"
+        plen = 1
+    elif b0 == 0xF2:
+        rep_pfx = "repne "
+        plen = 1
+    elif b0 == 0xF3:
+        rep_pfx = "rep "
+        plen = 1
+
+    op_off = (cur + plen) & 65535
+    op = mem.read8(seg, op_off)
+    b1 = mem.read8(seg, (op_off + 1) & 65535)
+
+    # Single-byte fixed instructions
+    if op == 0x90:
+        return finish_disasm(seg, cur, plen + 1, "nop")
+    if op == 0xC3:
+        return finish_disasm(seg, cur, plen + 1, "ret")
+    if op == 0xCB:
+        return finish_disasm(seg, cur, plen + 1, "retf")
+    if op == 0xCF:
+        return finish_disasm(seg, cur, plen + 1, "iret")
+    if op == 0xFA:
+        return finish_disasm(seg, cur, plen + 1, "cli")
+    if op == 0xFB:
+        return finish_disasm(seg, cur, plen + 1, "sti")
+    if op == 0xFC:
+        return finish_disasm(seg, cur, plen + 1, "cld")
+    if op == 0xFD:
+        return finish_disasm(seg, cur, plen + 1, "std")
+    if op == 0xF4:
+        return finish_disasm(seg, cur, plen + 1, "hlt")
+    if op == 0xF8:
+        return finish_disasm(seg, cur, plen + 1, "clc")
+    if op == 0xF9:
+        return finish_disasm(seg, cur, plen + 1, "stc")
+    if op == 0x60:
+        return finish_disasm(seg, cur, plen + 1, "pusha")
+    if op == 0x61:
+        return finish_disasm(seg, cur, plen + 1, "popa")
+    if op == 0x9C:
+        return finish_disasm(seg, cur, plen + 1, "pushf")
+    if op == 0x9D:
+        return finish_disasm(seg, cur, plen + 1, "popf")
+    if op == 0x98:
+        return finish_disasm(seg, cur, plen + 1, "cbw")
+    if op == 0x99:
+        return finish_disasm(seg, cur, plen + 1, "cwd")
+    if op == 0xCC:
+        return finish_disasm(seg, cur, plen + 1, "int3")
+
+    # String operations (with optional rep/repne prefix)
+    if op == 0xA4:
+        return finish_disasm(seg, cur, plen + 1, rep_pfx + "movsb")
+    if op == 0xA5:
+        return finish_disasm(seg, cur, plen + 1, rep_pfx + "movsw")
+    if op == 0xA6:
+        return finish_disasm(seg, cur, plen + 1, rep_pfx + "cmpsb")
+    if op == 0xA7:
+        return finish_disasm(seg, cur, plen + 1, rep_pfx + "cmpsw")
+    if op == 0xAA:
+        return finish_disasm(seg, cur, plen + 1, rep_pfx + "stosb")
+    if op == 0xAB:
+        return finish_disasm(seg, cur, plen + 1, rep_pfx + "stosw")
+    if op == 0xAC:
+        return finish_disasm(seg, cur, plen + 1, rep_pfx + "lodsb")
+    if op == 0xAD:
+        return finish_disasm(seg, cur, plen + 1, rep_pfx + "lodsw")
+    if op == 0xAE:
+        return finish_disasm(seg, cur, plen + 1, rep_pfx + "scasb")
+    if op == 0xAF:
+        return finish_disasm(seg, cur, plen + 1, rep_pfx + "scasw")
+
+    # Segment push/pop
+    if op == 0x06 or op == 0x0E or op == 0x16 or op == 0x1E:
+        return finish_disasm(seg, cur, plen + 1, "push " + SREG_TAB[cpu.shr(op, 3) & 3])
+    if op == 0x07 or op == 0x17 or op == 0x1F:
+        return finish_disasm(seg, cur, plen + 1, "pop " + SREG_TAB[cpu.shr(op, 3) & 3])
+
+    # Register inc / dec / push / pop / xchg
+    if 0x40 <= op <= 0x47:
+        return finish_disasm(seg, cur, plen + 1, "inc " + REG16_TAB[op & 7])
+    if 0x48 <= op <= 0x4F:
+        return finish_disasm(seg, cur, plen + 1, "dec " + REG16_TAB[op & 7])
+    if 0x50 <= op <= 0x57:
+        return finish_disasm(seg, cur, plen + 1, "push " + REG16_TAB[op & 7])
+    if 0x58 <= op <= 0x5F:
+        return finish_disasm(seg, cur, plen + 1, "pop " + REG16_TAB[op & 7])
+    if 0x91 <= op <= 0x97:
+        return finish_disasm(seg, cur, plen + 1, "xchg ax," + REG16_TAB[op & 7])
+
+    # Push immediate
+    if op == 0x68:
+        iw68 = mem.read16(seg, (op_off + 1) & 65535)
+        return finish_disasm(seg, cur, plen + 3, "push 0x" + hex4(iw68))
+    if op == 0x6A:
+        return finish_disasm(seg, cur, plen + 2, "push 0x" + hex2(b1))
+
+    # Immediate reg moves B0..BF
+    if 0xB0 <= op <= 0xB7:
+        return finish_disasm(seg, cur, plen + 2, "mov " + REG8_TAB[op & 7] + ",0x" + hex2(b1))
+    if 0xB8 <= op <= 0xBF:
+        iw = mem.read16(seg, (op_off + 1) & 65535)
+        return finish_disasm(seg, cur, plen + 3, "mov " + REG16_TAB[op & 7] + ",0x" + hex4(iw))
+
+    # Direct accumulator moves A0..A3
+    if 0xA0 <= op <= 0xA3:
+        maddr = "0x" + hex4(mem.read16(seg, (op_off + 1) & 65535))
+        mref = "[" + seg_pfx + maddr + "]"
+        if op == 0xA0:
+            return finish_disasm(seg, cur, plen + 3, "mov al," + mref)
+        if op == 0xA1:
+            return finish_disasm(seg, cur, plen + 3, "mov ax," + mref)
+        if op == 0xA2:
+            return finish_disasm(seg, cur, plen + 3, "mov " + mref + ",al")
+        return finish_disasm(seg, cur, plen + 3, "mov " + mref + ",ax")
+
+    # Short Jcc 70..7F
+    if 0x70 <= op <= 0x7F:
+        tgt_j = (op_off + 2 + sign_ext8(b1)) & 65535
+        return finish_disasm(seg, cur, plen + 2, JCC_TAB[op & 15] + " 0x" + hex4(tgt_j))
+
+    # Near Jcc 0F 80..8F
+    if op == 0x0F and 0x80 <= b1 <= 0x8F:
+        rel_n = mem.read16(seg, (op_off + 2) & 65535)
+        tgt_n = (op_off + 4 + rel_n) & 65535
+        return finish_disasm(seg, cur, plen + 4, JCC_TAB[b1 & 15] + " near 0x" + hex4(tgt_n))
+
+    # Loop / jcxz E0..E3
+    if 0xE0 <= op <= 0xE3:
+        tgt_l = (op_off + 2 + sign_ext8(b1)) & 65535
+        lnm = "loopne"
+        if op == 0xE1:
+            lnm = "loope"
+        elif op == 0xE2:
+            lnm = "loop"
+        elif op == 0xE3:
+            lnm = "jcxz"
+        return finish_disasm(seg, cur, plen + 2, lnm + " 0x" + hex4(tgt_l))
+
+    # JMP / CALL / INT / RET imm
+    if op == 0xEB:
+        tgt_s = (op_off + 2 + sign_ext8(b1)) & 65535
+        return finish_disasm(seg, cur, plen + 2, "jmp short 0x" + hex4(tgt_s))
+    if op == 0xE9:
+        tgt_e9 = (op_off + 3 + mem.read16(seg, (op_off + 1) & 65535)) & 65535
+        return finish_disasm(seg, cur, plen + 3, "jmp 0x" + hex4(tgt_e9))
+    if op == 0xE8:
+        tgt_e8 = (op_off + 3 + mem.read16(seg, (op_off + 1) & 65535)) & 65535
+        return finish_disasm(seg, cur, plen + 3, "call 0x" + hex4(tgt_e8))
+    if op == 0xEA or op == 0x9A:
+        foff = mem.read16(seg, (op_off + 1) & 65535)
+        fseg = mem.read16(seg, (op_off + 3) & 65535)
+        fmn = "jmp "
+        if op == 0x9A:
+            fmn = "call "
+        return finish_disasm(seg, cur, plen + 5, fmn + hex4(fseg) + ":" + hex4(foff))
+    if op == 0xCD:
+        return finish_disasm(seg, cur, plen + 2, "int 0x" + hex2(b1))
+    if op == 0xC2:
+        return finish_disasm(seg, cur, plen + 3, "ret 0x" + hex4(mem.read16(seg, (op_off + 1) & 65535)))
+    if op == 0xCA:
+        return finish_disasm(seg, cur, plen + 3, "retf 0x" + hex4(mem.read16(seg, (op_off + 1) & 65535)))
+
+    # IN / OUT
+    if op == 0xE4:
+        return finish_disasm(seg, cur, plen + 2, "in al,0x" + hex2(b1))
+    if op == 0xE5:
+        return finish_disasm(seg, cur, plen + 2, "in ax,0x" + hex2(b1))
+    if op == 0xE6:
+        return finish_disasm(seg, cur, plen + 2, "out 0x" + hex2(b1) + ",al")
+    if op == 0xE7:
+        return finish_disasm(seg, cur, plen + 2, "out 0x" + hex2(b1) + ",ax")
+    if op == 0xEC:
+        return finish_disasm(seg, cur, plen + 1, "in al,dx")
+    if op == 0xED:
+        return finish_disasm(seg, cur, plen + 1, "in ax,dx")
+    if op == 0xEE:
+        return finish_disasm(seg, cur, plen + 1, "out dx,al")
+    if op == 0xEF:
+        return finish_disasm(seg, cur, plen + 1, "out dx,ax")
+
+    # Standard ALU opcodes 0x00..0x3D
+    if op < 0x40 and (op & 7) <= 5:
+        a_op = ALU_TAB[cpu.shr(op, 3) & 7]
+        sub = op & 7
+        if sub == 4:
+            return finish_disasm(seg, cur, plen + 2, a_op + " al,0x" + hex2(b1))
+        if sub == 5:
+            return finish_disasm(seg, cur, plen + 3, a_op + " ax,0x" + hex4(mem.read16(seg, (op_off + 1) & 65535)))
+        is_w = sub & 1
+        ea_a = decode_modrm_ea(seg, op_off + 1, is_w, seg_pfx)
+        rn_a = reg_name_by_size(cpu.shr(b1, 3) & 7, is_w)
+        if (sub & 2) == 0:
+            return finish_disasm(seg, cur, plen + 1 + g_ea_len, a_op + " " + ea_a + "," + rn_a)
+        return finish_disasm(seg, cur, plen + 1 + g_ea_len, a_op + " " + rn_a + "," + ea_a)
+
+    # TEST
+    if op == 0xA8:
+        return finish_disasm(seg, cur, plen + 2, "test al,0x" + hex2(b1))
+    if op == 0xA9:
+        return finish_disasm(seg, cur, plen + 3, "test ax,0x" + hex4(mem.read16(seg, (op_off + 1) & 65535)))
+    if op == 0x84 or op == 0x85:
+        tw = op & 1
+        ea_t = decode_modrm_ea(seg, op_off + 1, tw, seg_pfx)
+        rn_t = reg_name_by_size(cpu.shr(b1, 3) & 7, tw)
+        return finish_disasm(seg, cur, plen + 1 + g_ea_len, "test " + ea_t + "," + rn_t)
+
+    # MOV ModR/M 88..8B, Sreg 8C/8E, LEA 8D, XCHG 86/87, POP r/m 8F
+    if 0x88 <= op <= 0x8B:
+        mw = op & 1
+        ea_m = decode_modrm_ea(seg, op_off + 1, mw, seg_pfx)
+        rn_m = reg_name_by_size(cpu.shr(b1, 3) & 7, mw)
+        if (op & 2) == 0:
+            return finish_disasm(seg, cur, plen + 1 + g_ea_len, "mov " + ea_m + "," + rn_m)
+        return finish_disasm(seg, cur, plen + 1 + g_ea_len, "mov " + rn_m + "," + ea_m)
+
+    if op == 0x8C or op == 0x8E:
+        ea_s = decode_modrm_ea(seg, op_off + 1, 1, seg_pfx)
+        sr_n = SREG_TAB[cpu.shr(b1, 3) & 3]
+        if op == 0x8C:
+            return finish_disasm(seg, cur, plen + 1 + g_ea_len, "mov " + ea_s + "," + sr_n)
+        return finish_disasm(seg, cur, plen + 1 + g_ea_len, "mov " + sr_n + "," + ea_s)
+
+    if op == 0x8D:
+        ea_l = decode_modrm_ea(seg, op_off + 1, 1, seg_pfx)
+        return finish_disasm(seg, cur, plen + 1 + g_ea_len, "lea " + REG16_TAB[cpu.shr(b1, 3) & 7] + "," + ea_l)
+
+    if op == 0x86 or op == 0x87:
+        xw = op & 1
+        ea_x = decode_modrm_ea(seg, op_off + 1, xw, seg_pfx)
+        rn_x = reg_name_by_size(cpu.shr(b1, 3) & 7, xw)
+        return finish_disasm(seg, cur, plen + 1 + g_ea_len, "xchg " + ea_x + "," + rn_x)
+
+    if op == 0x8F and (cpu.shr(b1, 3) & 7) == 0:
+        ea_p = decode_modrm_ea(seg, op_off + 1, 1, seg_pfx)
+        return finish_disasm(seg, cur, plen + 1 + g_ea_len, "pop " + ea_p)
+
+    # Immediate MOV r/m C6 / C7
+    if op == 0xC6 or op == 0xC7:
+        cw = op & 1
+        ea_c = decode_modrm_ea(seg, op_off + 1, cw, seg_pfx)
+        imm_off = (op_off + 1 + g_ea_len) & 65535
+        if cw == 0:
+            ib = mem.read8(seg, imm_off)
+            return finish_disasm(seg, cur, plen + 2 + g_ea_len, "mov byte " + ea_c + ",0x" + hex2(ib))
+        iw_c = mem.read16(seg, imm_off)
+        return finish_disasm(seg, cur, plen + 3 + g_ea_len, "mov word " + ea_c + ",0x" + hex4(iw_c))
+
+    # Immediate ALU group 80 / 81 / 83
+    if op == 0x80 or op == 0x81 or op == 0x83:
+        gw = 1
+        if op == 0x80:
+            gw = 0
+        ea_g = decode_modrm_ea(seg, op_off + 1, gw, seg_pfx)
+        gnm = ALU_TAB[cpu.shr(b1, 3) & 7]
+        im_off = (op_off + 1 + g_ea_len) & 65535
+        if op == 0x81:
+            iw81 = mem.read16(seg, im_off)
+            return finish_disasm(seg, cur, plen + 3 + g_ea_len, gnm + " " + ea_g + ",0x" + hex4(iw81))
+        ib80 = mem.read8(seg, im_off)
+        return finish_disasm(seg, cur, plen + 2 + g_ea_len, gnm + " " + ea_g + ",0x" + hex2(ib80))
+
+    # Shifts D0..D3 and C0..C1
+    if (0xD0 <= op <= 0xD3) or op == 0xC0 or op == 0xC1:
+        sw = op & 1
+        ea_sh = decode_modrm_ea(seg, op_off + 1, sw, seg_pfx)
+        snm = SHF_TAB[cpu.shr(b1, 3) & 7]
+        if op == 0xC0 or op == 0xC1:
+            scnt = mem.read8(seg, (op_off + 1 + g_ea_len) & 65535)
+            return finish_disasm(seg, cur, plen + 2 + g_ea_len, snm + " " + ea_sh + ",0x" + hex2(scnt))
+        if (op & 2) == 0:
+            return finish_disasm(seg, cur, plen + 1 + g_ea_len, snm + " " + ea_sh + ",1")
+        return finish_disasm(seg, cur, plen + 1 + g_ea_len, snm + " " + ea_sh + ",cl")
+
+    # Group 3 unary / mul / div / test imm F6 / F7
+    if op == 0xF6 or op == 0xF7:
+        uw = op & 1
+        ea_u = decode_modrm_ea(seg, op_off + 1, uw, seg_pfx)
+        g3 = cpu.shr(b1, 3) & 7
+        u_nm = GRP3_TAB[g3]
+        if g3 == 0 or g3 == 1:
+            ti_off = (op_off + 1 + g_ea_len) & 65535
+            if uw == 0:
+                return finish_disasm(seg, cur, plen + 2 + g_ea_len, "test " + ea_u + ",0x" + hex2(mem.read8(seg, ti_off)))
+            return finish_disasm(seg, cur, plen + 3 + g_ea_len, "test " + ea_u + ",0x" + hex4(mem.read16(seg, ti_off)))
+        return finish_disasm(seg, cur, plen + 1 + g_ea_len, u_nm + " " + ea_u)
+
+    # Group 4/5 FE / FF (inc, dec, call, jmp, push)
+    if op == 0xFE or op == 0xFF:
+        fw = op & 1
+        ea_f = decode_modrm_ea(seg, op_off + 1, fw, seg_pfx)
+        g5 = cpu.shr(b1, 3) & 7
+        if g5 == 0:
+            return finish_disasm(seg, cur, plen + 1 + g_ea_len, "inc " + ea_f)
+        if g5 == 1:
+            return finish_disasm(seg, cur, plen + 1 + g_ea_len, "dec " + ea_f)
+        if op == 0xFF and g5 == 2:
+            return finish_disasm(seg, cur, plen + 1 + g_ea_len, "call " + ea_f)
+        if op == 0xFF and g5 == 4:
+            return finish_disasm(seg, cur, plen + 1 + g_ea_len, "jmp " + ea_f)
+        if op == 0xFF and g5 == 6:
+            return finish_disasm(seg, cur, plen + 1 + g_ea_len, "push " + ea_f)
+
+    return finish_disasm(seg, cur, 1, "db 0x" + hex2(b0))

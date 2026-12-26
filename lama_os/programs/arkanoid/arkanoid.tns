@@ -1,0 +1,506 @@
+# ==============================================================================
+# LamaOS v5.0 - LamaArkanoid (Multi-Hit Bricks, Multi-Level, Mouse+Key, PIT)
+# ==============================================================================
+import vga
+import keyb
+import mouse
+import cpu
+import mem
+import irq
+from api.sys_api import kticks
+
+BRK_COLS = 10
+BRK_ROWS = 6
+BRK_TOTAL = 60
+BRK_W = 28
+BRK_H = 8
+BRK_GAP_X = 29
+BRK_GAP_Y = 10
+
+ARENA_X = 10
+ARENA_Y = 36
+ARENA_W = 300
+ARENA_H = 140
+BRK_START_X = 15
+BRK_START_Y = 44
+
+bricks_buf = mem.buffer(60)
+
+pad_x = 136
+pad_y = 164
+pad_w = 48
+pad_h = 5
+pad_vx = 0
+
+bx2 = 316
+by2 = 316
+vx2 = 5
+vy2 = -6
+
+score = 0
+high_score = 0
+lives = 3
+level = 1
+bricks_left = 0
+ball_active = 0
+paused = 0
+game_over = 0
+
+
+def beep(freq: int, dur: int):
+    irq.syscall(27, freq, dur, 0)
+
+
+def silence_speaker():
+    cpu.outb(0x61, cpu.inb(0x61) & 0xFC)
+
+
+def gtext(x: int, y: int, s: str, c: int):
+    vga.draw_text(x, y, s, c)
+
+
+def draw_bevel(x: int, y: int, w: int, h: int, bg: int, sunken: int):
+    hi = 15
+    lo = 8
+    if sunken == 1:
+        hi = 8
+        lo = 15
+    vga.fill_rect(x, y, w, h, bg)
+    vga.hline(x, y, w, hi)
+    vga.vline(x, y, h, hi)
+    vga.hline(x, y + h - 1, w, lo)
+    vga.vline(x + w - 1, y, h, lo)
+
+
+def reset_ball():
+    global bx2, by2, vx2, vy2, ball_active
+    ball_active = 0
+    bx2 = (pad_x + (pad_w // 2) - 2) * 2
+    by2 = (pad_y - 5) * 2
+    spd_y = 6 + (level // 2)
+    if spd_y > 9:
+        spd_y = 9
+    vx2 = 5
+    vy2 = -spd_y
+
+
+def setup_level(lvl: int):
+    global bricks_left, pad_w
+    ds = cpu.ds()
+    bricks_left = 0
+
+    pw = 50 - (lvl - 1) * 4
+    if pw < 34:
+        pw = 34
+    pad_w = pw
+
+    pat = (lvl - 1) % 3
+    r = 0
+    while r < BRK_ROWS:
+        c = 0
+        while c < BRK_COLS:
+            hp = 1
+            if pat == 0:
+                # Level 1 style: Silver armor top row + rainbow rows
+                if r == 0:
+                    hp = 2
+            elif pat == 1:
+                # Level 2 style: Gold top fortress + checkerboard silver armor
+                if r == 0:
+                    hp = 3
+                elif r <= 2 and ((r + c) & 1) == 0:
+                    hp = 2
+            else:
+                # Level 3 style: Gold core & columns + silver barriers
+                if r == 0 or c == 0 or c == BRK_COLS - 1:
+                    hp = 3
+                elif r == 2 or r == 3:
+                    if c >= 3 and c <= 6:
+                        hp = 3
+                    else:
+                        hp = 2
+            mem.write8(ds, bricks_buf + r * BRK_COLS + c, hp)
+            if hp > 0:
+                bricks_left = bricks_left + 1
+            c = c + 1
+        r = r + 1
+    reset_ball()
+
+
+def reset_game():
+    global score, lives, level, paused, game_over, pad_x, pad_vx
+    score = 0
+    lives = 3
+    level = 1
+    paused = 0
+    game_over = 0
+    pad_x = 136
+    pad_vx = 0
+    setup_level(1)
+
+
+def row_base_color(r: int) -> int:
+    if r == 0:
+        return 12
+    if r == 1:
+        return 6
+    if r == 2:
+        return 14
+    if r == 3:
+        return 10
+    if r == 4:
+        return 11
+    return 13
+
+
+def clamp_paddle():
+    global pad_x, bx2
+    min_x = ARENA_X + 3
+    max_x = ARENA_X + ARENA_W - pad_w - 3
+    if pad_x < min_x:
+        pad_x = min_x
+    elif pad_x > max_x:
+        pad_x = max_x
+    if ball_active == 0:
+        bx2 = (pad_x + (pad_w // 2) - 2) * 2
+
+
+def step_physics():
+    global pad_x, pad_vx, bx2, by2, vx2, vy2
+    global score, high_score, lives, level, bricks_left, ball_active, game_over
+
+    if paused == 1 or game_over == 1:
+        return
+
+    if pad_vx != 0:
+        pad_x = pad_x + pad_vx
+        if pad_vx > 0:
+            pad_vx = pad_vx - 1
+        else:
+            pad_vx = pad_vx + 1
+        clamp_paddle()
+
+    if ball_active == 0:
+        return
+
+    prev_bx = bx2 >> 1
+    prev_by = by2 >> 1
+    bx2 = bx2 + vx2
+    by2 = by2 + vy2
+    bx = bx2 >> 1
+    by = by2 >> 1
+
+    # Arena wall reflections
+    left_lim = ARENA_X + 2
+    right_lim = ARENA_X + ARENA_W - 6
+    top_lim = ARENA_Y + 2
+    if bx <= left_lim:
+        bx = left_lim
+        bx2 = bx * 2
+        if vx2 < 0:
+            vx2 = -vx2
+        beep(360, 1)
+    elif bx >= right_lim:
+        bx = right_lim
+        bx2 = bx * 2
+        if vx2 > 0:
+            vx2 = -vx2
+        beep(360, 1)
+
+    if by <= top_lim:
+        by = top_lim
+        by2 = by * 2
+        if vy2 < 0:
+            vy2 = -vy2
+        beep(360, 1)
+
+    # Paddle angle bounce
+    if vy2 > 0 and by + 4 >= pad_y and by <= pad_y + pad_h + 2:
+        if bx + 4 >= pad_x and bx <= pad_x + pad_w:
+            by = pad_y - 4
+            by2 = by * 2
+            spd_y = 6 + (level // 2)
+            if spd_y > 9:
+                spd_y = 9
+            vy2 = -spd_y
+
+            offset = (bx + 2) - (pad_x + (pad_w // 2))
+            if offset <= -14:
+                vx2 = -8
+            elif offset <= -7:
+                vx2 = -5
+            elif offset < -2:
+                vx2 = -3
+            elif offset <= 2:
+                if vx2 < 0:
+                    vx2 = -2
+                else:
+                    vx2 = 2
+            elif offset < 8:
+                vx2 = 3
+            elif offset < 15:
+                vx2 = 5
+            else:
+                vx2 = 8
+            beep(520, 1)
+
+    # Multi-hit brick collisions
+    if by + 4 >= BRK_START_Y and by <= BRK_START_Y + BRK_ROWS * BRK_GAP_Y:
+        ds = cpu.ds()
+        hit_done = 0
+        r = 0
+        while r < BRK_ROWS and hit_done == 0:
+            bky = BRK_START_Y + r * BRK_GAP_Y
+            if by + 4 >= bky and by <= bky + BRK_H:
+                c = 0
+                while c < BRK_COLS and hit_done == 0:
+                    bkx = BRK_START_X + c * BRK_GAP_X
+                    if bx + 4 >= bkx and bx <= bkx + BRK_W:
+                        idx = r * BRK_COLS + c
+                        hp = mem.read8(ds, bricks_buf + idx)
+                        if hp > 0:
+                            hit_done = 1
+                            hp = hp - 1
+                            mem.write8(ds, bricks_buf + idx, hp)
+
+                            # Determine side vs top/bottom bounce from previous ball position
+                            if prev_by + 4 <= bky or prev_by >= bky + BRK_H:
+                                vy2 = -vy2
+                            elif prev_bx + 4 <= bkx or prev_bx >= bkx + BRK_W:
+                                vx2 = -vx2
+                            else:
+                                vy2 = -vy2
+
+                            if hp == 0:
+                                bricks_left = bricks_left - 1
+                                score = score + (6 - r) * 10 * level
+                                beep(780, 1)
+                            else:
+                                score = score + 15
+                                beep(440, 1)
+
+                            if score > high_score:
+                                high_score = score
+
+                            if bricks_left <= 0:
+                                score = score + 500 * level
+                                if score > high_score:
+                                    high_score = score
+                                level = level + 1
+                                beep(587, 1)
+                                beep(784, 1)
+                                beep(1047, 2)
+                                setup_level(level)
+                                return
+                    c = c + 1
+            r = r + 1
+
+    # Bottom drain check (clamp ball on game over so arena border stays clean)
+    if by >= ARENA_Y + ARENA_H - 5:
+        lives = lives - 1
+        if lives <= 0:
+            lives = 0
+            game_over = 1
+            ball_active = 0
+            by2 = (pad_y - 5) * 2
+            beep(262, 1)
+            beep(196, 3)
+        else:
+            beep(220, 2)
+            reset_ball()
+
+
+def render_frame():
+    ds = cpu.ds()
+    vga.fill_rect(0, 0, 320, 200, 3)
+    draw_bevel(4, 4, 312, 192, 7, 0)
+    vga.fill_rect(6, 6, 308, 12, 4)
+    gtext(10, 8, "LamaArkanoid v5.0 - Multi-Stage", 15)
+    draw_bevel(302, 7, 10, 10, 12, 0)
+    gtext(303, 8, "X", 15)
+
+    # Top HUD strip (explicit background clear before text)
+    draw_bevel(10, 20, 300, 14, 15, 1)
+    vga.fill_rect(12, 22, 296, 10, 15)
+    gtext(14, 23, "SC:" + str(score), 1)
+    gtext(94, 23, "HI:" + str(high_score), 4)
+    gtext(174, 23, "LV:" + str(level), 2)
+    gtext(230, 23, "LIVES:" + str(lives), 5)
+
+    # Arena box
+    draw_bevel(ARENA_X, ARENA_Y, ARENA_W, ARENA_H, 0, 1)
+
+    # Bricks
+    r = 0
+    while r < BRK_ROWS:
+        bky = BRK_START_Y + r * BRK_GAP_Y
+        c = 0
+        while c < BRK_COLS:
+            hp = mem.read8(ds, bricks_buf + r * BRK_COLS + c)
+            if hp > 0:
+                bkx = BRK_START_X + c * BRK_GAP_X
+                if hp >= 3:
+                    # 3-hit Gold Fortress brick
+                    vga.fill_rect(bkx, bky, BRK_W, BRK_H, 14)
+                    vga.rect(bkx, bky, BRK_W, BRK_H, 15)
+                    vga.hline(bkx + 2, bky + 4, BRK_W - 4, 6)
+                elif hp == 2:
+                    # 2-hit Silver Armor brick
+                    vga.fill_rect(bkx, bky, BRK_W, BRK_H, 7)
+                    vga.rect(bkx, bky, BRK_W, BRK_H, 15)
+                    vga.hline(bkx + 2, bky + 2, BRK_W - 4, 15)
+                else:
+                    bcol = row_base_color(r)
+                    vga.fill_rect(bkx, bky, BRK_W, BRK_H, bcol)
+                    vga.hline(bkx, bky, BRK_W, 15)
+                    vga.vline(bkx, bky, BRK_H, 15)
+            c = c + 1
+        r = r + 1
+
+    # Paddle
+    vga.fill_rect(pad_x, pad_y, pad_w, pad_h, 11)
+    vga.rect(pad_x, pad_y, pad_w, pad_h, 15)
+    vga.fill_rect(pad_x, pad_y, 5, pad_h, 12)
+    vga.fill_rect(pad_x + pad_w - 5, pad_y, 5, pad_h, 12)
+
+    # Ball (hidden on Game Over)
+    if game_over == 0:
+        bx = bx2 >> 1
+        by = by2 >> 1
+        vga.fill_rect(bx, by, 4, 4, 15)
+        vga.pixel(bx + 1, by + 1, 14)
+
+    # Banners (strictly sized so text never overflows bevel borders)
+    if game_over == 1:
+        draw_bevel(80, 94, 160, 38, 7, 0)
+        vga.fill_rect(82, 96, 156, 13, 4)
+        gtext(120, 99, "GAME OVER!", 15)
+        gtext(92, 117, "Press [R] New Game", 0)
+    elif paused == 1:
+        draw_bevel(104, 100, 112, 26, 7, 0)
+        gtext(136, 109, "PAUSED", 1)
+    elif ball_active == 0:
+        draw_bevel(68, 102, 184, 26, 7, 0)
+        gtext(80, 111, "STAGE " + str(level) + " [SPC]/Click", 1)
+
+    # Bottom controls & buttons
+    draw_bevel(10, 178, 96, 14, 7, 0)
+    gtext(22, 181, "New Game (R)", 0)
+    draw_bevel(112, 178, 96, 14, 7, 0)
+    gtext(124, 181, "Launch (Spc)", 0)
+    draw_bevel(214, 178, 96, 14, 7, 0)
+    gtext(230, 181, "Quit (ESC)", 0)
+
+
+def main():
+    global pad_x, pad_vx, ball_active, paused
+
+    vga.init(0x13)
+    vga.use_buffer()
+    mouse.init()
+
+    reset_game()
+    mx = mouse.x()
+    my = mouse.y()
+    prev_mx = mx
+    prev_my = my
+    prev_lb = mouse.click()
+
+    render_frame()
+    mouse.draw(mx, my)
+
+    last_tick = kticks()
+    need_redraw = 0
+    running = 1
+
+    while running == 1:
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            sc = (k >> 8) & 0xFF
+            if ka == 27 or sc == 1:
+                running = 0
+            elif ka == 114 or ka == 82 or ka == 110 or ka == 78:
+                reset_game()
+                beep(523, 1)
+                need_redraw = 1
+            elif ka == 112 or ka == 80:
+                if game_over == 0:
+                    paused = 1 - paused
+                    beep(600, 1)
+                    need_redraw = 1
+            elif ka == 32:
+                if game_over == 1:
+                    reset_game()
+                    need_redraw = 1
+                elif paused == 0 and ball_active == 0:
+                    ball_active = 1
+                    beep(660, 1)
+                    need_redraw = 1
+            elif sc == 75 or ka == 97 or ka == 65:
+                if game_over == 0 and paused == 0:
+                    pad_vx = -8
+            elif sc == 77 or ka == 100 or ka == 68:
+                if game_over == 0 and paused == 0:
+                    pad_vx = 8
+
+        mx = mouse.x()
+        my = mouse.y()
+        lb = mouse.click()
+        just_lb = 0
+        if lb == 1 and prev_lb == 0:
+            just_lb = 1
+        moved = 0
+        if mx != prev_mx or my != prev_my:
+            moved = 1
+        prev_mx = mx
+        prev_my = my
+        prev_lb = lb
+
+        if moved == 1 and game_over == 0 and paused == 0:
+            if my >= 20 and my <= 176:
+                pad_x = mx - (pad_w // 2)
+                pad_vx = 0
+                clamp_paddle()
+                need_redraw = 1
+
+        if just_lb == 1:
+            if (mx >= 300 and mx <= 314 and my >= 6 and my <= 18) or (mx >= 214 and mx <= 310 and my >= 178 and my <= 192):
+                running = 0
+            elif mx >= 10 and mx <= 106 and my >= 178 and my <= 192:
+                reset_game()
+                beep(523, 1)
+                need_redraw = 1
+            elif (mx >= 112 and mx <= 208 and my >= 178 and my <= 192) or (mx >= ARENA_X and mx <= ARENA_X + ARENA_W and my >= ARENA_Y and my <= ARENA_Y + ARENA_H):
+                if game_over == 1:
+                    reset_game()
+                    need_redraw = 1
+                elif paused == 0 and ball_active == 0:
+                    ball_active = 1
+                    beep(660, 1)
+                    need_redraw = 1
+
+        now_tick = kticks()
+        if now_tick != last_tick:
+            last_tick = now_tick
+            if running == 1 and paused == 0 and game_over == 0 and (ball_active == 1 or pad_vx != 0):
+                step_physics()
+                need_redraw = 1
+
+        if running == 1:
+            if need_redraw == 1:
+                vga.vsync()
+                render_frame()
+                mouse.draw(mx, my)
+                need_redraw = 0
+            elif moved == 1:
+                mouse.draw(mx, my)
+            else:
+                cpu.idle()
+
+    silence_speaker()
+    mouse.shutdown()
+    vga.reset()
+
+
+main()

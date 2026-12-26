@@ -1,0 +1,294 @@
+# ==============================================================================
+# LamaOS Kernel v5.0 - Real ISA NE2000 (DP8390) Network Driver (drv_net.tns)
+# Base I/O Port: 0x300 | KCB State: 0x0800:0x0016 (KCB_NIC_STATUS: 1=UP, 0=DOWN)
+# Byte-wide PIO Remote DMA (DCR=0x48) on 0x310 — portable across QEMU, Bochs, v86
+# ==============================================================================
+
+import cpu
+import mem
+
+KDATA_SEG = 0x0800
+KCB_NIC_STATUS = 0x0016
+
+NE2K_BASE = 0x300
+NE2K_CR = 0x300
+NE2K_PSTART = 0x301
+NE2K_PSTOP = 0x302
+NE2K_BNRY = 0x303
+NE2K_TPSR = 0x304
+NE2K_TBCR0 = 0x305
+NE2K_TBCR1 = 0x306
+NE2K_ISR = 0x307
+NE2K_RSAR0 = 0x308
+NE2K_RSAR1 = 0x309
+NE2K_RBCR0 = 0x30A
+NE2K_RBCR1 = 0x30B
+NE2K_RCR = 0x30C
+NE2K_TCR = 0x30D
+NE2K_DCR = 0x30E
+NE2K_IMR = 0x30F
+NE2K_DATA = 0x310
+NE2K_RESET = 0x31F
+
+NE2K_TX_PAGE = 0x40
+NE2K_RX_START = 0x46
+NE2K_RX_STOP = 0x80
+
+def _ne2k_write_default_mac(dst_seg, dst_off):
+    mem.write8(dst_seg, dst_off, 0x52)
+    mem.write8(dst_seg, dst_off + 1, 0x54)
+    mem.write8(dst_seg, dst_off + 2, 0x00)
+    mem.write8(dst_seg, dst_off + 3, 0x12)
+    mem.write8(dst_seg, dst_off + 4, 0x34)
+    mem.write8(dst_seg, dst_off + 5, 0x56)
+
+def _ne2k_dma_read_bytes(nic_addr, dst_seg, dst_off, count):
+    if count == 0:
+        return 0
+    cpu.outb(NE2K_CR, 0x22)
+    cpu.outb(NE2K_ISR, 0x40)
+    cpu.outb(NE2K_RSAR0, nic_addr & 0xFF)
+    cpu.outb(NE2K_RSAR1, cpu.shr(nic_addr, 8) & 0xFF)
+    cpu.outb(NE2K_RBCR0, count & 0xFF)
+    cpu.outb(NE2K_RBCR1, cpu.shr(count, 8) & 0xFF)
+    cpu.outb(NE2K_CR, 0x0A)
+    i = 0
+    while i < count:
+        b = cpu.inb(NE2K_DATA)
+        mem.write8(dst_seg, dst_off + i, b)
+        i = i + 1
+    w = 0
+    while w < 512:
+        if (cpu.inb(NE2K_ISR) & 0x40) != 0:
+            break
+        w = w + 1
+    cpu.outb(NE2K_ISR, 0x40)
+    cpu.outb(NE2K_CR, 0x22)
+    return count
+
+def net_drv_init():
+    mac_tmp = mem.buffer(8)
+
+    rst = cpu.inb(NE2K_RESET)
+    cpu.outb(NE2K_RESET, rst)
+    w = 0
+    while w < 2000:
+        if (cpu.inb(NE2K_ISR) & 0x80) != 0:
+            break
+        w = w + 1
+
+    # Stop NIC, select Page 0, abort Remote DMA
+    cpu.outb(NE2K_CR, 0x21)
+    cmd_reg = cpu.inb(NE2K_CR)
+    if cmd_reg == 0xFF or (cmd_reg & 0x03) != 0x01:
+        mem.write16(KDATA_SEG, KCB_NIC_STATUS, 0)
+        return 0
+
+    # Configure Page 0 registers (DCR=0x48 byte-wide PIO, polled mode, loopback)
+    cpu.outb(NE2K_DCR, 0x48)
+    cpu.outb(NE2K_RBCR0, 0x00)
+    cpu.outb(NE2K_RBCR1, 0x00)
+    cpu.outb(NE2K_ISR, 0xFF)
+    cpu.outb(NE2K_IMR, 0x00)
+    cpu.outb(NE2K_RCR, 0x04)
+    cpu.outb(NE2K_TCR, 0x02)
+    cpu.outb(NE2K_PSTART, NE2K_RX_START)
+    cpu.outb(NE2K_BNRY, NE2K_RX_START)
+    cpu.outb(NE2K_PSTOP, NE2K_RX_STOP)
+    cpu.outb(NE2K_TPSR, NE2K_TX_PAGE)
+
+    # Read station MAC from PROM 0x0000..0x000B (even bytes in byte-wide mode)
+    cpu.outb(NE2K_RSAR0, 0x00)
+    cpu.outb(NE2K_RSAR1, 0x00)
+    cpu.outb(NE2K_RBCR0, 12)
+    cpu.outb(NE2K_RBCR1, 0)
+    cpu.outb(NE2K_CR, 0x0A)
+
+    ds = cpu.ds()
+    or_bits = 0
+    and_bits = 0xFF
+    idx = 0
+    while idx < 6:
+        even_b = cpu.inb(NE2K_DATA)
+        odd_b = cpu.inb(NE2K_DATA)
+        mem.write8(ds, mac_tmp + idx, even_b)
+        or_bits = or_bits | even_b
+        and_bits = and_bits & even_b
+        idx = idx + 1
+
+    cpu.outb(NE2K_CR, 0x21)
+    cpu.outb(NE2K_ISR, 0xFF)
+
+    if or_bits == 0 or and_bits == 0xFF:
+        _ne2k_write_default_mac(ds, mac_tmp)
+
+    # Page 1: program PAR0..PAR5, accept multicast MAR0..MAR7, set CURR = 0x47
+    cpu.outb(NE2K_CR, 0x61)
+    idx = 0
+    while idx < 6:
+        cpu.outb(0x301 + idx, mem.read8(ds, mac_tmp + idx))
+        idx = idx + 1
+    idx = 0
+    while idx < 8:
+        cpu.outb(0x308 + idx, 0xFF)
+        idx = idx + 1
+    cpu.outb(0x307, NE2K_RX_START + 1)
+
+    # Return to Page 0, clear loopback TCR=0x00, and start NIC (CR=0x22)
+    cpu.outb(NE2K_CR, 0x21)
+    cpu.outb(NE2K_ISR, 0xFF)
+    cpu.outb(NE2K_TCR, 0x00)
+    cpu.outb(NE2K_CR, 0x22)
+
+    mem.write16(KDATA_SEG, KCB_NIC_STATUS, 1)
+    return 1
+
+def net_drv_status():
+    return mem.read16(KDATA_SEG, KCB_NIC_STATUS)
+
+def ne2k_get_mac(dst_seg, dst_off):
+    if mem.read16(KDATA_SEG, KCB_NIC_STATUS) == 0:
+        _ne2k_write_default_mac(dst_seg, dst_off)
+        return 0
+    cpu.outb(NE2K_CR, 0x62)
+    or_bits = 0
+    idx = 0
+    while idx < 6:
+        b = cpu.inb(0x301 + idx)
+        mem.write8(dst_seg, dst_off + idx, b)
+        or_bits = or_bits | b
+        idx = idx + 1
+    cpu.outb(NE2K_CR, 0x22)
+    if or_bits == 0:
+        _ne2k_write_default_mac(dst_seg, dst_off)
+    return 1
+
+def ne2k_send_frame(src_seg, src_off, frame_len):
+    if mem.read16(KDATA_SEG, KCB_NIC_STATUS) == 0:
+        return 0
+    if frame_len == 0:
+        return 0
+
+    src_len = frame_len
+    if src_len > 1518:
+        src_len = 1518
+    tx_len = src_len
+    if tx_len < 60:
+        tx_len = 60
+
+    # Wait if prior transmission is still active (TXP bit 0x04)
+    w = 0
+    while w < 2000:
+        if (cpu.inb(NE2K_CR) & 0x04) == 0:
+            break
+        w = w + 1
+
+    cpu.outb(NE2K_CR, 0x22)
+    cpu.outb(NE2K_ISR, 0x4A)
+    cpu.outb(NE2K_RSAR0, 0x00)
+    cpu.outb(NE2K_RSAR1, NE2K_TX_PAGE)
+    cpu.outb(NE2K_RBCR0, tx_len & 0xFF)
+    cpu.outb(NE2K_RBCR1, cpu.shr(tx_len, 8) & 0xFF)
+    cpu.outb(NE2K_CR, 0x12)
+
+    i = 0
+    while i < src_len:
+        cpu.outb(NE2K_DATA, mem.read8(src_seg, src_off + i))
+        i = i + 1
+    while i < tx_len:
+        cpu.outb(NE2K_DATA, 0)
+        i = i + 1
+
+    w = 0
+    while w < 2000:
+        if (cpu.inb(NE2K_ISR) & 0x40) != 0:
+            break
+        w = w + 1
+    cpu.outb(NE2K_ISR, 0x40)
+
+    cpu.outb(NE2K_TPSR, NE2K_TX_PAGE)
+    cpu.outb(NE2K_TBCR0, tx_len & 0xFF)
+    cpu.outb(NE2K_TBCR1, cpu.shr(tx_len, 8) & 0xFF)
+    cpu.outb(NE2K_CR, 0x26)
+
+    w = 0
+    while w < 4000:
+        if (cpu.inb(NE2K_ISR) & 0x0A) != 0:
+            break
+        if (cpu.inb(NE2K_CR) & 0x04) == 0:
+            break
+        w = w + 1
+    cpu.outb(NE2K_ISR, 0x0A)
+    return tx_len
+
+def ne2k_poll_frame(dst_seg, dst_off, max_len):
+    if mem.read16(KDATA_SEG, KCB_NIC_STATUS) == 0:
+        return 0
+
+    cpu.outb(NE2K_CR, 0x22)
+    bnry = cpu.inb(NE2K_BNRY)
+    if bnry < NE2K_RX_START or bnry >= NE2K_RX_STOP:
+        bnry = NE2K_RX_START
+
+    rx_page = bnry + 1
+    if rx_page >= NE2K_RX_STOP:
+        rx_page = NE2K_RX_START
+
+    cpu.outb(NE2K_CR, 0x62)
+    curr = cpu.inb(0x307)
+    cpu.outb(NE2K_CR, 0x22)
+
+    if curr < NE2K_RX_START or curr >= NE2K_RX_STOP:
+        return 0
+    if curr == rx_page:
+        return 0
+
+    # Read 4-byte DP8390 packet ring header: [status, next_page, len_lo, len_hi]
+    cpu.outb(NE2K_ISR, 0x40)
+    cpu.outb(NE2K_RSAR0, 0x00)
+    cpu.outb(NE2K_RSAR1, rx_page)
+    cpu.outb(NE2K_RBCR0, 4)
+    cpu.outb(NE2K_RBCR1, 0)
+    cpu.outb(NE2K_CR, 0x0A)
+
+    rsr = cpu.inb(NE2K_DATA)
+    next_page = cpu.inb(NE2K_DATA)
+    len_lo = cpu.inb(NE2K_DATA)
+    len_hi = cpu.inb(NE2K_DATA)
+
+    cpu.outb(NE2K_CR, 0x22)
+    cpu.outb(NE2K_ISR, 0x40)
+
+    raw_len = len_lo + cpu.shl(len_hi, 8)
+    if (rsr & 0x01) == 0 or raw_len < 18 or raw_len > 1536 or next_page < NE2K_RX_START or next_page >= NE2K_RX_STOP:
+        rec_bnry = curr - 1
+        if rec_bnry < NE2K_RX_START:
+            rec_bnry = NE2K_RX_STOP - 1
+        cpu.outb(NE2K_BNRY, rec_bnry)
+        cpu.outb(NE2K_ISR, 0x15)
+        return 0
+
+    eth_len = raw_len - 4
+    copy_len = eth_len
+    if max_len > 0 and copy_len > max_len:
+        copy_len = max_len
+    if max_len == 0:
+        copy_len = 0
+
+    if copy_len > 0:
+        start_addr = cpu.shl(rx_page, 8) + 4
+        ring_end = cpu.shl(NE2K_RX_STOP, 8)
+        avail_first = ring_end - start_addr
+        if copy_len <= avail_first:
+            _ne2k_dma_read_bytes(start_addr, dst_seg, dst_off, copy_len)
+        else:
+            _ne2k_dma_read_bytes(start_addr, dst_seg, dst_off, avail_first)
+            rem_bytes = copy_len - avail_first
+            _ne2k_dma_read_bytes(cpu.shl(NE2K_RX_START, 8), dst_seg, dst_off + avail_first, rem_bytes)
+
+    new_bnry = next_page - 1
+    if new_bnry < NE2K_RX_START:
+        new_bnry = NE2K_RX_STOP - 1
+    cpu.outb(NE2K_BNRY, new_bnry)
+    cpu.outb(NE2K_ISR, 0x15)
+    return copy_len

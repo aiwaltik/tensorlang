@@ -1,0 +1,207 @@
+# LamaOS v5.0 - Multi-Window Compositor & Drag-and-Drop Window Manager (wm_api.tns)
+import vga
+import color
+from .gfx_primitives import draw_Shadow_Box, draw_Beveled_Box, draw_Header_Bar, fill_rect
+
+win_x = 30
+win_y = 10
+win_w = 260
+win_h = 164
+saved_x = 30
+saved_y = 10
+saved_w = 260
+saved_h = 164
+orig_x = 30
+orig_y = 10
+wm_off_x = 0
+wm_off_y = 0
+wm_dx = 0
+wm_dy = 0
+is_minimized = 0
+is_maximized = 0
+is_dragging = 0
+drag_off_x = 0
+drag_off_y = 0
+z_order = 0
+wm_active = 0
+
+def wm_init_window(x, y, w, h):
+    global win_x, win_y, win_w, win_h, saved_x, saved_y, saved_w, saved_h
+    global orig_x, orig_y, wm_off_x, wm_off_y, wm_dx, wm_dy
+    global is_minimized, is_maximized, is_dragging, wm_active
+    win_x = x
+    win_y = y
+    win_w = w
+    win_h = h
+    saved_x = x
+    saved_y = y
+    saved_w = w
+    saved_h = h
+    orig_x = x
+    orig_y = y
+    wm_off_x = 0
+    wm_off_y = 0
+    wm_dx = 0
+    wm_dy = 0
+    is_minimized = 0
+    is_maximized = 0
+    is_dragging = 0
+    wm_active = 1
+    return 1
+
+def wm_draw_window_frame(x, y, w, h, win_col, acc_col, title, is_focused=1, has_min_max=1):
+    draw_Shadow_Box(x, y, w, h, win_col, color.BLACK)
+    draw_Beveled_Box(x, y, w, h, win_col, 0)
+    hdr_col = acc_col
+    if is_focused == 0:
+        hdr_col = color.DARK_GRAY
+    t_disp = title
+    max_t = (w - 22) // 8
+    if has_min_max == 1:
+        max_t = (w - 46) // 8
+    if max_t < 0:
+        max_t = 0
+    if len(t_disp) > max_t:
+        t_disp = t_disp[:max_t]
+    draw_Header_Bar(x + 2, y + 2, w - 4, 12, hdr_col, t_disp, color.WHITE)
+    if has_min_max == 1:
+        draw_Beveled_Box(x + w - 38, y + 3, 10, 10, win_col, 0)
+        vga.draw_text(x + w - 37, y + 4, "_", color.BLACK)
+        draw_Beveled_Box(x + w - 26, y + 3, 10, 10, win_col, 0)
+        vga.draw_text(x + w - 25, y + 4, "O", color.BLACK)
+    draw_Beveled_Box(x + w - 14, y + 3, 10, 10, color.LIGHT_RED, 0)
+    vga.draw_text(x + w - 13, y + 4, "X", color.WHITE)
+
+def wm_hit_titlebar(mx, my, x, y, w) -> int:
+    if (x + 2) <= mx <= (x + w - 40) and (y + 2) <= my <= (y + 14):
+        return 1
+    return 0
+
+def wm_hit_minimize(mx, my, x, y, w) -> int:
+    if (x + w - 38) <= mx <= (x + w - 28) and (y + 2) <= my <= (y + 14):
+        return 1
+    return 0
+
+def wm_hit_maximize(mx, my, x, y, w) -> int:
+    if (x + w - 26) <= mx <= (x + w - 16) and (y + 2) <= my <= (y + 14):
+        return 1
+    return 0
+
+def wm_hit_close(mx, my, x, y, w) -> int:
+    if (x + w - 14) <= mx <= (x + w - 4) and (y + 2) <= my <= (y + 14):
+        return 1
+    return 0
+
+def wm_begin_drag(mx, my, x, y):
+    global is_dragging, drag_off_x, drag_off_y, wm_dx, wm_dy, wm_active
+    if is_maximized == 1:
+        return 0
+    if wm_active == 0:
+        wm_init_window(x, y, win_w, win_h)
+    is_dragging = 1
+    drag_off_x = mx - x
+    drag_off_y = my - y
+    wm_dx = 0
+    wm_dy = 0
+    return 1
+
+def wm_update_drag(mx, my, mclick):
+    global win_x, win_y, is_dragging, wm_dx, wm_dy, wm_off_x, wm_off_y
+    wm_dx = 0
+    wm_dy = 0
+    if is_dragging == 1:
+        if mclick == 1:
+            nx = mx - drag_off_x
+            ny = my - drag_off_y
+            if nx < 0:
+                nx = 0
+            if ny < 0:
+                ny = 0
+            if nx + win_w > 320:
+                nx = 320 - win_w
+            if ny + win_h > 182:
+                ny = 182 - win_h
+            wm_dx = nx - win_x
+            wm_dy = ny - win_y
+            win_x = nx
+            win_y = ny
+            wm_off_x = win_x - orig_x
+            wm_off_y = win_y - orig_y
+            return 1
+        else:
+            is_dragging = 0
+    return 0
+
+def wm_toggle_minimize():
+    global is_minimized
+    if is_minimized == 0:
+        is_minimized = 1
+    else:
+        is_minimized = 0
+    return is_minimized
+
+def wm_toggle_maximize():
+    global win_x, win_y, win_w, win_h, saved_x, saved_y, saved_w, saved_h
+    global is_maximized, is_dragging, wm_dx, wm_dy, wm_off_x, wm_off_y
+    old_x = win_x
+    old_y = win_y
+    is_dragging = 0
+    if is_maximized == 0:
+        saved_x = win_x
+        saved_y = win_y
+        saved_w = win_w
+        saved_h = win_h
+        win_x = 0
+        win_y = 0
+        win_w = 320
+        win_h = 182
+        is_maximized = 1
+    else:
+        win_x = saved_x
+        win_y = saved_y
+        win_w = saved_w
+        win_h = saved_h
+        is_maximized = 0
+    wm_dx = win_x - old_x
+    wm_dy = win_y - old_y
+    wm_off_x = win_x - orig_x
+    wm_off_y = win_y - orig_y
+    return is_maximized
+
+def wm_bring_to_front(slot: int):
+    global z_order
+    z_order = slot
+    return z_order
+
+def wm_get_x() -> int:
+    return win_x
+
+def wm_get_y() -> int:
+    return win_y
+
+def wm_get_w() -> int:
+    return win_w
+
+def wm_get_h() -> int:
+    return win_h
+
+def wm_get_off_x() -> int:
+    return wm_off_x
+
+def wm_get_off_y() -> int:
+    return wm_off_y
+
+def wm_get_dx() -> int:
+    return wm_dx
+
+def wm_get_dy() -> int:
+    return wm_dy
+
+def wm_is_minimized() -> int:
+    return is_minimized
+
+def wm_is_maximized() -> int:
+    return is_maximized
+
+def wm_is_active() -> int:
+    return wm_active

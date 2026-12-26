@@ -1,0 +1,10 @@
+import pci
+
+def pci_scan_bus0():
+    return pci.count_bus0()
+
+def pci_read_vendor(slot):
+    return pci.get_vendor(0, slot, 0)
+
+def pci_read_device(slot):
+    return pci.get_device(0, slot, 0)

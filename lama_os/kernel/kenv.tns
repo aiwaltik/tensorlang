@@ -1,0 +1,96 @@
+# ==============================================================================
+# LamaOS Kernel v5.0 - 16-Slot Kernel Environment Store (kenv.tns)
+# Segment 0x0800 Layout:
+#   0x2E00..0x35FF: 16 Env Slots * 128 bytes (+0..31 Key, +32..127 Value)
+# ==============================================================================
+
+import cpu
+import mem
+from kcb import KDATA_SEG, KOFF_KENV_TABLE
+
+KENV_SLOTS = 16
+KENV_STRIDE = 128
+
+def kenv_set_slot(slot, k_seg, k_off, v_seg, v_off):
+    if slot < 0 or slot >= KENV_SLOTS:
+        return 0
+    base = KOFF_KENV_TABLE + slot * KENV_STRIDE
+    mem.fill(KDATA_SEG, base, 0, KENV_STRIDE)
+    mem.copy_str(KDATA_SEG, base, k_seg, k_off, 31)
+    mem.copy_str(KDATA_SEG, base + 32, v_seg, v_off, 95)
+    return 1
+
+def kenv_init():
+    mem.fill(KDATA_SEG, KOFF_KENV_TABLE, 0, KENV_SLOTS * KENV_STRIDE)
+    ds = cpu.ds()
+    kenv_set_slot(0, ds, mem.addr("USER"), ds, mem.addr("root"))
+    kenv_set_slot(1, ds, mem.addr("HOST"), ds, mem.addr("lama-pc"))
+    kenv_set_slot(2, ds, mem.addr("PATH"), ds, mem.addr("A:\\BIN;A:\\"))
+    kenv_set_slot(3, ds, mem.addr("OS"), ds, mem.addr("LamaOS_v5.0"))
+    kenv_set_slot(4, ds, mem.addr("HOME"), ds, mem.addr("A:\\HOME"))
+
+def kenv_find(k_seg, k_off):
+    if mem.read8(k_seg, k_off) == 0:
+        return 0xFFFF
+    s = 0
+    while s < KENV_SLOTS:
+        base = KOFF_KENV_TABLE + s * KENV_STRIDE
+        if mem.read8(KDATA_SEG, base) != 0:
+            match = 1
+            i = 0
+            while i < 32:
+                c1 = mem.read8(KDATA_SEG, base + i)
+                c2 = mem.read8(k_seg, k_off + i)
+                if c1 != c2:
+                    match = 0
+                    break
+                if c1 == 0:
+                    break
+                i = i + 1
+            if match == 1:
+                return s
+        s = s + 1
+    return 0xFFFF
+
+def kenv_get(k_seg, k_off, dst_seg, dst_off):
+    idx = kenv_find(k_seg, k_off)
+    if idx == 0xFFFF:
+        mem.write8(dst_seg, dst_off, 0)
+        return 0
+    base = KOFF_KENV_TABLE + idx * KENV_STRIDE
+    return mem.copy_str(dst_seg, dst_off, KDATA_SEG, base + 32, 95)
+
+def kenv_set(k_seg, k_off, v_seg, v_off):
+    if mem.read8(k_seg, k_off) == 0:
+        return 0
+    idx = kenv_find(k_seg, k_off)
+    if idx != 0xFFFF:
+        return kenv_set_slot(idx, k_seg, k_off, v_seg, v_off)
+    s = 0
+    while s < KENV_SLOTS:
+        base = KOFF_KENV_TABLE + s * KENV_STRIDE
+        if mem.read8(KDATA_SEG, base) == 0:
+            return kenv_set_slot(s, k_seg, k_off, v_seg, v_off)
+        s = s + 1
+    return 0
+
+def kenv_get_kv(slot, dst_seg, dst_off):
+    if slot < 0 or slot >= KENV_SLOTS:
+        mem.write8(dst_seg, dst_off, 0)
+        return 0
+    base = KOFF_KENV_TABLE + slot * KENV_STRIDE
+    klen = mem.copy_str(dst_seg, dst_off, KDATA_SEG, base, 31)
+    if klen == 0:
+        mem.write8(dst_seg, dst_off, 0)
+        return 0
+    mem.write8(dst_seg, dst_off + klen, 61)
+    vlen = mem.copy_str(dst_seg, dst_off + klen + 1, KDATA_SEG, base + 32, 95)
+    return klen + 1 + vlen
+
+def kenv_unset(k_seg, k_off):
+    idx = kenv_find(k_seg, k_off)
+    if idx == 0xFFFF:
+        return 0
+    base = KOFF_KENV_TABLE + idx * KENV_STRIDE
+    mem.fill(KDATA_SEG, base, 0, KENV_STRIDE)
+    return 1

@@ -1,0 +1,139 @@
+# ==============================================================================
+# core/save.tns - Unified SAVE1.SAV (ASV3) persistence incl. gvars + qstat
+# ==============================================================================
+import cpu
+import mem
+from api.fs_api import fs_exists, fs_open, fs_read_far, fs_write_far, fs_close
+from render.spr import spr_seg_get
+from core.state import (
+    ptr_crate_used, ptr_npc_dead, ptr_gvars, ptr_qstat,
+    st_cur_loc, st_px, st_py, st_hp, st_rad, st_day,
+    st_set_pos, st_set_hp, st_set_hp_max, st_set_ap, st_set_ap_max,
+    st_set_rad, st_set_day, st_set_pan, st_set_goal, st_set_player_dead,
+    clamp_i, set_log, beep
+)
+from gameplay.rpg import (
+    ptr_stats, ptr_inv_id, ptr_inv_qty,
+    rpg_xp_get, rpg_lvl_get, rpg_caps_get, rpg_eq_weap_get, rpg_eq_arm_get,
+    rpg_set_meta, rpg_hp_max, rpg_ap_max
+)
+
+SAVE_SZ = 208
+SAV_FAR_OFF = 28848
+
+
+def save_game() -> int:
+    sseg = spr_seg_get()
+    if sseg == 0:
+        return 0
+    ds = cpu.ds()
+    mem.fill(sseg, SAV_FAR_OFF, 0, SAVE_SZ)
+    mem.write16(sseg, SAV_FAR_OFF + 0, 0x5341)   # "AS"
+    mem.write16(sseg, SAV_FAR_OFF + 2, 0x3356)   # "V3" (incl. qstat!)
+    mem.write8(sseg,  SAV_FAR_OFF + 4, st_cur_loc())
+    mem.write8(sseg,  SAV_FAR_OFF + 5, st_px())
+    mem.write8(sseg,  SAV_FAR_OFF + 6, st_py())
+    mem.write8(sseg,  SAV_FAR_OFF + 7, st_hp())
+    mem.write8(sseg,  SAV_FAR_OFF + 8, st_rad())
+    mem.write16(sseg, SAV_FAR_OFF + 10, st_day())
+    mem.write16(sseg, SAV_FAR_OFF + 12, rpg_xp_get())
+    mem.write8(sseg,  SAV_FAR_OFF + 14, rpg_lvl_get())
+    mem.write16(sseg, SAV_FAR_OFF + 16, rpg_caps_get())
+    mem.write8(sseg,  SAV_FAR_OFF + 18, rpg_eq_weap_get())
+    mem.write8(sseg,  SAV_FAR_OFF + 19, rpg_eq_arm_get())
+    mem.copy(sseg, SAV_FAR_OFF + 20,  ds, ptr_stats(), 8)
+    mem.copy(sseg, SAV_FAR_OFF + 28,  ds, ptr_inv_id(), 8)
+    mem.copy(sseg, SAV_FAR_OFF + 36,  ds, ptr_inv_qty(), 8)
+    mem.copy(sseg, SAV_FAR_OFF + 44,  ds, ptr_crate_used(), 48)
+    mem.copy(sseg, SAV_FAR_OFF + 92,  ds, ptr_npc_dead(), 48)
+    mem.copy(sseg, SAV_FAR_OFF + 140, ds, ptr_gvars(), 48)
+    mem.copy(sseg, SAV_FAR_OFF + 188, ds, ptr_qstat(), 16)
+
+    cs = 0x5A
+    i = 0
+    while i < 206:
+        cs = (cs + mem.read8(sseg, SAV_FAR_OFF + i)) & 0xFFFF
+        i = i + 1
+    mem.write16(sseg, SAV_FAR_OFF + 206, cs)
+
+    fd = fs_open("/ASHES/SAVE1.SAV", 1)
+    if fd == 0xFFFF:
+        set_log("ОШИБКА СОХРАНЕНИЯ!")
+        beep(200, 3)
+        return 0
+    w = fs_write_far(fd, sseg, SAV_FAR_OFF, SAVE_SZ)
+    fs_close(fd)
+    if w == SAVE_SZ:
+        set_log("СОХРАНЕНО: SAVE1.SAV")
+        beep(880, 2)
+        return 1
+    set_log("ОШИБКА СОХРАНЕНИЯ!")
+    beep(200, 3)
+    return 0
+
+
+def load_game_data() -> int:
+    """Loads SAVE1.SAV into state & rpg; returns target loc_id or -1 on error."""
+    sseg = spr_seg_get()
+    if sseg == 0 or fs_exists("/ASHES/SAVE1.SAV") == 0:
+        set_log("НЕТ СОХРАНЕНИЯ SAVE1.SAV")
+        beep(200, 3)
+        return -1
+    fd = fs_open("/ASHES/SAVE1.SAV", 0)
+    if fd == 0xFFFF:
+        set_log("ОШИБКА ЗАГРУЗКИ SAVE1.SAV")
+        beep(200, 3)
+        return -1
+    ds = cpu.ds()
+    got = fs_read_far(fd, sseg, SAV_FAR_OFF, SAVE_SZ)
+    fs_close(fd)
+    if got != SAVE_SZ:
+        set_log("НЕСОВМЕСТИМЫЙ SAVE1.SAV")
+        beep(200, 3)
+        return -1
+    if mem.read16(sseg, SAV_FAR_OFF + 0) != 0x5341 or mem.read16(sseg, SAV_FAR_OFF + 2) != 0x3356:
+        set_log("НЕСОВМЕСТИМЫЙ ФОРМАТ SAVE1.SAV")
+        beep(200, 3)
+        return -1
+    cs = 0x5A
+    i = 0
+    while i < 206:
+        cs = (cs + mem.read8(sseg, SAV_FAR_OFF + i)) & 0xFFFF
+        i = i + 1
+    if cs != mem.read16(sseg, SAV_FAR_OFF + 206):
+        set_log("ПОВРЕЖДЁН SAVE1.SAV")
+        beep(200, 3)
+        return -1
+
+    loc = mem.read8(sseg, SAV_FAR_OFF + 4)
+    st_set_pos(mem.read8(sseg, SAV_FAR_OFF + 5), mem.read8(sseg, SAV_FAR_OFF + 6))
+    raw_hp = mem.read8(sseg, SAV_FAR_OFF + 7)
+    st_set_rad(mem.read8(sseg, SAV_FAR_OFF + 8))
+    st_set_day(mem.read16(sseg, SAV_FAR_OFF + 10))
+    rpg_set_meta(
+        mem.read16(sseg, SAV_FAR_OFF + 12),
+        mem.read8(sseg,  SAV_FAR_OFF + 14),
+        mem.read16(sseg, SAV_FAR_OFF + 16),
+        mem.read8(sseg,  SAV_FAR_OFF + 18),
+        mem.read8(sseg,  SAV_FAR_OFF + 19),
+    )
+    mem.copy(ds, ptr_stats(), sseg, SAV_FAR_OFF + 20, 8)
+    mem.copy(ds, ptr_inv_id(), sseg, SAV_FAR_OFF + 28, 8)
+    mem.copy(ds, ptr_inv_qty(), sseg, SAV_FAR_OFF + 36, 8)
+    mem.copy(ds, ptr_crate_used(), sseg, SAV_FAR_OFF + 44, 48)
+    mem.copy(ds, ptr_npc_dead(), sseg, SAV_FAR_OFF + 92, 48)
+    mem.copy(ds, ptr_gvars(), sseg, SAV_FAR_OFF + 140, 48)
+    mem.copy(ds, ptr_qstat(), sseg, SAV_FAR_OFF + 188, 16)
+
+    hm = rpg_hp_max()
+    am = rpg_ap_max()
+    st_set_hp_max(hm)
+    st_set_ap_max(am)
+    st_set_hp(clamp_i(raw_hp, 1, hm))
+    st_set_ap(am)
+    st_set_pan(0, 0)
+    st_set_goal(0, st_px(), st_py())
+    st_set_player_dead(0)
+    set_log("ЗАГРУЖЕНО: SAVE1.SAV")
+    beep(880, 2)
+    return loc

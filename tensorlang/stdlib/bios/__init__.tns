@@ -1,0 +1,9 @@
+# ==============================================================================
+# TensorLang Standard Library - BIOS Level-1 Package (bios)
+# Unified interface re-exporting BIOS video, keyboard, disk, and system modules.
+# ==============================================================================
+
+from .video import *
+from .kbd import *
+from .disk import *
+from .system import *

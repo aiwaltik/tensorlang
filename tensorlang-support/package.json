@@ -1,0 +1,117 @@
+{
+  "name": "tensorlang-support",
+  "displayName": "TensorLang & TCSS Language Support",
+  "description": "Language support for TensorLang (.tns) and TensorCSS (.tcss): symbol indexing, @mem.struct byte-offset hover, Outline view, Go-to-Definition, F2 Rename, IntelliSense, match/case, enum, and embedded <tnsx> markup.",
+  "version": "0.1.0",
+  "publisher": "tensorlang",
+  "icon": "icon.png",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aiwaltik/TensorLang.git"
+  },
+  "engines": {
+    "vscode": "^1.60.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "tensorlang",
+        "aliases": [
+          "TensorLang",
+          "tensorlang",
+          "tns"
+        ],
+        "extensions": [
+          ".tns"
+        ],
+        "configuration": "./language-configuration-tns.json",
+        "icon": {
+          "light": "./icons/tensorlang-light.svg",
+          "dark": "./icons/tensorlang.svg"
+        }
+      },
+      {
+        "id": "tcss",
+        "aliases": [
+          "TensorCSS",
+          "tcss"
+        ],
+        "extensions": [
+          ".tcss"
+        ],
+        "configuration": "./language-configuration-tcss.json",
+        "icon": {
+          "light": "./icons/tensorcss-light.svg",
+          "dark": "./icons/tensorcss.svg"
+        }
+      }
+    ],
+    "grammars": [
+      {
+        "language": "tensorlang",
+        "scopeName": "source.tensorlang",
+        "path": "./syntaxes/tensorlang.tmLanguage.json"
+      },
+      {
+        "language": "tcss",
+        "scopeName": "source.tcss",
+        "path": "./syntaxes/tcss.tmLanguage.json"
+      }
+    ],
+    "semanticTokenScopes": [
+      {
+        "language": "tensorlang",
+        "scopes": {
+          "variable": [
+            "variable.other.readwrite.tensorlang"
+          ],
+          "function": [
+            "support.function.builtin.tensorlang",
+            "entity.name.function.tensorlang"
+          ],
+          "parameter": [
+            "variable.parameter.tensorlang"
+          ],
+          "property": [
+            "variable.other.property.tensorlang"
+          ],
+          "class": [
+            "entity.name.type.class.tensorlang"
+          ],
+          "struct": [
+            "entity.name.type.struct.tensorlang"
+          ],
+          "enum": [
+            "entity.name.type.enum.tensorlang"
+          ],
+          "enumMember": [
+            "variable.other.enummember.tensorlang"
+          ],
+          "type": [
+            "storage.type.primitive.tensorlang"
+          ],
+          "module": [
+            "entity.name.namespace.tensorlang"
+          ],
+          "storage.type": [
+            "storage.type.function.tensorlang",
+            "storage.type.class.tensorlang",
+            "storage.type.enum.tensorlang"
+          ]
+        }
+      }
+    ]
+  },
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:tensorlang",
+    "onLanguage:tcss",
+    "onLanguage:python",
+    "workspaceContains:**/*.tns",
+    "workspaceContains:**/*.tcss"
+  ]
+}

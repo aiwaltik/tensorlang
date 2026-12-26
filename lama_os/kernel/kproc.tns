@@ -1,0 +1,416 @@
+# ==============================================================================
+# LamaOS Kernel v5.0 - Process Loader, TLX1 Inspector & ProcessTable (kproc.tns)
+# ProcessTable at 0x0800:0x0200 (8 slots * 32 bytes = 256 bytes):
+#   +0 : pid (u16, 1..8)
+#   +2 : state (u16, 0=FREE, 1=RUNNING, 2=SUSPENDED)
+#   +4 : parent_pid (u16)
+#   +6 : code_seg (u16)
+#   +8 : size_para (u16)
+#   +10: child_sp (u16)
+#   +12: exit_code (u16)
+#   +14: flags (u16)
+#   +16: start_tick (u16)
+#   +18: reserved (u16)
+#   +20..31: 12-byte ASCIIZ process name
+# ==============================================================================
+
+import cpu
+import mem
+import kmcb
+import kovl
+import fs
+import drivers
+from kcb import (
+    KDATA_SEG, KCB_TICKS_LO, KCB_ACTIVE_PID, KOFF_PROC_TABLE,
+    kcb_set_argv_far, kcb_sync_argv_from_bda
+)
+
+PROC_MAX_SLOTS = 8
+PROC_SLOT_SIZE = 32
+
+def kproc_init():
+    mem.fill(KDATA_SEG, KOFF_PROC_TABLE, 0, PROC_MAX_SLOTS * PROC_SLOT_SIZE)
+    mem.write16(KDATA_SEG, KCB_ACTIVE_PID, 0)
+
+def _kproc_has_char(seg, off, target_ch):
+    i = 0
+    while i < 64:
+        b = mem.read8(seg, off + i)
+        if b == 0:
+            return 0
+        if b == target_ch:
+            return 1
+        i = i + 1
+    return 0
+
+def _kproc_extract_basename(src_seg, src_off, dst_seg, dst_off):
+    last_sep = 0
+    has_sep = 0
+    i = 0
+    while i < 64:
+        b = mem.read8(src_seg, src_off + i)
+        if b == 0:
+            break
+        if b == 92 or b == 47 or b == 58:
+            last_sep = i + 1
+            has_sep = 1
+        i = i + 1
+    start = 0
+    if has_sep == 1:
+        start = last_sep
+    mem.copy_str(dst_seg, dst_off, src_seg, src_off + start, 12)
+
+def _kproc_build_prefixed(dst_seg, dst_off, prefix_str, name_seg, name_off, add_bin):
+    p_off = mem.addr(prefix_str)
+    plen = mem.copy_str(dst_seg, dst_off, cpu.ds(), p_off, 32)
+    nlen = mem.copy_str(dst_seg, dst_off + plen, name_seg, name_off, 24)
+    pos = plen + nlen
+    if add_bin == 1:
+        mem.write8(dst_seg, dst_off + pos, 46)
+        mem.write8(dst_seg, dst_off + pos + 1, 66)
+        mem.write8(dst_seg, dst_off + pos + 2, 73)
+        mem.write8(dst_seg, dst_off + pos + 3, 78)
+        mem.write8(dst_seg, dst_off + pos + 4, 0)
+    return 1
+
+def _kproc_check_file(seg, off):
+    if fs.kfs_exists(seg, off) == 1:
+        if fs.kfs_is_dir(seg, off) == 0:
+            return 1
+    return 0
+
+def kproc_resolve_path(name_seg, name_off, out_seg, out_off):
+    if mem.read8(name_seg, name_off) == 0:
+        return 0
+    has_dot = _kproc_has_char(name_seg, name_off, 46)
+    has_slash = _kproc_has_char(name_seg, name_off, 92)
+    if has_slash == 0:
+        has_slash = _kproc_has_char(name_seg, name_off, 47)
+
+    # 1. Exact path as given (relative to CWD or absolute)
+    mem.copy_str(out_seg, out_off, name_seg, name_off, 60)
+    if _kproc_check_file(out_seg, out_off) == 1:
+        return 1
+
+    # 2. Exact path + ".BIN" if no extension was provided
+    if has_dot == 0:
+        _kproc_build_prefixed(out_seg, out_off, "", name_seg, name_off, 1)
+        if _kproc_check_file(out_seg, out_off) == 1:
+            return 1
+
+    # If caller specified an explicit directory path, stop here
+    if has_slash == 1:
+        return 0
+
+    # 3. Search A:\BIN\<name>[.BIN]
+    _kproc_build_prefixed(out_seg, out_off, "A:\\BIN\\", name_seg, name_off, 0)
+    if _kproc_check_file(out_seg, out_off) == 1:
+        return 1
+    if has_dot == 0:
+        _kproc_build_prefixed(out_seg, out_off, "A:\\BIN\\", name_seg, name_off, 1)
+        if _kproc_check_file(out_seg, out_off) == 1:
+            return 1
+
+    # 4. Search A:\<name>[.BIN]
+    _kproc_build_prefixed(out_seg, out_off, "A:\\", name_seg, name_off, 0)
+    if _kproc_check_file(out_seg, out_off) == 1:
+        return 1
+    if has_dot == 0:
+        _kproc_build_prefixed(out_seg, out_off, "A:\\", name_seg, name_off, 1)
+        if _kproc_check_file(out_seg, out_off) == 1:
+            return 1
+
+    # 5. Search A:\SYS\<name>[.BIN]
+    _kproc_build_prefixed(out_seg, out_off, "A:\\SYS\\", name_seg, name_off, 0)
+    if _kproc_check_file(out_seg, out_off) == 1:
+        return 1
+    if has_dot == 0:
+        _kproc_build_prefixed(out_seg, out_off, "A:\\SYS\\", name_seg, name_off, 1)
+        if _kproc_check_file(out_seg, out_off) == 1:
+            return 1
+
+    return 0
+
+def _kproc_alloc_slot():
+    idx = 0
+    while idx < PROC_MAX_SLOTS:
+        base = KOFF_PROC_TABLE + idx * PROC_SLOT_SIZE
+        if mem.read16(KDATA_SEG, base + 2) == 0:
+            return idx
+        idx = idx + 1
+    return 0xFFFF
+
+def kproc_load_tsr(path_str, target_seg, stack_top):
+    p_off = mem.addr(path_str)
+    if _kproc_check_file(cpu.ds(), p_off) == 0:
+        return 0
+    secs = fs.kfs_load_seg(cpu.ds(), p_off, target_seg)
+    if secs == 0:
+        return 0
+    cpu.exec_process(target_seg, 0x0000, stack_top)
+    return 1
+
+def _kproc_load_seg_from_fd(fd, dst_seg, file_off_lo, file_off_hi, file_sz):
+    fs.vfs_seek(fd, file_off_lo, file_off_hi, 0)
+    pos = 0
+    while cpu.ult(pos, file_sz):
+        chunk = file_sz - pos
+        if cpu.ugt(chunk, 0x4000):
+            chunk = 0x4000
+        got = fs.vfs_read(fd, dst_seg, pos, chunk)
+        if got == 0:
+            return 0
+        pos = pos + got
+    return 1
+
+
+def _kproc_exec_tlx2(path_buf, short_buf, hdr_buf):
+    ds = cpu.ds()
+    num_segs = mem.read16(ds, hdr_buf + 8)
+    entry_seg = mem.read16(ds, hdr_buf + 10)
+    entry_ip = mem.read16(ds, hdr_buf + 12)
+    data_seg_idx = mem.read16(ds, hdr_buf + 14)
+    reloc_off = mem.read16(ds, hdr_buf + 18)
+    reloc_cnt = mem.read16(ds, hdr_buf + 20)
+    table_off = mem.read16(ds, hdr_buf + 22)
+
+    if num_segs < 2 or num_segs > 8 or entry_seg >= num_segs or data_seg_idx >= num_segs:
+        return 0xFFFF
+
+    slot = _kproc_alloc_slot()
+    if slot == 0xFFFF:
+        return 0xFFFD
+    pid = slot + 1
+
+    seg_addrs = mem.buffer(16)
+    seg_ent = mem.buffer(12)
+    rel_ent = mem.buffer(6)
+    mem.fill(ds, seg_addrs, 0, 16)
+
+    fd = fs.vfs_open(ds, path_buf, 0, pid)
+    if fd == 0xFFFF:
+        return 0xFFFF
+
+    data_para = 0
+    i = 0
+    while i < num_segs:
+        fs.vfs_seek(fd, table_off + i * 12, 0, 0)
+        if fs.vfs_read(fd, ds, seg_ent, 12) != 12:
+            fs.vfs_close(fd)
+            kmcb.mcb_free_by_owner(pid)
+            return 0xFFFF
+        foff_lo = mem.read16(ds, seg_ent + 0)
+        foff_hi = mem.read16(ds, seg_ent + 2)
+        fsz = mem.read16(ds, seg_ent + 4)
+        mpara = mem.read16(ds, seg_ent + 6)
+        b_start = mem.read16(ds, seg_ent + 8)
+        b_end = mem.read16(ds, seg_ent + 10)
+        if mpara == 0:
+            mpara = 1
+        s_addr = kmcb.mcb_alloc(mpara, pid, ds, short_buf)
+        if s_addr == 0:
+            fs.vfs_close(fd)
+            kmcb.mcb_free_by_owner(pid)
+            return 0xFFFE
+        mem.write16(ds, seg_addrs + i * 2, s_addr)
+        if fsz > 0:
+            if _kproc_load_seg_from_fd(fd, s_addr, foff_lo, foff_hi, fsz) == 0:
+                fs.vfs_close(fd)
+                kmcb.mcb_free_by_owner(pid)
+                return 0xFFFF
+        if cpu.ugt(b_end, b_start) and cpu.ult(b_end, 0xFFF0):
+            mem.fill(s_addr, b_start, 0, b_end - b_start)
+        if i == data_seg_idx:
+            data_para = mpara
+        i = i + 1
+
+    # Patch all segment relocations (real MCB segment addresses)
+    r = 0
+    while r < reloc_cnt:
+        fs.vfs_seek(fd, reloc_off + r * 6, 0, 0)
+        if fs.vfs_read(fd, ds, rel_ent, 6) != 6:
+            fs.vfs_close(fd)
+            kmcb.mcb_free_by_owner(pid)
+            return 0xFFFF
+        p_seg_i = mem.read16(ds, rel_ent + 0)
+        p_off = mem.read16(ds, rel_ent + 2)
+        t_seg_i = mem.read16(ds, rel_ent + 4)
+        if p_seg_i < num_segs and t_seg_i < num_segs:
+            p_addr = mem.read16(ds, seg_addrs + p_seg_i * 2)
+            t_addr = mem.read16(ds, seg_addrs + t_seg_i * 2)
+            mem.write16(p_addr, p_off, t_addr)
+        r = r + 1
+
+    fs.vfs_close(fd)
+
+    child_seg = mem.read16(ds, seg_addrs + entry_seg * 2)
+    child_sp = 0xFFFE
+    if data_para > 0 and cpu.ult(data_para, 0x1000):
+        child_sp = (cpu.shl(data_para, 4) - 2) & 0xFFFE
+
+    parent_pid = mem.read16(KDATA_SEG, KCB_ACTIVE_PID)
+    base = KOFF_PROC_TABLE + slot * PROC_SLOT_SIZE
+    mem.fill(KDATA_SEG, base, 0, PROC_SLOT_SIZE)
+    mem.write16(KDATA_SEG, base, pid)
+    mem.write16(KDATA_SEG, base + 2, 1)
+    mem.write16(KDATA_SEG, base + 4, parent_pid)
+    mem.write16(KDATA_SEG, base + 6, child_seg)
+    mem.write16(KDATA_SEG, base + 8, data_para)
+    mem.write16(KDATA_SEG, base + 10, child_sp)
+    mem.write16(KDATA_SEG, base + 14, 2)  # flags bit 1 = TLX2 multi-segment
+    mem.write16(KDATA_SEG, base + 16, mem.read16(KDATA_SEG, KCB_TICKS_LO))
+    mem.copy_str(KDATA_SEG, base + 20, ds, short_buf, 11)
+
+    if parent_pid >= 1 and parent_pid <= PROC_MAX_SLOTS:
+        pbase = KOFF_PROC_TABLE + (parent_pid - 1) * PROC_SLOT_SIZE
+        mem.write16(KDATA_SEG, pbase + 2, 2)
+
+    mem.write16(KDATA_SEG, KCB_ACTIVE_PID, pid)
+    rc = cpu.exec_process(child_seg, entry_ip, child_sp)
+
+    cur_pid = mem.read16(KDATA_SEG, KCB_ACTIVE_PID)
+    cur_base = KOFF_PROC_TABLE + (cur_pid - 1) * PROC_SLOT_SIZE
+    saved_parent = mem.read16(KDATA_SEG, cur_base + 4)
+
+    mem.write16(KDATA_SEG, KCB_ACTIVE_PID, saved_parent)
+    if saved_parent >= 1 and saved_parent <= PROC_MAX_SLOTS:
+        pbase = KOFF_PROC_TABLE + (saved_parent - 1) * PROC_SLOT_SIZE
+        mem.write16(KDATA_SEG, pbase + 2, 1)
+
+    fs.vfs_close_by_pid(cur_pid)
+    kovl.kovl_cleanup_pid(cur_pid)
+    kmcb.mcb_free_by_owner(cur_pid)
+    mem.fill(KDATA_SEG, cur_base, 0, PROC_SLOT_SIZE)
+    return rc
+
+
+def kproc_exec(name_seg, name_off, argv_seg, argv_off):
+    path_buf = mem.buffer(64)
+    short_buf = mem.buffer(16)
+    hdr_buf = mem.buffer(32)
+
+    if kproc_resolve_path(name_seg, name_off, cpu.ds(), path_buf) == 0:
+        return 0xFFFF
+
+    if argv_off != 0:
+        kcb_set_argv_far(argv_seg, argv_off)
+    else:
+        kcb_sync_argv_from_bda()
+
+    fsize = fs.kfs_size(cpu.ds(), path_buf)
+    if fsize == 0:
+        return 0xFFFF
+
+    mem.fill(cpu.ds(), hdr_buf, 0, 32)
+    fs.kfs_read(cpu.ds(), path_buf, cpu.ds(), hdr_buf, 32)
+
+    # Dispatch TLX2 multi-segment executables (magic 'TLX2' at +0..+3)
+    if mem.read16(cpu.ds(), hdr_buf) == 0x4C54 and mem.read16(cpu.ds(), hdr_buf + 2) == 0x3258:
+        _kproc_extract_basename(cpu.ds(), path_buf, cpu.ds(), short_buf)
+        return _kproc_exec_tlx2(path_buf, short_buf, hdr_buf)
+
+    bss_start = fsize
+    bss_end = fsize
+    stack_bytes = 0x1000
+
+    # Inspect TLX1 executable header at +2..+15:
+    #   +2..+5: 'TLX1' (0x4C54, 0x3158), +6: _bss_start, +8: _bss_end, +10: stack_bytes
+    if mem.read16(cpu.ds(), hdr_buf + 2) == 0x4C54 and mem.read16(cpu.ds(), hdr_buf + 4) == 0x3158:
+        bss_start = mem.read16(cpu.ds(), hdr_buf + 6)
+        bss_end = mem.read16(cpu.ds(), hdr_buf + 8)
+        if cpu.ult(bss_end, fsize):
+            bss_end = fsize
+        hdr_stk = mem.read16(cpu.ds(), hdr_buf + 10)
+        if hdr_stk >= 0x0400 and cpu.ule(hdr_stk, 0x4000):
+            stack_bytes = hdr_stk
+
+    req_para = 0x1000
+    child_sp = 0xFFFE
+    if cpu.ult(bss_end, 0xEC00):
+        total_bytes = bss_end + stack_bytes + 64
+        if cpu.ult(total_bytes, 0xFFF0):
+            req_para = cpu.shr(total_bytes + 15, 4)
+            if req_para < 128:
+                req_para = 128
+            child_sp = (cpu.shl(req_para, 4) - 2) & 0xFFFE
+
+    slot = _kproc_alloc_slot()
+    if slot == 0xFFFF:
+        return 0xFFFD
+    pid = slot + 1
+
+    _kproc_extract_basename(cpu.ds(), path_buf, cpu.ds(), short_buf)
+    child_seg = kmcb.mcb_alloc(req_para, pid, cpu.ds(), short_buf)
+    if child_seg == 0:
+        return 0xFFFE
+
+    secs = fs.kfs_load_seg(cpu.ds(), path_buf, child_seg)
+    if secs == 0:
+        kmcb.mcb_free(child_seg)
+        return 0xFFFF
+
+    if cpu.ugt(bss_end, bss_start) and cpu.ult(bss_end, 0xFFF0):
+        mem.fill(child_seg, bss_start, 0, bss_end - bss_start)
+
+    parent_pid = mem.read16(KDATA_SEG, KCB_ACTIVE_PID)
+    base = KOFF_PROC_TABLE + slot * PROC_SLOT_SIZE
+    mem.fill(KDATA_SEG, base, 0, PROC_SLOT_SIZE)
+    mem.write16(KDATA_SEG, base, pid)
+    mem.write16(KDATA_SEG, base + 2, 1)
+    mem.write16(KDATA_SEG, base + 4, parent_pid)
+    mem.write16(KDATA_SEG, base + 6, child_seg)
+    mem.write16(KDATA_SEG, base + 8, req_para)
+    mem.write16(KDATA_SEG, base + 10, child_sp)
+    mem.write16(KDATA_SEG, base + 16, mem.read16(KDATA_SEG, KCB_TICKS_LO))
+    mem.copy_str(KDATA_SEG, base + 20, cpu.ds(), short_buf, 11)
+
+    if parent_pid >= 1 and parent_pid <= PROC_MAX_SLOTS:
+        pbase = KOFF_PROC_TABLE + (parent_pid - 1) * PROC_SLOT_SIZE
+        mem.write16(KDATA_SEG, pbase + 2, 2)
+
+    mem.write16(KDATA_SEG, KCB_ACTIVE_PID, pid)
+
+    rc = cpu.exec_process(child_seg, 0x0000, child_sp)
+
+    # Re-read active PID & ProcessTable slot from KDATA_SEG (re-entrant across nested kproc_exec!)
+    cur_pid = mem.read16(KDATA_SEG, KCB_ACTIVE_PID)
+    cur_base = KOFF_PROC_TABLE + (cur_pid - 1) * PROC_SLOT_SIZE
+    saved_parent = mem.read16(KDATA_SEG, cur_base + 4)
+
+    # Restore parent PID & state, reclaim all child FDs, overlays, and MCB blocks
+    mem.write16(KDATA_SEG, KCB_ACTIVE_PID, saved_parent)
+    if saved_parent >= 1 and saved_parent <= PROC_MAX_SLOTS:
+        pbase = KOFF_PROC_TABLE + (saved_parent - 1) * PROC_SLOT_SIZE
+        mem.write16(KDATA_SEG, pbase + 2, 1)
+
+    fs.vfs_close_by_pid(cur_pid)
+    kovl.kovl_cleanup_pid(cur_pid)
+    kmcb.mcb_free_by_owner(cur_pid)
+    mem.fill(KDATA_SEG, cur_base, 0, PROC_SLOT_SIZE)
+    return rc
+
+def kproc_abort_descendants(keep_pid):
+    idx = 0
+    while idx < PROC_MAX_SLOTS:
+        base = KOFF_PROC_TABLE + idx * PROC_SLOT_SIZE
+        pid = mem.read16(KDATA_SEG, base)
+        st = mem.read16(KDATA_SEG, base + 2)
+        if st != 0 and pid > keep_pid:
+            fs.vfs_close_by_pid(pid)
+            kovl.kovl_cleanup_pid(pid)
+            kmcb.mcb_free_by_owner(pid)
+            mem.fill(KDATA_SEG, base, 0, PROC_SLOT_SIZE)
+        elif st != 0 and pid == keep_pid:
+            mem.write16(KDATA_SEG, base + 2, 1)
+        idx = idx + 1
+    mem.write16(KDATA_SEG, KCB_ACTIVE_PID, keep_pid)
+    return 1
+
+def kproc_enum_slot(slot_idx, dst_seg, dst_off):
+    if slot_idx >= PROC_MAX_SLOTS:
+        return 0
+    base = KOFF_PROC_TABLE + slot_idx * PROC_SLOT_SIZE
+    st = mem.read16(KDATA_SEG, base + 2)
+    if dst_off != 0:
+        mem.copy(dst_seg, dst_off, KDATA_SEG, base, PROC_SLOT_SIZE)
+    return st

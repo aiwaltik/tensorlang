@@ -1,0 +1,281 @@
+# ==============================================================================
+# LamaOS Kernel v5.0 - Hierarchical VFS Path Resolver & CWD Builder (vfs_path.tns)
+# Resolves absolute & relative paths across drive prefixes ("A:\...", "a:/..."),
+# mixed '\' and '/' separators, "." and ".." traversal, root ("A:\", "/"), and
+# cluster-chained FAT12 subdirectories using KOFF_VFS_SCRATCH (0x0800:0x2800).
+# ==============================================================================
+
+import cpu
+import mem
+from .fat12_bpb import *
+from .fat12_dir import *
+
+def _vfs_is_sep(b):
+    if b == 92 or b == 47:
+        return 1
+    return 0
+
+def _vfs_is_space(b):
+    if b == 32 or b == 9 or b == 13 or b == 10:
+        return 1
+    return 0
+
+def _vfs_prepare_path(path_seg, path_off):
+    slen = mem.copy_str(KDATA_SEG, SCR_PATH_COPY, path_seg, path_off, 124)
+    if slen == 0:
+        return 0xFFFF
+    start = 0
+    while start < slen:
+        if _vfs_is_space(mem.read8(KDATA_SEG, SCR_PATH_COPY + start)) == 0:
+            break
+        start = start + 1
+    end = slen
+    while end > start:
+        if _vfs_is_space(mem.read8(KDATA_SEG, SCR_PATH_COPY + end - 1)) == 0:
+            break
+        end = end - 1
+    mem.write8(KDATA_SEG, SCR_PATH_COPY + end, 0)
+    if start >= end:
+        return 0xFFFF
+    return SCR_PATH_COPY + start
+
+def _vfs_validate_83_token(seg, off):
+    b0 = mem.read8(seg, off)
+    if b0 == 0 or b0 == 46:
+        return 0
+    dots = 0
+    stem_len = 0
+    ext_len = 0
+    i = 0
+    while i < 30:
+        b = mem.read8(seg, off + i)
+        if b == 0:
+            break
+        if b == 32 or b == 9 or b == 58 or b == 92 or b == 47:
+            return 0
+        if b == 46:
+            dots = dots + 1
+            if dots > 1:
+                return 0
+        else:
+            if dots == 0:
+                stem_len = stem_len + 1
+            else:
+                ext_len = ext_len + 1
+        i = i + 1
+    if stem_len == 0 or stem_len > 8 or ext_len > 3:
+        return 0
+    return mem.format_83(KDATA_SEG, SCR_NAME83_B, seg, off)
+
+def vfs_resolve_entry(path_seg, path_off):
+    p = _vfs_prepare_path(path_seg, path_off)
+    if p == 0xFFFF:
+        return 0xFFFF
+
+    c0 = mem.read8(KDATA_SEG, p)
+    c1 = mem.read8(KDATA_SEG, p + 1)
+    if c1 == 58:
+        if c0 != 65 and c0 != 97:
+            return 0xFFFF
+        p = p + 2
+
+    b = mem.read8(KDATA_SEG, p)
+    if _vfs_is_sep(b) == 1:
+        cur_dir_cl = 0
+        while _vfs_is_sep(mem.read8(KDATA_SEG, p)) == 1:
+            p = p + 1
+        if mem.read8(KDATA_SEG, p) == 0:
+            dir_set_pseudo_dir(0)
+            return 0
+    else:
+        cur_dir_cl = mem.read16(KDATA_SEG, KCB_CWD_CLUSTER)
+        if b == 0:
+            dir_set_pseudo_dir(cur_dir_cl)
+            return 0
+
+    guard = 0
+    while mem.read8(KDATA_SEG, p) != 0 and guard < 32:
+        clen = 0
+        b = mem.read8(KDATA_SEG, p)
+        while b != 0 and _vfs_is_sep(b) == 0:
+            if clen >= 30:
+                return 0xFFFF
+            mem.write8(KDATA_SEG, SCR_COMP_BUF + clen, b)
+            clen = clen + 1
+            p = p + 1
+            b = mem.read8(KDATA_SEG, p)
+        mem.write8(KDATA_SEG, SCR_COMP_BUF + clen, 0)
+
+        had_slash = 0
+        while _vfs_is_sep(mem.read8(KDATA_SEG, p)) == 1:
+            had_slash = 1
+            p = p + 1
+
+        is_last = 0
+        if mem.read8(KDATA_SEG, p) == 0:
+            is_last = 1
+
+        cb0 = mem.read8(KDATA_SEG, SCR_COMP_BUF)
+        cb1 = mem.read8(KDATA_SEG, SCR_COMP_BUF + 1)
+
+        if clen == 1 and cb0 == 46:
+            if is_last == 1:
+                dir_set_pseudo_dir(cur_dir_cl)
+                return 0
+        elif clen == 2 and cb0 == 46 and cb1 == 46:
+            if cur_dir_cl >= FAT12_MIN_CL:
+                fat12_ensure_loaded()
+                cur_dir_cl = dir_get_parent_cluster(cur_dir_cl)
+            else:
+                cur_dir_cl = 0
+            if is_last == 1:
+                dir_set_pseudo_dir(cur_dir_cl)
+                return 0
+        else:
+            if _vfs_validate_83_token(KDATA_SEG, SCR_COMP_BUF) == 0:
+                return 0xFFFF
+            pos = dir_find_in(cur_dir_cl, KDATA_SEG, SCR_COMP_BUF)
+            if pos == 0xFFFF:
+                return 0xFFFF
+            attr = mem.read16(KDATA_SEG, SCR_FOUND_ATTR)
+            next_cl = mem.read16(KDATA_SEG, SCR_FOUND_CLUSTER)
+            if is_last == 1:
+                if had_slash == 1 and (attr & 0x10) == 0:
+                    return 0xFFFF
+                return 0
+            if (attr & 0x10) == 0 or next_cl < FAT12_MIN_CL or next_cl > FAT12_MAX_CL:
+                return 0xFFFF
+            cur_dir_cl = next_cl
+
+        guard = guard + 1
+
+    return 0xFFFF
+
+def vfs_resolve_parent(path_seg, path_off, leaf_dst_seg=0x0800, leaf_dst_off=0x2870):
+    p = _vfs_prepare_path(path_seg, path_off)
+    if p == 0xFFFF:
+        return 0xFFFF
+
+    c0 = mem.read8(KDATA_SEG, p)
+    c1 = mem.read8(KDATA_SEG, p + 1)
+    if c1 == 58:
+        if c0 != 65 and c0 != 97:
+            return 0xFFFF
+        p = p + 2
+
+    b = mem.read8(KDATA_SEG, p)
+    if _vfs_is_sep(b) == 1:
+        cur_dir_cl = 0
+        while _vfs_is_sep(mem.read8(KDATA_SEG, p)) == 1:
+            p = p + 1
+        if mem.read8(KDATA_SEG, p) == 0:
+            return 0xFFFF
+    else:
+        cur_dir_cl = mem.read16(KDATA_SEG, KCB_CWD_CLUSTER)
+        if b == 0:
+            return 0xFFFF
+
+    guard = 0
+    while mem.read8(KDATA_SEG, p) != 0 and guard < 32:
+        clen = 0
+        b = mem.read8(KDATA_SEG, p)
+        while b != 0 and _vfs_is_sep(b) == 0:
+            if clen >= 30:
+                return 0xFFFF
+            mem.write8(KDATA_SEG, SCR_COMP_BUF + clen, b)
+            clen = clen + 1
+            p = p + 1
+            b = mem.read8(KDATA_SEG, p)
+        mem.write8(KDATA_SEG, SCR_COMP_BUF + clen, 0)
+
+        while _vfs_is_sep(mem.read8(KDATA_SEG, p)) == 1:
+            p = p + 1
+
+        is_last = 0
+        if mem.read8(KDATA_SEG, p) == 0:
+            is_last = 1
+
+        cb0 = mem.read8(KDATA_SEG, SCR_COMP_BUF)
+        cb1 = mem.read8(KDATA_SEG, SCR_COMP_BUF + 1)
+
+        if is_last == 1:
+            if _vfs_validate_83_token(KDATA_SEG, SCR_COMP_BUF) == 0:
+                return 0xFFFF
+            mem.copy_str(leaf_dst_seg, leaf_dst_off, KDATA_SEG, SCR_COMP_BUF, 30)
+            mem.write16(KDATA_SEG, SCR_PARENT_CL, cur_dir_cl)
+            return cur_dir_cl
+
+        if clen == 1 and cb0 == 46:
+            cur_dir_cl = cur_dir_cl
+        elif clen == 2 and cb0 == 46 and cb1 == 46:
+            if cur_dir_cl >= FAT12_MIN_CL:
+                fat12_ensure_loaded()
+                cur_dir_cl = dir_get_parent_cluster(cur_dir_cl)
+            else:
+                cur_dir_cl = 0
+        else:
+            if _vfs_validate_83_token(KDATA_SEG, SCR_COMP_BUF) == 0:
+                return 0xFFFF
+            pos = dir_find_in(cur_dir_cl, KDATA_SEG, SCR_COMP_BUF)
+            if pos == 0xFFFF:
+                return 0xFFFF
+            attr = mem.read16(KDATA_SEG, SCR_FOUND_ATTR)
+            next_cl = mem.read16(KDATA_SEG, SCR_FOUND_CLUSTER)
+            if (attr & 0x10) == 0 or next_cl < FAT12_MIN_CL or next_cl > FAT12_MAX_CL:
+                return 0xFFFF
+            cur_dir_cl = next_cl
+
+        guard = guard + 1
+
+    return 0xFFFF
+
+def vfs_is_cluster_ancestor(anc_cl, desc_cl):
+    if anc_cl < FAT12_MIN_CL or anc_cl > FAT12_MAX_CL:
+        return 0
+    cur = desc_cl
+    guard = 0
+    while cur >= FAT12_MIN_CL and cur <= FAT12_MAX_CL and guard < 16:
+        if cur == anc_cl:
+            return 1
+        cur = dir_get_parent_cluster(cur)
+        guard = guard + 1
+    return 0
+
+def vfs_rebuild_cwd_str(target_cl):
+    if target_cl < FAT12_MIN_CL or target_cl > FAT12_MAX_CL:
+        mem.write8(KDATA_SEG, KOFF_CWD_STR, 65)
+        mem.write8(KDATA_SEG, KOFF_CWD_STR + 1, 58)
+        mem.write8(KDATA_SEG, KOFF_CWD_STR + 2, 92)
+        mem.write8(KDATA_SEG, KOFF_CWD_STR + 3, 0)
+        return 3
+
+    fat12_ensure_loaded()
+    depth = 0
+    cur = target_cl
+    while cur >= FAT12_MIN_CL and cur <= FAT12_MAX_CL and depth < 12:
+        mem.write16(KDATA_SEG, SCR_CWD_BUILD + depth * 2, cur)
+        depth = depth + 1
+        cur = dir_get_parent_cluster(cur)
+
+    mem.write8(KDATA_SEG, KOFF_CWD_STR, 65)
+    mem.write8(KDATA_SEG, KOFF_CWD_STR + 1, 58)
+    pos = 2
+    parent = 0
+    i = depth
+    while i > 0:
+        i = i - 1
+        child = mem.read16(KDATA_SEG, SCR_CWD_BUILD + i * 2)
+        if dir_find_child_name_by_cluster(parent, child, KDATA_SEG, SCR_TMP_NAME) == 0:
+            break
+        if pos < 114:
+            mem.write8(KDATA_SEG, KOFF_CWD_STR + pos, 92)
+            pos = pos + 1
+            nlen = mem.copy_str(KDATA_SEG, KOFF_CWD_STR + pos, KDATA_SEG, SCR_TMP_NAME, 12)
+            pos = pos + nlen
+        parent = child
+
+    if pos == 2:
+        mem.write8(KDATA_SEG, KOFF_CWD_STR + 2, 92)
+        pos = 3
+    mem.write8(KDATA_SEG, KOFF_CWD_STR + pos, 0)
+    return pos

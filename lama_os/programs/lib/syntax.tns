@@ -1,0 +1,31 @@
+import color
+
+ASM_OPCODES_1 = " mov int ret retf jmp je jne jz jnz jg jl jge jle ja jb jc jnc cmp add sub inc dec push pop pusha popa call "
+ASM_OPCODES_2 = " shl shr and or xor not neg inc dec int ret iret cli sti cld std nop hlt loop xchg "
+
+ASM_REGS_STR = " ax bx cx dx si di sp bp al ah bl bh cl ch dl dh cs ds es ss "
+
+ASM_DIRS_STR = " org db dw dd equ times section bits "
+
+TNS_KEYWORDS_1 = " def class return if elif else while for in break continue pass try except finally raise import from lambda "
+TNS_KEYWORDS_2 = " True False None and or not in is print len range str int ord chr Window Button Panel FlexBox Grid ProgressBar Taskbar DesktopIcon use_tcss App FlexRow FlexCol Card Toolbar StatusBar TabBar ListView TableView MessageBox ConfirmBox Toast tlcc "
+
+def classify_code_word(w_str):
+    w_low = w_str.lower()
+    padded = " " + w_low + " "
+    if ASM_OPCODES_1.find(padded) >= 0 or ASM_OPCODES_2.find(padded) >= 0:
+        return 1
+    padded_cs = " " + w_str + " "
+    if TNS_KEYWORDS_1.find(padded_cs) >= 0 or TNS_KEYWORDS_2.find(padded_cs) >= 0:
+        return 1
+    if ASM_REGS_STR.find(padded) >= 0:
+        return 2
+    if ASM_DIRS_STR.find(padded) >= 0:
+        return 3
+    return 0
+
+def is_digit_char(ch_code):
+    return 48 <= ch_code <= 57
+
+def is_word_char(ch_code):
+    return (65 <= ch_code <= 90) or (97 <= ch_code <= 122) or (48 <= ch_code <= 57) or ch_code == 95

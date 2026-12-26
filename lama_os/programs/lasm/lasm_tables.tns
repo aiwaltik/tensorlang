@@ -1,0 +1,512 @@
+# ==============================================================================
+# LamaOS v5.0 LASM - Tables & Fast Dict-Free Lexical Helpers (lasm_tables.tns)
+# ==============================================================================
+import cpu
+
+
+class AsmSyntaxError(Exception):
+    pass
+
+
+HEX_CHARS = "0123456789ABCDEF"
+
+
+def syntax_err(line_no: int, msg: str):
+    raise AsmSyntaxError(f"Line {line_no}: {msg}")
+
+
+def syntax_err_tok(line_no: int, msg: str, tok: str):
+    raise AsmSyntaxError(f"Line {line_no}: {msg} '{tok}'")
+
+
+def to_hex_byte(val: int) -> str:
+    v = val & 255
+    hi = cpu.shr(v, 4) & 15
+    lo = v & 15
+    return HEX_CHARS[hi] + HEX_CHARS[lo]
+
+
+def to_hex_word_be(val: int) -> str:
+    v = val & 65535
+    return to_hex_byte(cpu.shr(v, 8)) + to_hex_byte(v & 255)
+
+
+def char_to_digit(code: int) -> int:
+    if 48 <= code <= 57:
+        return code - 48
+    if 65 <= code <= 70:
+        return code - 55
+    if 97 <= code <= 102:
+        return code - 87
+    return -1
+
+
+def is_ws(code: int) -> int:
+    if code == 32 or code == 9 or code == 13 or code == 10:
+        return 1
+    return 0
+
+
+def is_ident_start(code: int) -> int:
+    if (65 <= code <= 90) or (97 <= code <= 122) or code == 95 or code == 46:
+        return 1
+    return 0
+
+
+def is_ident_char(code: int) -> int:
+    if is_ident_start(code) == 1 or (48 <= code <= 57) or code == 36:
+        return 1
+    return 0
+
+
+def trim_ws(s: str) -> str:
+    n = len(s)
+    a = 0
+    while a < n and is_ws(ord(s[a])) == 1:
+        a = a + 1
+    b = n
+    while b > a and is_ws(ord(s[b - 1])) == 1:
+        b = b - 1
+    if a == 0 and b == n:
+        return s
+    if a >= b:
+        return ""
+    return s[a:b]
+
+
+def strip_asm_comment(raw_line: str) -> str:
+    n = len(raw_line)
+    in_q = 0
+    i = 0
+    while i < n:
+        c = ord(raw_line[i])
+        if in_q != 0:
+            if c == 92 and i + 1 < n:
+                i = i + 2
+            else:
+                if c == in_q:
+                    in_q = 0
+                i = i + 1
+        else:
+            if c == 34 or c == 39:
+                in_q = c
+                i = i + 1
+            elif c == 59:
+                return trim_ws(raw_line[:i])
+            else:
+                i = i + 1
+    return trim_ws(raw_line)
+
+
+def find_top_comma(s: str, start_idx: int) -> int:
+    n = len(s)
+    in_q = 0
+    i = start_idx
+    while i < n:
+        c = ord(s[i])
+        if in_q != 0:
+            if c == 92 and i + 1 < n:
+                i = i + 2
+            else:
+                if c == in_q:
+                    in_q = 0
+                i = i + 1
+        else:
+            if c == 34 or c == 39:
+                in_q = c
+            elif c == 44:
+                return i
+            i = i + 1
+    return -1
+
+
+def split_first_word(s: str, want_rest: int) -> str:
+    t = trim_ws(s)
+    n = len(t)
+    i = 0
+    while i < n and is_ws(ord(t[i])) == 0:
+        i = i + 1
+    if want_rest == 0:
+        return t[:i]
+    return trim_ws(t[i:])
+
+
+def pack2_lower(s: str) -> int:
+    if len(s) != 2:
+        return 0
+    c0 = ord(s[0])
+    c1 = ord(s[1])
+    if 65 <= c0 <= 90:
+        c0 = c0 + 32
+    if 65 <= c1 <= 90:
+        c1 = c1 + 32
+    return cpu.shl(c0, 8) | c1
+
+
+def get_reg8(name_s: str) -> int:
+    w = pack2_lower(name_s)
+    if w == 0:
+        return -1
+    if w == 0x616C:
+        return 0
+    if w == 0x636C:
+        return 1
+    if w == 0x646C:
+        return 2
+    if w == 0x626C:
+        return 3
+    if w == 0x6168:
+        return 4
+    if w == 0x6368:
+        return 5
+    if w == 0x6468:
+        return 6
+    if w == 0x6268:
+        return 7
+    return -1
+
+
+def get_reg16(name_s: str) -> int:
+    w = pack2_lower(name_s)
+    if w == 0:
+        return -1
+    if w == 0x6178:
+        return 0
+    if w == 0x6378:
+        return 1
+    if w == 0x6478:
+        return 2
+    if w == 0x6278:
+        return 3
+    if w == 0x7370:
+        return 4
+    if w == 0x6270:
+        return 5
+    if w == 0x7369:
+        return 6
+    if w == 0x6469:
+        return 7
+    return -1
+
+
+def get_sreg(name_s: str) -> int:
+    w = pack2_lower(name_s)
+    if w == 0:
+        return -1
+    if w == 0x6573:
+        return 0
+    if w == 0x6373:
+        return 1
+    if w == 0x7373:
+        return 2
+    if w == 0x6473:
+        return 3
+    return -1
+
+
+def get_seg_prefix(sreg_idx: int) -> int:
+    if sreg_idx == 0:
+        return 0x26
+    if sreg_idx == 1:
+        return 0x2E
+    if sreg_idx == 2:
+        return 0x36
+    if sreg_idx == 3:
+        return 0x3E
+    return 0
+
+
+def get_simple_op(op: str) -> int:
+    if op == "nop":
+        return 0x90
+    if op == "iret":
+        return 0xCF
+    if op == "cli":
+        return 0xFA
+    if op == "sti":
+        return 0xFB
+    if op == "hlt":
+        return 0xF4
+    if op == "cld":
+        return 0xFC
+    if op == "std":
+        return 0xFD
+    if op == "pusha":
+        return 0x60
+    if op == "popa":
+        return 0x61
+    if op == "pushf":
+        return 0x9C
+    if op == "popf":
+        return 0x9D
+    if op == "lodsb":
+        return 0xAC
+    if op == "lodsw":
+        return 0xAD
+    if op == "stosb":
+        return 0xAA
+    if op == "stosw":
+        return 0xAB
+    if op == "movsb":
+        return 0xA4
+    if op == "movsw":
+        return 0xA5
+    if op == "cmpsb":
+        return 0xA6
+    if op == "cmpsw":
+        return 0xA7
+    if op == "scasb":
+        return 0xAE
+    if op == "scasw":
+        return 0xAF
+    if op == "cbw":
+        return 0x98
+    if op == "cwd":
+        return 0x99
+    if op == "stc":
+        return 0xF9
+    if op == "clc":
+        return 0xF8
+    if op == "cmc":
+        return 0xF5
+    if op == "lahf":
+        return 0x9F
+    if op == "sahf":
+        return 0x9E
+    if op == "xlatb" or op == "xlat":
+        return 0xD7
+    return -1
+
+
+def get_rep_prefix(op: str) -> int:
+    if op == "rep" or op == "repe" or op == "repz":
+        return 0xF3
+    if op == "repne" or op == "repnz":
+        return 0xF2
+    return -1
+
+
+def get_jcc_code(op: str) -> int:
+    if len(op) < 2 or ord(op[0]) != 106:
+        return -1
+    if op == "jo":
+        return 0
+    if op == "jno":
+        return 1
+    if op == "jb" or op == "jc" or op == "jnae":
+        return 2
+    if op == "jae" or op == "jnb" or op == "jnc":
+        return 3
+    if op == "je" or op == "jz":
+        return 4
+    if op == "jne" or op == "jnz":
+        return 5
+    if op == "jbe" or op == "jna":
+        return 6
+    if op == "ja" or op == "jnbe":
+        return 7
+    if op == "js":
+        return 8
+    if op == "jns":
+        return 9
+    if op == "jp" or op == "jpe":
+        return 10
+    if op == "jnp" or op == "jpo":
+        return 11
+    if op == "jl" or op == "jnge":
+        return 12
+    if op == "jge" or op == "jnl":
+        return 13
+    if op == "jle" or op == "jng":
+        return 14
+    if op == "jg" or op == "jnle":
+        return 15
+    return -1
+
+
+def get_loop_op(op: str) -> int:
+    if op == "loop":
+        return 0xE2
+    if op == "loope" or op == "loopz":
+        return 0xE1
+    if op == "loopne" or op == "loopnz":
+        return 0xE0
+    if op == "jcxz":
+        return 0xE3
+    return -1
+
+
+def get_alu_idx(op: str) -> int:
+    if op == "add":
+        return 0
+    if op == "or":
+        return 1
+    if op == "adc":
+        return 2
+    if op == "sbb":
+        return 3
+    if op == "and":
+        return 4
+    if op == "sub":
+        return 5
+    if op == "xor":
+        return 6
+    if op == "cmp":
+        return 7
+    return -1
+
+
+def get_unary_subop(op: str) -> int:
+    if op == "not":
+        return 2
+    if op == "neg":
+        return 3
+    if op == "mul":
+        return 4
+    if op == "imul":
+        return 5
+    if op == "div":
+        return 6
+    if op == "idiv":
+        return 7
+    return -1
+
+
+def get_shift_subop(op: str) -> int:
+    if op == "rol":
+        return 0
+    if op == "ror":
+        return 1
+    if op == "rcl":
+        return 2
+    if op == "rcr":
+        return 3
+    if op == "shl" or op == "sal":
+        return 4
+    if op == "shr":
+        return 5
+    if op == "sar":
+        return 7
+    return -1
+
+
+def is_directive_kw(low_tok: str) -> int:
+    if low_tok == "db" or low_tok == "dw" or low_tok == "resb" or low_tok == "resw":
+        return 1
+    if low_tok == "equ" or low_tok == "times":
+        return 1
+    return 0
+
+
+g_parsed_int_ok = 0
+
+
+def is_parsed_int_ok() -> int:
+    return g_parsed_int_ok
+
+
+def parse_single_int(tok_raw: str) -> int:
+    global g_parsed_int_ok
+    g_parsed_int_ok = 0
+    s = trim_ws(tok_raw)
+    n = len(s)
+    if n == 0:
+        return 0
+
+    sign = 1
+    if ord(s[0]) == 45:
+        sign = -1
+        s = trim_ws(s[1:])
+        n = len(s)
+    elif ord(s[0]) == 43:
+        s = trim_ws(s[1:])
+        n = len(s)
+
+    if n == 0:
+        return 0
+
+    c0 = ord(s[0])
+    if (c0 == 39 or c0 == 34) and n >= 3 and ord(s[n - 1]) == c0:
+        if ord(s[1]) == 92 and n >= 4:
+            esc = ord(s[2]) & 255
+            v_esc = esc
+            if esc == 110:
+                v_esc = 10
+            elif esc == 114:
+                v_esc = 13
+            elif esc == 116:
+                v_esc = 9
+            elif esc == 48:
+                v_esc = 0
+            g_parsed_int_ok = 1
+            return (v_esc & 255) * sign
+        g_parsed_int_ok = 1
+        return (ord(s[1]) & 255) * sign
+
+    if n >= 3 and c0 == 48 and (ord(s[1]) == 120 or ord(s[1]) == 88):
+        val = 0
+        i = 2
+        while i < n:
+            d = char_to_digit(ord(s[i]))
+            if d < 0:
+                return 0
+            val = (cpu.shl(val, 4) + d) & 65535
+            i = i + 1
+        g_parsed_int_ok = 1
+        if sign < 0:
+            return (0 - val) & 65535
+        return val
+
+    if n >= 3 and c0 == 48 and (ord(s[1]) == 98 or ord(s[1]) == 66):
+        val_b = 0
+        i = 2
+        while i < n:
+            cb = ord(s[i])
+            if cb == 95:
+                i = i + 1
+            elif cb == 48 or cb == 49:
+                val_b = (cpu.shl(val_b, 1) + (cb - 48)) & 65535
+                i = i + 1
+            else:
+                return 0
+        g_parsed_int_ok = 1
+        if sign < 0:
+            return (0 - val_b) & 65535
+        return val_b
+
+    last_c = ord(s[n - 1])
+    if n >= 2 and (last_c == 104 or last_c == 72) and (48 <= c0 <= 57):
+        val_h = 0
+        i = 0
+        while i < n - 1:
+            d = char_to_digit(ord(s[i]))
+            if d < 0:
+                return 0
+            val_h = (cpu.shl(val_h, 4) + d) & 65535
+            i = i + 1
+        g_parsed_int_ok = 1
+        if sign < 0:
+            return (0 - val_h) & 65535
+        return val_h
+
+    val_d = 0
+    i = 0
+    while i < n:
+        cd = ord(s[i])
+        if cd < 48 or cd > 57:
+            return 0
+        val_d = val_d * 10 + (cd - 48)
+        i = i + 1
+    g_parsed_int_ok = 1
+    if sign < 0:
+        return 0 - val_d
+    return val_d
+
+
+def check_pure_int8(expr_s: str) -> int:
+    v = parse_single_int(expr_s)
+    if g_parsed_int_ok == 0:
+        return 0
+    if -128 <= v <= 127:
+        return 1
+    return 0

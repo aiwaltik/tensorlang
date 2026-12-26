@@ -1,0 +1,146 @@
+# ==============================================================================
+# LamaOS Kernel v5.0 - Kernel Control Block & Segment 0x0800 Memory Map (kcb.tns)
+# Physical 0x08000..0x0FFFF (32 KB, strictly < 0x10000 64 KB DMA boundary):
+#   0x0000..0x007F: KernelControlBlock (KCB, 128 B)
+#   0x0080..0x00FF: Active CWD ASCIIZ path ("A:\", "A:\BIN", "A:\HOME", ...)
+#   0x0100..0x01FF: Unified CLI argv buffer (shared with 0x0000:0x0500)
+#   0x0200..0x02FF: ProcessTable (8 slots * 32 B)
+#   0x0300..0x033F: TCBTable (4 kernel worker slots * 16 B)
+#   0x0340..0x03BF: KernelTimers (8 slots * 16 B)
+#   0x03C0..0x03FF: ToastState (64 B)
+#   0x0400..0x15FF: Resident FAT12 table cache (9 sectors = 4,608 B)
+#   0x1600..0x1DFF: DMA-safe disk bounce buffers (4 sectors = 2,048 B)
+#   0x1E00..0x25FF: Circular dmesg kernel ring buffer (2,048 B)
+#   0x2600..0x27FF: System clipboard buffer (512 B)
+#   0x2800..0x29FF: VFS path & directory traversal scratch (512 B)
+#   0x2A00..0x2DFF: VFS Open File Descriptor Table (16 FDs * 64 B = 1,024 B)
+#   0x2E00..0x35FF: kenv 16-slot environment store (16 * 128 B = 2,048 B)
+#   0x3600..0x41FF: kipc 8-channel FIFO message queues (3,072 B)
+#   0x4200..0x43FF: Virtual desktops & free-list heap metadata (0x43E0)
+#   0x4400..0x7FFF: Coalescing kernel free-list heap (15,360 B)
+# ==============================================================================
+
+import cpu
+import mem
+
+KDATA_SEG = 0x0800
+KERNEL_CODE_SEG = 0x1000
+SYSUI_SEG = 0x2000
+SYSNET_SEG = 0x2800
+
+KCB_MAGIC = 0x0000
+KCB_VER = 0x0002
+KCB_TICKS_LO = 0x0004
+KCB_TICKS_HI = 0x0006
+KCB_SYSCALLS = 0x0008
+KCB_BOOT_CNT = 0x000A
+KCB_PCI_CNT = 0x000C
+KCB_DRV_MASK = 0x000E
+KCB_HEAP_LOCK = 0x0010
+KCB_TASK_LOCK = 0x0012
+KCB_FS_LOCK = 0x0014
+KCB_NIC_STATUS = 0x0016
+KCB_SOUND_MUTE = 0x0018
+KCB_ACTIVE_PID = 0x001A
+KCB_VIDEO_FRAMES = 0x001C
+KCB_SYSUI_READY = 0x001E
+KCB_SYSNET_READY = 0x0020
+KCB_MOUSE_X = 0x0022
+KCB_MOUSE_Y = 0x0024
+KCB_MOUSE_BTNS = 0x0026
+KCB_MOUSE_SEQ = 0x0028
+KCB_CWD_CLUSTER = 0x002A
+KCB_CLIP_LEN = 0x002C
+KCB_KLOG_HEAD = 0x002E
+KCB_KLOG_LEN = 0x0030
+KCB_IN_BIOS = 0x0032
+KCB_MCB_LOW = 0x0034
+KCB_MCB_HIGH = 0x0036
+KCB_FAT_VALID = 0x0038
+KCB_ACTIVE_DESKTOP = 0x003A
+
+KOFF_CWD_STR = 0x0080
+KOFF_ARGV_STR = 0x0100
+KOFF_PROC_TABLE = 0x0200
+KOFF_TCB_TABLE = 0x0300
+KOFF_TIMERS = 0x0340
+KOFF_TOAST = 0x03C0
+KOFF_FAT_CACHE = 0x0400
+KOFF_DMA_SEC0 = 0x1600
+KOFF_DMA_DIR = 0x1800
+KOFF_DMA_STAGE = 0x1A00
+KOFF_DMESG_BUF = 0x1E00
+KOFF_CLIP_BUF = 0x2600
+KOFF_VFS_SCRATCH = 0x2800
+KOFF_VFS_FDT = 0x2A00
+KOFF_KENV_TABLE = 0x2E00
+KOFF_KIPC_QUEUES = 0x3600
+KOFF_KIPC_META = 0x3E00
+KOFF_VDESKTOPS = 0x4200
+KOFF_KHEAP_HDR = 0x43E0
+KOFF_KHEAP_BASE = 0x4400
+KOFF_KHEAP_LIMIT = 0x7FFF
+
+@mem.struct(seg=0x0800)
+class KernelControlBlock:
+    magic: u16
+    version: u16
+    ticks_lo: u16
+    ticks_hi: u16
+    syscalls: u16
+    boot_cnt: u16
+    pci_cnt: u16
+    drv_mask: u16
+    heap_lock: u16
+    task_lock: u16
+    fs_lock: u16
+    nic_status: u16
+    sound_mute: u16
+    active_pid: u16
+    video_frames: u16
+    sysui_ready: u16
+    sysnet_ready: u16
+    mouse_x: u16
+    mouse_y: u16
+    mouse_btns: u16
+    mouse_seq: u16
+    cwd_cluster: u16
+    clip_len: u16
+    klog_head: u16
+    klog_len: u16
+    in_bios: u16
+    mcb_low: u16
+    mcb_high: u16
+    fat_valid: u16
+    active_desktop: u16
+
+def kcb_init():
+    mem.fill(0x0800, 0x0000, 0, 0x0400)
+    mem.write16(0x0800, KCB_MAGIC, 0x4C4B)
+    mem.write16(0x0800, KCB_VER, 0x0500)
+    mem.write16(0x0800, KCB_MOUSE_X, 160)
+    mem.write16(0x0800, KCB_MOUSE_Y, 100)
+    mem.write8(0x0800, KOFF_CWD_STR, 65)
+    mem.write8(0x0800, KOFF_CWD_STR + 1, 58)
+    mem.write8(0x0800, KOFF_CWD_STR + 2, 92)
+    mem.write8(0x0800, KOFF_CWD_STR + 3, 0)
+    mem.write8(0x0800, KOFF_ARGV_STR, 0)
+    mem.write8(0x0000, 0x0500, 0)
+
+def kcb_set_argv_far(src_seg, src_off):
+    clen = mem.copy_str(0x0800, KOFF_ARGV_STR, src_seg, src_off, 240)
+    mem.copy_str(0x0000, 0x0500, 0x0800, KOFF_ARGV_STR, 240)
+    return clen
+
+def kcb_sync_argv_from_bda():
+    if mem.read8(0x0000, 0x0500) != 0:
+        mem.copy_str(0x0800, KOFF_ARGV_STR, 0x0000, 0x0500, 240)
+    return mem.str_len(0x0800, KOFF_ARGV_STR, 240)
+
+def kcb_get_argv_far(dst_seg, dst_off, max_len):
+    m = max_len
+    if m == 0 or m > 240:
+        m = 240
+    if mem.read8(0x0800, KOFF_ARGV_STR) == 0 and mem.read8(0x0000, 0x0500) != 0:
+        mem.copy_str(0x0800, KOFF_ARGV_STR, 0x0000, 0x0500, 240)
+    return mem.copy_str(dst_seg, dst_off, 0x0800, KOFF_ARGV_STR, m)

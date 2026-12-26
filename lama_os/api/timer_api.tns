@@ -1,0 +1,22 @@
+import irq
+import mem
+
+SYS_TIMER = 28
+
+def timer_ticks():
+    return irq.syscall(1, 0, 0, 0)
+
+def timer_seconds():
+    return irq.syscall(1, 0, 0, 0) // 18
+
+def timer_set(slot, interval_ticks):
+    return irq.syscall(28, slot, interval_ticks, 0)
+
+def timer_every(interval_ticks, slot=0):
+    base = 0x9940 + (slot & 7) * 16
+    if mem.read16(0x1000, base) == 0:
+        irq.syscall(28, slot, interval_ticks, 0)
+    return irq.syscall(28, slot, interval_ticks, 1)
+
+def timer_stop(slot):
+    return irq.syscall(28, slot, 0, 2)

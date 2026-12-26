@@ -1,0 +1,98 @@
+# ==============================================================================
+# LamaOS Kernel v5.0 - 8-Channel FIFO Ring IPC Bus (kipc.tns)
+# Segment 0x0800 Layout:
+#   0x3600..0x3DFF: 8 channels * 4 FIFO slots * 64 bytes = 2,048 bytes
+#   0x3E00..0x3E7F: 8 channel metadata headers * 16 bytes
+#     +0: head (u16), +2: tail (u16), +4: queued (u16), +6: total_sent (u16),
+#     +8: last_len (u16), +10: sender_ds (u16)
+# ==============================================================================
+
+import cpu
+import mem
+import sync
+from kcb import KDATA_SEG, KOFF_KIPC_QUEUES, KOFF_KIPC_META
+
+KIPC_CHANNELS = 8
+KIPC_DEPTH = 4
+KIPC_MSG_SIZE = 64
+
+def _chan_buf_off(ch, slot):
+    return KOFF_KIPC_QUEUES + ((ch & 7) * 256) + ((slot & 3) * KIPC_MSG_SIZE)
+
+def _chan_meta_off(ch):
+    return KOFF_KIPC_META + ((ch & 7) * 16)
+
+def kipc_send(ch, src_seg, src_off):
+    c = ch & 7
+    meta = _chan_meta_off(c)
+    fl = sync.enter_critical()
+    tail = mem.read16(KDATA_SEG, meta + 2) & 3
+    queued = mem.read16(KDATA_SEG, meta + 4)
+    head = mem.read16(KDATA_SEG, meta) & 3
+
+    dst_off = _chan_buf_off(c, tail)
+    mem.fill(KDATA_SEG, dst_off, 0, KIPC_MSG_SIZE)
+    mlen = mem.copy_str(KDATA_SEG, dst_off, src_seg, src_off, 63)
+
+    tail = (tail + 1) & 3
+    if queued >= KIPC_DEPTH:
+        head = (head + 1) & 3
+    else:
+        queued = queued + 1
+
+    total = mem.read16(KDATA_SEG, meta + 6) + 1
+    mem.write16(KDATA_SEG, meta, head)
+    mem.write16(KDATA_SEG, meta + 2, tail)
+    mem.write16(KDATA_SEG, meta + 4, queued)
+    mem.write16(KDATA_SEG, meta + 6, total)
+    mem.write16(KDATA_SEG, meta + 8, mlen)
+    mem.write16(KDATA_SEG, meta + 10, src_seg)
+    sync.exit_critical(fl)
+    return mlen
+
+def kipc_recv(ch, dst_seg, dst_off):
+    c = ch & 7
+    meta = _chan_meta_off(c)
+    fl = sync.enter_critical()
+    queued = mem.read16(KDATA_SEG, meta + 4)
+    head = mem.read16(KDATA_SEG, meta) & 3
+    if queued == 0:
+        tail = mem.read16(KDATA_SEG, meta + 2) & 3
+        last_slot = (tail + 3) & 3
+        src_off = _chan_buf_off(c, last_slot)
+        n = mem.copy_str(dst_seg, dst_off, KDATA_SEG, src_off, 63)
+        sync.exit_critical(fl)
+        return n
+    src_off = _chan_buf_off(c, head)
+    n = mem.copy_str(dst_seg, dst_off, KDATA_SEG, src_off, 63)
+    head = (head + 1) & 3
+    mem.write16(KDATA_SEG, meta, head)
+    mem.write16(KDATA_SEG, meta + 4, queued - 1)
+    sync.exit_critical(fl)
+    return n
+
+def kipc_stat(ch):
+    c = ch & 7
+    meta = _chan_meta_off(c)
+    return mem.read16(KDATA_SEG, meta + 6)
+
+def kipc_pending(ch):
+    c = ch & 7
+    meta = _chan_meta_off(c)
+    return mem.read16(KDATA_SEG, meta + 4)
+
+def kipc_clear(ch):
+    c = ch & 7
+    meta = _chan_meta_off(c)
+    fl = sync.enter_critical()
+    mem.fill(KDATA_SEG, KOFF_KIPC_QUEUES + (c * 256), 0, 256)
+    mem.write16(KDATA_SEG, meta, 0)
+    mem.write16(KDATA_SEG, meta + 2, 0)
+    mem.write16(KDATA_SEG, meta + 4, 0)
+    mem.write16(KDATA_SEG, meta + 8, 0)
+    sync.exit_critical(fl)
+    return 1
+
+def kipc_init():
+    mem.fill(KDATA_SEG, KOFF_KIPC_QUEUES, 0, 2048 + 128)
+    kipc_send(0, cpu.ds(), mem.addr("Kernel_v5.0_Ready"))

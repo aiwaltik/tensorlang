@@ -1,0 +1,82 @@
+# ==============================================================================
+# LamaOS Kernel v5.0 - 32-Bit PIT Timer Hook (INT 0x1C) & CPU Fault/Panic Handler
+# ==============================================================================
+
+import cpu
+import mem
+import irq
+import bios
+import vram
+import serial
+import speaker
+from kcb import (
+    KDATA_SEG, KCB_MAGIC, KCB_TICKS_LO, KCB_TICKS_HI,
+    KCB_ACTIVE_PID, KCB_IN_BIOS, KOFF_TCB_TABLE
+)
+
+@irq.handler(0x1C)
+def ktimer_isr():
+    lo = mem.read16(KDATA_SEG, KCB_TICKS_LO)
+    nxt_lo = (lo + 1) & 0xFFFF
+    mem.write16(KDATA_SEG, KCB_TICKS_LO, nxt_lo)
+    if nxt_lo == 0:
+        hi = mem.read16(KDATA_SEG, KCB_TICKS_HI)
+        mem.write16(KDATA_SEG, KCB_TICKS_HI, (hi + 1) & 0xFFFF)
+
+    # Lightweight background watchdog/telemetry heartbeat when not inside BIOS INT 13h
+    if mem.read16(KDATA_SEG, KCB_IN_BIOS) == 0 and (nxt_lo & 0x0F) == 0:
+        slot = cpu.shr(nxt_lo, 4) & 3
+        tcb_off = KOFF_TCB_TABLE + slot * 16
+        st = mem.read16(KDATA_SEG, tcb_off + 8)
+        if st == 1:
+            runs = mem.read16(KDATA_SEG, tcb_off + 10) + 1
+            mem.write16(KDATA_SEG, tcb_off + 10, runs)
+
+def render_panic_screen(title_str, vec_num, ax_val, bx_val, cx_val, dx_val):
+    serial.log_line("[PANIC] " + title_str)
+    c_cs = irq.caller_cs()
+    c_ds = irq.caller_ds()
+    c_ss = irq.caller_ss()
+    c_sp = irq.caller_sp()
+    magic = mem.read16(KDATA_SEG, KCB_MAGIC)
+    pid = mem.read16(KDATA_SEG, KCB_ACTIVE_PID)
+    serial.log_line("[PANIC] vec=" + str(vec_num) + " pid=" + str(pid) + " cs=" + ustr(c_cs) + " ss=" + ustr(c_ss) + " sp=" + ustr(c_sp))
+
+    bios.set_mode(0x03)
+    speaker.beep(440, 400)
+    speaker.beep(330, 600)
+
+    vram.text_clear(0x4F)
+    vram.text_fill_row(0, 32, 0x74)
+    vram.text_puts(0, 2, "LAMAOS v5.0 KERNEL PANIC / CPU FAULT HANDLER", 0x74)
+    vram.text_box(2, 2, 21, 77, 0x4E)
+    vram.text_puts(2, 4, "[ " + title_str + " ]", 0x4E)
+
+    vram.text_puts(4, 5, "Exception Vector : INT " + str(vec_num) + "    Active PID : " + str(pid), 0x4F)
+    vram.text_puts(6, 5, "Caller CS : " + ustr(c_cs) + "    Caller DS : " + ustr(c_ds), 0x4F)
+    vram.text_puts(8, 5, "Caller SS : " + ustr(c_ss) + "    Caller SP : " + ustr(c_sp), 0x4F)
+    vram.text_puts(10, 5, "Reg AX    : " + ustr(ax_val) + "    Reg BX    : " + ustr(bx_val), 0x4F)
+    vram.text_puts(12, 5, "Reg CX    : " + ustr(cx_val) + "    Reg DX    : " + ustr(dx_val), 0x4F)
+    vram.text_puts(14, 5, "KCB Magic [0800:0000] : " + ustr(magic) + " (Expected 19531 = 0x4C4B)", 0x4E)
+    vram.text_puts(18, 5, "Press [C] to Recover/Continue or [R] for Warm Reboot...", 0x4E)
+
+    while True:
+        k = bios.get_ascii()
+        if k == 82 or k == 114:
+            bios.warm_reboot()
+        if k == 67 or k == 99:
+            vram.text_clear(0x07)
+            break
+
+@irq.handler(0x00)
+def kfault_div0_isr(ax, bx, cx, dx):
+    render_panic_screen("EXCEPTION 0x00: DIVIDE BY ZERO FAULT", 0, ax, bx, cx, dx)
+
+@irq.handler(0x06)
+def kfault_ud2_isr(ax, bx, cx, dx):
+    render_panic_screen("EXCEPTION 0x06: INVALID OPCODE / KERNEL FAULT", 6, ax, bx, cx, dx)
+
+def init_panic_and_timer():
+    irq.install(0x1C, ktimer_isr)
+    irq.install(0x00, kfault_div0_isr)
+    irq.install(0x06, kfault_ud2_isr)

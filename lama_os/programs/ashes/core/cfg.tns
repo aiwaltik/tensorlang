@@ -1,0 +1,79 @@
+# ==============================================================================
+# core/cfg.tns - Shared constants for Ashes of Sector 7
+# ==============================================================================
+
+# Screen & memory segments
+SHADOW_SEG = 0x8000
+VRAM_SEG   = 0xA000
+VIEW_PX_H  = 160
+HUD_Y      = 160
+HUD_H      = 40
+SPR_W      = 32
+SPR_H      = 32
+SPR_BYTES  = 1024
+
+# Tile IDs (matching tools/ashes_tools/map_builder.py)
+T_SAND     = 0
+T_CONCRETE = 1
+T_WALL     = 2
+T_DOOR     = 3
+T_RAD      = 4
+T_ROAD     = 5
+T_TERM     = 6
+T_CRATE    = 7
+T_EXIT     = 8
+T_DOOR_OP  = 9
+
+# UI / Fallback Palette Indices (matching CORE.SPR)
+C_BLACK   = 0
+C_DARK    = 1
+C_STEEL   = 2
+C_GRAY    = 3
+C_WHITE   = 4
+C_PHOS    = 5
+C_PHOS_DK = 6
+C_AMBER   = 7
+C_RED     = 8
+C_BLUE    = 9
+C_SAND    = 10
+C_CONC    = 12
+C_WALL    = 14
+C_WALL_HI = 15
+
+# Hover target kinds
+HOV_NONE  = 0
+HOV_FLOOR = 1
+HOV_OBJ   = 2
+HOV_NPC   = 3
+HOV_ENEMY = 4
+
+# Map / Entity limits
+MAX_MAP_CELLS = 384       # 24x16
+MAX_NPCS      = 16
+MAX_OBJECTS   = 16
+MAX_TRIGS     = 8
+
+# Item IDs (matching tools/ashes_tools/item_compiler.py)
+ITEM_PM9     = 1
+ITEM_CARBINE = 2
+ITEM_CROWBAR = 3
+ITEM_JACKET  = 4
+ITEM_STIM    = 5
+ITEM_ANTIRAD = 6
+ITEM_AMMO9   = 7
+ITEM_KEYCARD = 8
+ITEM_MFS     = 9
+
+MAX_INV     = 8
+ITEM_REC_SZ = 14
+
+# Overlay box coordinates
+DLG_X = 12
+DLG_Y = 20
+DLG_W = 296
+DLG_H = 122
+
+RPG_X = 10
+RPG_Y = 12
+RPG_W = 300
+RPG_H = 138

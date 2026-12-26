@@ -1,0 +1,823 @@
+# ==============================================================================
+# LamaFontEdit v5.0 - Interactive 8x16 Bitmap Glyph Studio (Full 256 CP866)
+# Pixel toggle/stroke grid, Invert/Clear/Shift/Mirror/Copy/Paste, Quick-Jump
+# ASCII ('A' 0x41) & CYR ('А' 0x80), Live 1x/2x & Custom-Font CP866 Sample
+# Preview with EN/RU input (F12 / Alt+Shift), 4096-byte .FNT I/O (/HOME/CUSTOM.FNT)
+# ==============================================================================
+
+import vga
+import color
+import mouse
+import keyb
+import cpu
+import mem
+import irq
+from api.sys_api import sys_get_arg
+from api.fs_api import fs_exists, fs_open, fs_read_fd, fs_write_fd, fs_close, fs_mkdir
+
+HEX_DIGITS = "0123456789ABCDEF"
+
+# Russian JCUKEN scancode tables (scancodes 0x02..0x35, 0x01 = keep BIOS key)
+RU_NORM = "\x31\x32\x33\x34\x35\x36\x37\x38\x39\x30\x2D\x3D\x01\x01\xA9\xE6\xE3\xAA\xA5\xAD\xA3\xE8\xE9\xA7\xE5\xEA\x01\x01\xE4\xEB\xA2\xA0\xAF\xE0\xAE\xAB\xA4\xA6\xED\xF1\x01\x5C\xEF\xE7\xE1\xAC\xA8\xE2\xEC\xA1\xEE\x2E"
+RU_SHFT = "\x21\x22\xFC\x3B\x25\x3A\x3F\x2A\x28\x29\x5F\x2B\x01\x01\x89\x96\x93\x8A\x85\x8D\x83\x98\x99\x87\x95\x9A\x01\x01\x94\x9B\x82\x80\x8F\x90\x8E\x8B\x84\x86\x9D\xF0\x01\x2F\x9F\x97\x91\x8C\x88\x92\x9C\x81\x9E\x2C"
+
+# .bss zero-disk buffers: 256 glyphs * 16 bytes = 4096 B
+font_buf = mem.buffer(4096)
+clip_buf = mem.buffer(16)
+sample_buf = mem.buffer(24)
+disp_buf = mem.buffer(24)
+ch_buf = mem.buffer(4)
+
+bg_col = 3
+win_col = 7
+acc_col = 1
+
+cur_glyph = 65
+cur_gx = 0
+cur_gy = 0
+editing_sample = 0
+sample_len = 0
+dragging = 0
+drag_val = 1
+
+active_path = "/HOME/CUSTOM.FNT"
+status_msg = "CP866 Ready"
+
+
+def load_sys_theme():
+    global bg_col, win_col, acc_col
+    if mem.read16(0x0800, 0x001E) == 1:
+        packed = irq.int86(0x81, 4, 0, 0, 0)
+        if packed != 0xFFFF:
+            bg_col = packed & 0xFF
+            win_col = cpu.shr(packed, 8) & 0xFF
+            acc_col = irq.bx() & 0xFF
+
+
+def ui_box(x: int, y: int, w: int, h: int, bg: int, sunken: int):
+    vga.fill_rect(x, y, w, h, bg)
+    tl = color.WHITE
+    br = color.DARK_GRAY
+    if sunken == 1:
+        tl = color.DARK_GRAY
+        br = color.WHITE
+    vga.hline(x, y, w, tl)
+    vga.vline(x, y, h, tl)
+    vga.hline(x, y + h - 1, w, br)
+    vga.vline(x + w - 1, y, h, br)
+
+
+def ui_btn(x: int, y: int, w: int, h: int, lbl: str, tx: int):
+    ui_box(x, y, w, h, win_col, 0)
+    ty = y + ((h - 8) // 2)
+    vga.draw_text(x + tx, ty, lbl, color.BLACK)
+
+
+def glyph_off(idx: int) -> int:
+    return font_buf + (idx & 255) * 16
+
+
+def get_glyph_bit(idx: int, gx: int, gy: int) -> int:
+    row_b = mem.read8(cpu.ds(), glyph_off(idx) + gy)
+    mask = cpu.shl(1, 7 - gx)
+    if (row_b & mask) != 0:
+        return 1
+    return 0
+
+
+def set_glyph_bit(idx: int, gx: int, gy: int, val: int):
+    ds = cpu.ds()
+    off = glyph_off(idx) + gy
+    row_b = mem.read8(ds, off)
+    mask = cpu.shl(1, 7 - gx)
+    if val == 1:
+        row_b = row_b | mask
+    else:
+        row_b = row_b & (255 ^ mask)
+    mem.write8(ds, off, row_b)
+
+
+# ==============================================================================
+# Russian CP866 Keyboard Layout Polling (Alt+Shift / Ctrl+Shift / F12)
+# Uses BDA 0x0000:0x04F4 (layout) and 0x0000:0x04F5 (debounce) compatibly
+# ==============================================================================
+
+def get_ru_mode() -> int:
+    if mem.read8(0x0000, 0x04F4) == 1:
+        return 1
+    return 0
+
+
+def toggle_ru_mode():
+    global status_msg
+    nv = 1 - get_ru_mode()
+    mem.write8(0x0000, 0x04F4, nv)
+    if nv == 1:
+        status_msg = "Lang: RU"
+    else:
+        status_msg = "Lang: EN"
+
+
+def poll_layout_chord() -> int:
+    flags = mem.read8(0x0000, 0x0417)
+    deb = mem.read8(0x0000, 0x04F5)
+    if (flags & 0x08) != 0 and (flags & 0x03) != 0:
+        if (deb & 0x01) == 0:
+            mem.write8(0x0000, 0x04F5, deb | 0x01)
+            toggle_ru_mode()
+            return 1
+        return 0
+    if (flags & 0x04) != 0 and (flags & 0x03) != 0:
+        if (deb & 0x02) == 0:
+            mem.write8(0x0000, 0x04F5, deb | 0x02)
+            toggle_ru_mode()
+            return 1
+        return 0
+    if (deb & 0x03) != 0:
+        mem.write8(0x0000, 0x04F5, deb & 0xFC)
+    return 0
+
+
+def is_ru_letter_sc(sc: int) -> int:
+    if sc == 0x29:
+        return 1
+    if sc >= 0x10 and sc <= 0x1B:
+        return 1
+    if sc >= 0x1E and sc <= 0x28:
+        return 1
+    if sc >= 0x2C and sc <= 0x34:
+        return 1
+    return 0
+
+
+def translate_cp866_key(k: int) -> int:
+    ka = k & 0xFF
+    if ka >= 128:
+        return ka
+    if get_ru_mode() == 0:
+        return ka
+    flags = mem.read8(0x0000, 0x0417)
+    if (flags & 0x0C) != 0:
+        return ka
+    sc = cpu.shr(k, 8) & 0xFF
+    if sc < 2 or sc > 0x35:
+        return ka
+    sh = 0
+    if (flags & 0x03) != 0:
+        sh = 1
+    if is_ru_letter_sc(sc) == 1 and (flags & 0x40) != 0:
+        sh = 1 - sh
+    ds = cpu.ds()
+    if sh == 1:
+        tr = mem.read8(ds, mem.addr(RU_SHFT) + (sc - 2))
+    else:
+        tr = mem.read8(ds, mem.addr(RU_NORM) + (sc - 2))
+    if tr > 1:
+        return tr
+    return ka
+
+
+# ==============================================================================
+# Glyph Transforms: Invert, Clear, Shift Up/Down/Left/Right, Mirror, Copy/Paste
+# ==============================================================================
+
+def op_invert():
+    ds = cpu.ds()
+    off = glyph_off(cur_glyph)
+    r = 0
+    while r < 16:
+        mem.write8(ds, off + r, mem.read8(ds, off + r) ^ 0xFF)
+        r = r + 1
+
+
+def op_clear():
+    mem.fill(cpu.ds(), glyph_off(cur_glyph), 0, 16)
+
+
+def op_shift_up():
+    ds = cpu.ds()
+    off = glyph_off(cur_glyph)
+    first = mem.read8(ds, off)
+    r = 0
+    while r < 15:
+        mem.write8(ds, off + r, mem.read8(ds, off + r + 1))
+        r = r + 1
+    mem.write8(ds, off + 15, first)
+
+
+def op_shift_down():
+    ds = cpu.ds()
+    off = glyph_off(cur_glyph)
+    last = mem.read8(ds, off + 15)
+    r = 15
+    while r > 0:
+        mem.write8(ds, off + r, mem.read8(ds, off + r - 1))
+        r = r - 1
+    mem.write8(ds, off, last)
+
+
+def op_shift_left():
+    ds = cpu.ds()
+    off = glyph_off(cur_glyph)
+    r = 0
+    while r < 16:
+        b = mem.read8(ds, off + r)
+        hi = cpu.shr(b, 7) & 1
+        mem.write8(ds, off + r, (cpu.shl(b, 1) & 0xFF) | hi)
+        r = r + 1
+
+
+def op_shift_right():
+    ds = cpu.ds()
+    off = glyph_off(cur_glyph)
+    r = 0
+    while r < 16:
+        b = mem.read8(ds, off + r)
+        lo = b & 1
+        mem.write8(ds, off + r, cpu.shr(b, 1) | cpu.shl(lo, 7))
+        r = r + 1
+
+
+def op_mirror_h():
+    ds = cpu.ds()
+    off = glyph_off(cur_glyph)
+    r = 0
+    while r < 16:
+        b = mem.read8(ds, off + r)
+        nb = 0
+        bit = 0
+        while bit < 8:
+            if (b & cpu.shl(1, bit)) != 0:
+                nb = nb | cpu.shl(1, 7 - bit)
+            bit = bit + 1
+        mem.write8(ds, off + r, nb)
+        r = r + 1
+
+
+# ==============================================================================
+# Seed 256 8x16 CP866 Glyphs (ROM ASCII/Box + Authentic 8x16 Cyrillic CP866)
+# ==============================================================================
+
+def seed_rom_8x16_font():
+    ds = cpu.ds()
+    mem.fill(ds, font_buf, 0, 4096)
+    ch = 1
+    while ch < 256:
+        vga.fill_rect(0, 0, 8, 8, 0)
+        mem.write8(ds, ch_buf, ch)
+        mem.write8(ds, ch_buf + 1, 0)
+        vga.draw_text(0, 0, mem.read_str(ds, ch_buf, 1), 15)
+        goff = glyph_off(ch)
+        ry = 0
+        while ry < 8:
+            rb = 0
+            rx = 0
+            while rx < 8:
+                if vga.get_pixel(rx, ry) != 0:
+                    rb = rb | cpu.shl(1, 7 - rx)
+                rx = rx + 1
+            mem.write8(ds, goff + ry * 2, rb)
+            mem.write8(ds, goff + ry * 2 + 1, rb)
+            ry = ry + 1
+        ch = ch + 1
+
+    # Install authentic 8x16 CP866 Cyrillic & symbol ranges (0x80..0xAF & 0xE0..0xFF)
+    mem.copy(ds, font_buf + 2048, ds, mem.addr("\x00\x00\x00\x08\x18\x14\x24\x24\x42\x7E\x42\x81\x00\x00\x00\x00\x00\x00\x00\x7C\x40\x40\x40\x7C\x42\x42\x42\x7C\x00\x00\x00\x00\x00\x00\x00\x7C\x42\x42\x44\x78\x44\x42\x42\x7C\x00\x00\x00\x00\x00\x00\x00\x3E\x20\x20\x20\x20\x20\x20\x20\x20\x00\x00\x00\x00\x00\x00\x00\x3C\x24\x24\x24\x24\x24\x44\x44\xFE\x82\x82\x00\x00\x00\x00\x00\x7E\x40\x40\x40\x7C\x40\x40\x40\x7E\x00\x00\x00\x00\x00\x00\x00\x92\x54\x54\x54\x38\x54\x54\x54\x92\x00\x00\x00\x00\x00\x00\x00\x7C\x02\x02\x02\x3C\x02\x02\x02\x7C\x00\x00\x00\x00\x00\x00\x00\x42\x46\x46\x4A\x52\x52\x62\x62\x42\x00\x00\x00\x00\x00\x22\x1C\x42\x46\x46\x4A\x52\x52\x62\x62\x42\x00\x00\x00\x00\x00\x00\x00\x43\x42\x44\x48\x70\x48\x44\x42\x41\x00\x00\x00\x00\x00\x00\x00\x3E\x22\x22\x22\x22\x22\x22\x22\xC2\x00\x00\x00\x00\x00\x00\x00\xC6\xC6\xC6\xAA\xAA\xAA\x92\x82\x82\x00\x00\x00\x00\x00\x00\x00\x42\x42\x42\x42\x7E\x42\x42\x42\x42\x00\x00\x00\x00\x00\x00\x00\x38\x44\x82\x82\x82\x82\x82\x44\x38\x00\x00\x00\x00\x00\x00\x00\x7E\x42\x42\x42\x42\x42\x42\x42\x42\x00\x00\x00\x00\x00\x00\x00\x7C\x42\x42\x42\x46\x78\x40\x40\x40\x00\x00\x00\x00\x00\x00\x00\x3E\x40\x80\x80\x80\x80\x80\x40\x3E\x00\x00\x00\x00\x00\x00\x00\xFE\x10\x10\x10\x10\x10\x10\x10\x10\x00\x00\x00\x00\x00\x00\x00\x81\x42\x44\x24\x28\x18\x10\x20\xC0\x00\x00\x00\x00\x00\x00\x00\x10\x10\x7C\x92\x92\x92\x92\x7C\x10\x00\x00\x00\x00\x00\x00\x00\x81\x42\x24\x18\x18\x18\x24\x42\x81\x00\x00\x00\x00\x00\x00\x00\x42\x42\x42\x42\x42\x42\x42\x42\x7F\x01\x01\x00\x00\x00\x00\x00\x42\x42\x42\x42\x46\x3A\x02\x02\x02\x00\x00\x00\x00\x00\x00\x00\x92\x92\x92\x92\x92\x92\x92\x92\xFE\x00\x00\x00\x00\x00\x00\x00\x92\x92\x92\x92\x92\x92\x92\x92\xFF\x01\x01\x00\x00\x00\x00\x00\xE0\x20\x20\x20\x3C\x22\x22\x22\x3C\x00\x00\x00\x00\x00\x00\x00\x82\x82\x82\x82\xE2\x92\x92\x92\xE2\x00\x00\x00\x00\x00\x00\x00\x40\x40\x40\x40\x7C\x42\x42\x42\x7C\x00\x00\x00\x00\x00\x00\x00\xF8\x04\x02\x02\x3E\x02\x02\x04\xF8\x00\x00\x00\x00\x00\x00\x00\x9E\x92\xA1\xA1\xE1\xA1\xA1\x92\x9E\x00\x00\x00\x00\x00\x00\x00\x3E\x42\x42\x42\x3E\x12\x22\x42\xC2\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3C\x02\x02\x3E\x42\x42\x3F\x00\x00\x00\x00\x1C\x20\x40\x40\x5C\x62\x42\x42\x42\x22\x3C\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x7C\x42\x42\x7C\x42\x42\x7C\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3F\x20\x20\x20\x20\x20\x20\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1E\x12\x12\x12\x22\x22\xFF\x81\x81\x00\x00\x00\x00\x00\x00\x00\x3C\x22\x42\x7E\x40\x40\x3E\x00\x00\x00\x00\x00\x00\x00\x00\x00\x92\x54\x54\x38\x5C\x54\x92\x00\x00\x00\x00\x00\x00\x00\x00\x00\x7C\x04\x04\x38\x04\x04\x78\x00\x00\x00\x00\x00\x00\x00\x00\x00\x42\x46\x4A\x52\x52\x62\x42\x00\x00\x00\x00\x00\x22\x1C\x00\x00\x42\x46\x4A\x52\x52\x62\x42\x00\x00\x00\x00\x00\x00\x00\x00\x00\x46\x44\x48\x70\x48\x44\x42\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3E\x22\x22\x22\x22\x42\xC2\x00\x00\x00\x00\x00\x00\x00\x00\x00\x82\xC6\xC6\xAA\xAA\x92\x92\x00\x00\x00\x00\x00\x00\x00\x00\x00\x42\x42\x42\x7E\x42\x42\x42\x00\x00\x00\x00\x00\x00\x00\x00\x00\x38\x44\x82\x82\x82\x44\x38\x00\x00\x00\x00\x00\x00\x00\x00\x00\x7E\x42\x42\x42\x42\x42\x42\x00\x00\x00\x00"), 768)
+    mem.copy(ds, font_buf + 3584, ds, mem.addr("\x00\x00\x00\x00\x00\x5C\x62\x42\x42\x42\x62\x5C\x40\x40\x40\x00\x00\x00\x00\x00\x00\x1E\x20\x40\x40\x40\x60\x1E\x00\x00\x00\x00\x00\x00\x00\x00\x00\xFE\x10\x10\x10\x10\x10\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x81\x42\x42\x24\x24\x18\x18\x10\x30\xE0\x00\x00\x00\x10\x10\x10\x7C\x92\x92\x92\x92\x92\x7C\x10\x10\x10\x00\x00\x00\x00\x00\x00\x42\x24\x18\x18\x18\x24\x42\x00\x00\x00\x00\x00\x00\x00\x00\x00\x44\x44\x44\x44\x44\x44\x7F\x01\x01\x00\x00\x00\x00\x00\x00\x00\x42\x42\x42\x42\x3E\x02\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x92\x92\x92\x92\x92\x92\xFE\x00\x00\x00\x00\x00\x00\x00\x00\x00\x92\x92\x92\x92\x92\x92\xFF\x01\x01\x00\x00\x00\x00\x00\x00\x00\xE0\x20\x20\x3C\x22\x22\x3C\x00\x00\x00\x00\x00\x00\x00\x00\x00\x42\x42\x42\x72\x4A\x4A\x72\x00\x00\x00\x00\x00\x00\x00\x00\x00\x20\x20\x20\x3C\x22\x22\x3C\x00\x00\x00\x00\x00\x00\x00\x00\x00\x7C\x02\x02\x1E\x02\x04\x78\x00\x00\x00\x00\x00\x00\x00\x00\x00\x4E\x51\x51\x71\x51\x51\x4E\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1E\x22\x22\x1E\x12\x22\x42\x00\x00\x00\x00\x00\x24\x00\x7E\x40\x40\x40\x7C\x40\x40\x40\x7E\x00\x00\x00\x00\x00\x00\x12\x00\x00\x3C\x22\x42\x7E\x40\x40\x3E\x00\x00\x00\x00\x00\x00\x00\x1E\x20\x40\x40\x78\x40\x40\x20\x1E\x00\x00\x00\x00\x00\x00\x00\x00\x00\x3E\x40\x40\x78\x40\x40\x3E\x00\x00\x00\x00\x00\x24\x00\x7C\x10\x10\x10\x10\x10\x10\x10\x7C\x00\x00\x00\x00\x00\x00\x24\x00\x00\x78\x08\x08\x08\x08\x08\x08\x00\x00\x00\x00\x00\x32\x1C\x81\x42\x44\x24\x28\x18\x10\x20\xC0\x00\x00\x00\x00\x00\x22\x1C\x00\x00\x81\x42\x42\x24\x24\x18\x18\x10\x30\xE0\x00\x00\x00\x10\x28\x10\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x18\x3C\x3C\x18\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x18\x18\x00\x00\x00\x00\x00\x00\x00\x00\x01\x01\x02\x02\x02\x04\x04\x44\xC4\x28\x28\x18\x10\x00\x00\x00\x00\x90\xD0\xD2\xD5\xD5\xD5\xB5\xB2\xB0\x97\x00\x00\x00\x00\x00\x00\x00\x82\x7C\x44\x44\x44\x44\x7C\x82\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x7E\x7E\x7E\x7E\x7E\x7E\x7E\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"), 512)
+
+
+def load_fnt_file(path: str) -> int:
+    if fs_exists(path) == 0:
+        return 0
+    fd = fs_open(path, 0)
+    if fd == 0xFFFF:
+        return 0
+    mem.fill(cpu.ds(), font_buf, 0, 4096)
+    n = fs_read_fd(fd, font_buf, 4096)
+    fs_close(fd)
+    if n == 0 or n == 0xFFFF:
+        return 0
+    return 1
+
+
+def save_fnt_file(path: str) -> int:
+    fd = fs_open(path, 1)
+    if fd == 0xFFFF:
+        fs_mkdir("/HOME")
+        fd = fs_open(path, 1)
+        if fd == 0xFFFF:
+            return 0
+    w = fs_write_fd(fd, font_buf, 4096)
+    fs_close(fd)
+    if w != 4096:
+        return 0
+    return 1
+
+
+# ==============================================================================
+# Custom 8x16 & 8x8 CP866 Glyph Renderers + UI Layout
+# ==============================================================================
+
+def draw_glyph_8x16(sx: int, sy: int, idx: int, fg: int, scale: int):
+    ds = cpu.ds()
+    off = glyph_off(idx)
+    ry = 0
+    while ry < 16:
+        rb = mem.read8(ds, off + ry)
+        if rb != 0:
+            rx = 0
+            while rx < 8:
+                if (rb & cpu.shl(1, 7 - rx)) != 0:
+                    if scale == 1:
+                        vga.pixel(sx + rx, sy + ry, fg)
+                    else:
+                        vga.fill_rect(sx + rx * 2, sy + ry * 2, 2, 2, fg)
+                rx = rx + 1
+        ry = ry + 1
+
+
+def draw_glyph_8x8(sx: int, sy: int, idx: int, fg: int):
+    # Clean 8x8 downsample from font_buf so ALL CP866 glyphs (32..126 & 128..254)
+    # display accurately in the selector header regardless of BIOS CP437 ROM!
+    ds = cpu.ds()
+    off = glyph_off(idx)
+    ry = 0
+    while ry < 8:
+        rb = mem.read8(ds, off + ry * 2) | mem.read8(ds, off + ry * 2 + 1)
+        if rb != 0:
+            rx = 0
+            while rx < 8:
+                if (rb & cpu.shl(1, 7 - rx)) != 0:
+                    vga.pixel(sx + rx, sy + ry, fg)
+                rx = rx + 1
+        ry = ry + 1
+
+
+def write_hex2(off: int, val: int):
+    ds = cpu.ds()
+    hsrc = mem.addr(HEX_DIGITS)
+    mem.write8(ds, off, mem.read8(ds, hsrc + (cpu.shr(val, 4) & 15)))
+    mem.write8(ds, off + 1, mem.read8(ds, hsrc + (val & 15)))
+
+
+def write_dec3(off: int, val: int):
+    ds = cpu.ds()
+    mem.write8(ds, off, 48 + ((val // 100) % 10))
+    mem.write8(ds, off + 1, 48 + ((val // 10) % 10))
+    mem.write8(ds, off + 2, 48 + (val % 10))
+
+
+def render_fontedit():
+    ds = cpu.ds()
+    vga.fill_rect(0, 0, 320, 200, bg_col)
+    ui_box(2, 2, 316, 196, win_col, 0)
+    vga.fill_rect(4, 4, 312, 12, acc_col)
+    vga.draw_text(8, 6, "LamaFontEdit v5.0 (CP866)", color.WHITE)
+    ui_box(303, 5, 11, 10, win_col, 0)
+    vga.draw_text(305, 6, "X", color.BLACK)
+
+    # Left: 8x16 Interactive Pixel Grid (x=8, y=20, cell=9x9 -> 72x144)
+    ui_box(7, 19, 74, 146, color.DARK_GRAY, 1)
+    gy = 0
+    while gy < 16:
+        gx = 0
+        while gx < 8:
+            px = 8 + gx * 9
+            py = 20 + gy * 9
+            bit = get_glyph_bit(cur_glyph, gx, gy)
+            c = color.BLACK
+            if bit == 1:
+                c = color.LIGHT_CYAN
+            vga.fill_rect(px, py, 8, 8, c)
+            if gx == cur_gx and gy == cur_gy and editing_sample == 0:
+                vga.rect(px, py, 8, 8, color.YELLOW)
+            gx = gx + 1
+        gy = gy + 1
+
+    # Center: Glyph Selector & Transform Tools (x=86..195)
+    ui_box(86, 19, 110, 28, color.WHITE, 1)
+    vga.fill_rect(87, 20, 108, 12, color.WHITE)
+    mem.fill(ds, disp_buf, 0, 16)
+    mem.write8(ds, disp_buf, 48)
+    mem.write8(ds, disp_buf + 1, 120)
+    write_hex2(disp_buf + 2, cur_glyph)
+    mem.write8(ds, disp_buf + 4, 32)
+    mem.write8(ds, disp_buf + 5, 40)
+    write_dec3(disp_buf + 6, cur_glyph)
+    mem.write8(ds, disp_buf + 9, 41)
+    vga.draw_text(89, 22, mem.read_str(ds, disp_buf, 10), color.BLUE)
+
+    # Display printable ASCII (32..126) AND full CP866 (128..254) glyph cleanly!
+    if (cur_glyph >= 32 and cur_glyph <= 126) or (cur_glyph >= 128 and cur_glyph <= 254):
+        vga.draw_text(170, 22, "'", color.DARK_GRAY)
+        draw_glyph_8x8(178, 22, cur_glyph, color.RED)
+        vga.draw_text(186, 22, "'", color.DARK_GRAY)
+
+    ui_btn(88, 33, 28, 12, "-16", 2)
+    ui_btn(118, 33, 20, 12, "<", 6)
+    ui_btn(140, 33, 20, 12, ">", 6)
+    ui_btn(162, 33, 31, 12, "+16", 4)
+
+    # Transform buttons (y=49..106)
+    ui_btn(86, 49, 53, 13, "Invert", 3)
+    ui_btn(143, 49, 53, 13, "Clear", 7)
+    ui_btn(86, 64, 53, 13, "ShfUp", 7)
+    ui_btn(143, 64, 53, 13, "ShfDn", 7)
+    ui_btn(86, 79, 53, 13, "ShfLt", 7)
+    ui_btn(143, 79, 53, 13, "ShfRt", 7)
+    ui_btn(86, 94, 35, 13, "Mir", 6)
+    ui_btn(123, 94, 35, 13, "Cpy", 6)
+    ui_btn(160, 94, 36, 13, "Pst", 6)
+
+    # Quick-Jump Buttons: ASCII (0x41 'A') & CYR (0x80 'А') (y=109..121)
+    ui_btn(86, 109, 53, 13, "ASCII", 7)
+    ui_btn(143, 109, 53, 13, "CYR", 15)
+    if cur_glyph >= 32 and cur_glyph <= 126:
+        vga.rect(86, 109, 53, 13, color.BLUE)
+    elif cur_glyph >= 128 and cur_glyph <= 254:
+        vga.rect(143, 109, 53, 13, color.RED)
+
+    # Live 1x & 2x Glyph Preview Box (x=86, y=124, w=110, h=41 -> y=124..164)
+    ui_box(86, 124, 110, 41, color.BLACK, 1)
+    vga.draw_text(90, 128, "1x", color.LIGHT_GRAY)
+    vga.rect(108, 135, 10, 18, color.DARK_GRAY)
+    draw_glyph_8x16(109, 136, cur_glyph, color.WHITE, 1)
+
+    vga.draw_text(124, 128, "2x", color.LIGHT_GRAY)
+    vga.rect(144, 127, 18, 34, color.DARK_GRAY)
+    draw_glyph_8x16(145, 128, cur_glyph, color.YELLOW, 2)
+
+    if (cur_glyph >= 128 and cur_glyph <= 175) or (cur_glyph >= 224 and cur_glyph <= 247):
+        vga.draw_text(167, 141, "CYR", color.LIGHT_RED)
+    elif cur_glyph >= 176 and cur_glyph <= 223:
+        vga.draw_text(167, 141, "BOX", color.LIGHT_CYAN)
+    elif cur_glyph >= 32 and cur_glyph <= 126:
+        vga.draw_text(167, 141, "ASC", color.LIGHT_GREEN)
+    else:
+        vga.draw_text(167, 141, "SYM", color.LIGHT_GRAY)
+
+    # Right: 64-Glyph Page Picker (4 pages x 64 = all 256 ASCII + CP866!)
+    page = cur_glyph // 64
+    pbase = page * 64
+    ui_btn(200, 19, 27, 13, "P0", 6)
+    ui_btn(229, 19, 27, 13, "P1", 6)
+    ui_btn(258, 19, 27, 13, "P2", 6)
+    ui_btn(287, 19, 27, 13, "P3", 6)
+    vga.rect(200 + page * 29, 19, 27, 13, color.YELLOW)
+
+    # 8x8 mini glyph matrix (cell 14x16 -> w=112, h=128 at x=201, y=35..162)
+    ui_box(200, 34, 114, 131, color.BLACK, 1)
+    mr = 0
+    while mr < 8:
+        mc = 0
+        while mc < 8:
+            gidx = pbase + mr * 8 + mc
+            mx0 = 201 + mc * 14
+            my0 = 35 + mr * 16
+            fg = color.LIGHT_GRAY
+            if gidx == cur_glyph:
+                vga.fill_rect(mx0, my0, 14, 16, acc_col)
+                fg = color.YELLOW
+            draw_glyph_8x16(mx0 + 3, my0, gidx, fg, 1)
+            mc = mc + 1
+        mr = mr + 1
+
+    # Live Custom-Font CP866 Sample Text Bar + Clickable EN/RU Badge (x=7, y=167, w=189, h=26)
+    ui_box(7, 167, 189, 26, color.BLACK, 1)
+    vga.fill_rect(8, 168, 187, 24, color.BLACK)
+    if editing_sample == 1:
+        vga.rect(7, 167, 189, 26, color.YELLOW)
+    si = 0
+    while si < sample_len and si < 20:
+        sch = mem.read8(ds, sample_buf + si)
+        draw_glyph_8x16(10 + si * 8, 172, sch, color.LIGHT_GREEN, 1)
+        si = si + 1
+    if editing_sample == 1 and sample_len < 20:
+        vga.fill_rect(10 + sample_len * 8, 188, 7, 2, color.YELLOW)
+
+    # EN / RU Layout Toggle Badge (x=173..193, y=169..180)
+    if get_ru_mode() == 1:
+        vga.fill_rect(173, 169, 20, 11, color.RED)
+        vga.draw_text(175, 171, "RU", color.WHITE)
+    else:
+        vga.fill_rect(173, 169, 20, 11, color.BLUE)
+        vga.draw_text(175, 171, "EN", color.WHITE)
+
+    # Bottom-Right File Controls & Zero-Smear Truncated Status (x=200..314, y=167..193)
+    ui_btn(200, 167, 38, 13, "Save", 3)
+    ui_btn(240, 167, 36, 13, "Load", 2)
+    ui_btn(278, 167, 36, 13, "Exit", 2)
+
+    ui_box(200, 181, 114, 12, color.BLACK, 1)
+    vga.fill_rect(201, 182, 112, 10, color.BLACK)
+    mem.fill(ds, disp_buf, 0, 16)
+    mem.copy_str(ds, disp_buf, ds, mem.addr(status_msg), 13)
+    vga.draw_text(203, 183, mem.read_str(ds, disp_buf, 13), color.LIGHT_CYAN)
+
+
+def do_save_fnt():
+    global status_msg
+    if save_fnt_file("/HOME/CUSTOM.FNT") == 1:
+        if active_path != "/HOME/CUSTOM.FNT":
+            save_fnt_file(active_path)
+        status_msg = "Saved .FNT!"
+    else:
+        status_msg = "Save Error!"
+
+
+def jump_ascii():
+    global cur_glyph, editing_sample, status_msg
+    editing_sample = 0
+    if cur_glyph == 0x41:
+        cur_glyph = 0x61
+        status_msg = "ASCII 'a'"
+    else:
+        cur_glyph = 0x41
+        status_msg = "ASCII 'A'"
+
+
+def jump_cyr():
+    global cur_glyph, editing_sample, status_msg
+    editing_sample = 0
+    if cur_glyph == 0x80:
+        cur_glyph = 0xA0
+        status_msg = "CYR 0xA0"
+    elif cur_glyph == 0xA0:
+        cur_glyph = 0xE0
+        status_msg = "CYR 0xE0"
+    else:
+        cur_glyph = 0x80
+        status_msg = "CYR 0x80"
+
+
+def main():
+    global cur_glyph, cur_gx, cur_gy, editing_sample, sample_len
+    global dragging, drag_val, active_path, status_msg
+
+    load_sys_theme()
+    arg = sys_get_arg()
+    if arg != "":
+        active_path = arg
+
+    ds = cpu.ds()
+    mem.fill(ds, sample_buf, 0, 24)
+    # Seed default sample preview with both Latin ASCII and Russian CP866!
+    mem.copy_str(ds, sample_buf, ds, mem.addr("LamaOS Привет 123"), 20)
+    sample_len = mem.str_len(ds, sample_buf, 20)
+
+    vga.init(0x13)
+    vga.use_buffer()
+
+    # Seed clean 256-glyph CP866 8x16 font, then load .FNT if present
+    seed_rom_8x16_font()
+    if load_fnt_file(active_path) == 1:
+        status_msg = "Loaded .FNT"
+    elif active_path != "/HOME/CUSTOM.FNT" and load_fnt_file("/HOME/CUSTOM.FNT") == 1:
+        active_path = "/HOME/CUSTOM.FNT"
+        status_msg = "CUSTOM.FNT"
+    else:
+        status_msg = "CP866 8x16"
+
+    mouse.init()
+    mx = mouse.x()
+    my = mouse.y()
+    prev_btn = mouse.click()
+    prev_ru = get_ru_mode()
+
+    render_fontedit()
+    mouse.draw(mx, my)
+
+    running = 1
+    while running == 1:
+        need_redraw = 0
+
+        if poll_layout_chord() == 1:
+            need_redraw = 1
+
+        mouse.update()
+        mx = mouse.x()
+        my = mouse.y()
+        btn = mouse.click()
+        rbtn = mouse.rclick()
+        just_pressed = 0
+        if btn == 1 and prev_btn == 0:
+            just_pressed = 1
+        if btn == 0:
+            dragging = 0
+        prev_btn = btn
+
+        # Right-click clears pixel in 8x16 grid
+        if rbtn == 1 and mx >= 8 and mx < 80 and my >= 20 and my < 164:
+            gx = (mx - 8) // 9
+            gy = (my - 20) // 9
+            set_glyph_bit(cur_glyph, gx, gy, 0)
+            need_redraw = 1
+
+        k = keyb.check_key()
+        cur_ru = get_ru_mode()
+        if cur_ru != prev_ru:
+            prev_ru = cur_ru
+            need_redraw = 1
+
+        if k != 0:
+            sc = cpu.shr(k, 8) & 0xFF
+            ka = k & 0xFF
+            if sc == 0x58 or sc == 0x86 or k == keyb.F9:
+                toggle_ru_mode()
+                prev_ru = get_ru_mode()
+                need_redraw = 1
+            elif k == keyb.ESC or ka == 27:
+                if editing_sample == 1:
+                    editing_sample = 0
+                    status_msg = "Grid Mode"
+                    need_redraw = 1
+                else:
+                    running = 0
+            elif k == keyb.CTRL_Q:
+                running = 0
+            elif k == keyb.CTRL_S or ka == 19 or k == keyb.F2:
+                do_save_fnt()
+                need_redraw = 1
+            elif editing_sample == 1:
+                if k == keyb.ENTER or ka == 13 or k == keyb.TAB or ka == 9:
+                    editing_sample = 0
+                    status_msg = "Grid Mode"
+                elif k == keyb.BACKSPACE or ka == 8:
+                    if sample_len > 0:
+                        sample_len = sample_len - 1
+                        mem.write8(ds, sample_buf + sample_len, 0)
+                elif k == keyb.DELETE:
+                    sample_len = 0
+                    mem.fill(ds, sample_buf, 0, 24)
+                else:
+                    ch_in = translate_cp866_key(k)
+                    if ((ch_in >= 32 and ch_in <= 126) or (ch_in >= 128 and ch_in <= 254)) and sample_len < 20:
+                        mem.write8(ds, sample_buf + sample_len, ch_in)
+                        sample_len = sample_len + 1
+                        mem.write8(ds, sample_buf + sample_len, 0)
+                need_redraw = 1
+            else:
+                if k == keyb.LEFT:
+                    cur_gx = (cur_gx + 7) & 7
+                    need_redraw = 1
+                elif k == keyb.RIGHT:
+                    cur_gx = (cur_gx + 1) & 7
+                    need_redraw = 1
+                elif k == keyb.UP:
+                    cur_gy = (cur_gy + 15) & 15
+                    need_redraw = 1
+                elif k == keyb.DOWN:
+                    cur_gy = (cur_gy + 1) & 15
+                    need_redraw = 1
+                elif k == keyb.TAB or ka == 9:
+                    editing_sample = 1
+                    status_msg = "F12:EN/RU"
+                    need_redraw = 1
+                elif k == keyb.SPACE or ka == 32:
+                    set_glyph_bit(cur_glyph, cur_gx, cur_gy, 1 - get_glyph_bit(cur_glyph, cur_gx, cur_gy))
+                    need_redraw = 1
+                elif k == keyb.PAGE_UP or ka == 46:
+                    cur_glyph = (cur_glyph + 1) & 255
+                    need_redraw = 1
+                elif k == keyb.PAGE_DOWN or ka == 44:
+                    cur_glyph = (cur_glyph + 255) & 255
+                    need_redraw = 1
+                elif k == keyb.HOME:
+                    cur_glyph = 0x20
+                    need_redraw = 1
+                elif k == keyb.END:
+                    cur_glyph = 0xFE
+                    need_redraw = 1
+                elif k == keyb.F5 or ka == 97 or ka == 65:
+                    jump_ascii()
+                    need_redraw = 1
+                elif k == keyb.F6 or ka == 114 or ka == 82:
+                    jump_cyr()
+                    need_redraw = 1
+                elif ka == 105 or ka == 73:
+                    op_invert()
+                    need_redraw = 1
+                elif ka == 99 or ka == 67:
+                    op_clear()
+                    need_redraw = 1
+
+        if just_pressed == 1:
+            if (mx >= 302 and mx <= 316 and my >= 4 and my <= 16) or (mx >= 278 and mx <= 314 and my >= 167 and my <= 180):
+                running = 0
+            # 8x16 Pixel Editor Grid (x=8..79, y=20..163)
+            elif mx >= 8 and mx < 80 and my >= 20 and my < 164:
+                editing_sample = 0
+                gx = (mx - 8) // 9
+                gy = (my - 20) // 9
+                cur_gx = gx
+                cur_gy = gy
+                drag_val = 1 - get_glyph_bit(cur_glyph, gx, gy)
+                set_glyph_bit(cur_glyph, gx, gy, drag_val)
+                dragging = 1
+                need_redraw = 1
+            # Glyph Step Buttons (y=33..45)
+            elif my >= 33 and my <= 45 and mx >= 88 and mx <= 193:
+                editing_sample = 0
+                if mx <= 116:
+                    cur_glyph = (cur_glyph + 240) & 255
+                elif mx <= 138:
+                    cur_glyph = (cur_glyph + 255) & 255
+                elif mx <= 160:
+                    cur_glyph = (cur_glyph + 1) & 255
+                else:
+                    cur_glyph = (cur_glyph + 16) & 255
+                need_redraw = 1
+            # Transform Buttons (y=49..107)
+            elif mx >= 86 and mx <= 139 and my >= 49 and my <= 62:
+                op_invert()
+                need_redraw = 1
+            elif mx >= 143 and mx <= 196 and my >= 49 and my <= 62:
+                op_clear()
+                need_redraw = 1
+            elif mx >= 86 and mx <= 139 and my >= 64 and my <= 77:
+                op_shift_up()
+                need_redraw = 1
+            elif mx >= 143 and mx <= 196 and my >= 64 and my <= 77:
+                op_shift_down()
+                need_redraw = 1
+            elif mx >= 86 and mx <= 139 and my >= 79 and my <= 92:
+                op_shift_left()
+                need_redraw = 1
+            elif mx >= 143 and mx <= 196 and my >= 79 and my <= 92:
+                op_shift_right()
+                need_redraw = 1
+            elif mx >= 86 and mx <= 121 and my >= 94 and my <= 107:
+                op_mirror_h()
+                need_redraw = 1
+            elif mx >= 123 and mx <= 158 and my >= 94 and my <= 107:
+                mem.copy(ds, clip_buf, ds, glyph_off(cur_glyph), 16)
+                status_msg = "Copied!"
+                need_redraw = 1
+            elif mx >= 160 and mx <= 196 and my >= 94 and my <= 107:
+                mem.copy(ds, glyph_off(cur_glyph), ds, clip_buf, 16)
+                status_msg = "Pasted!"
+                need_redraw = 1
+            # Quick-Jump [ASCII] & [CYR] Buttons (y=109..122)
+            elif mx >= 86 and mx <= 139 and my >= 109 and my <= 122:
+                jump_ascii()
+                need_redraw = 1
+            elif mx >= 143 and mx <= 196 and my >= 109 and my <= 122:
+                jump_cyr()
+                need_redraw = 1
+            # Page Tabs P0..P3 (y=19..32, x=200..314)
+            elif mx >= 200 and mx <= 314 and my >= 19 and my <= 32:
+                pg = (mx - 200) // 29
+                if pg >= 0 and pg <= 3:
+                    cur_glyph = pg * 64 + (cur_glyph & 63)
+                    need_redraw = 1
+            # 8x8 Mini Glyph Matrix (x=201..312, y=35..162)
+            elif mx >= 201 and mx < 313 and my >= 35 and my < 163:
+                editing_sample = 0
+                mc = (mx - 201) // 14
+                mr = (my - 35) // 16
+                cur_glyph = (cur_glyph // 64) * 64 + mr * 8 + mc
+                need_redraw = 1
+            # Sample Text Box & [EN]/[RU] Badge Click
+            elif mx >= 7 and mx <= 196 and my >= 167 and my <= 193:
+                if mx >= 172 and my <= 181:
+                    toggle_ru_mode()
+                    prev_ru = get_ru_mode()
+                else:
+                    status_msg = "F12:EN/RU"
+                editing_sample = 1
+                need_redraw = 1
+            # [Save]
+            elif mx >= 200 and mx <= 238 and my >= 167 and my <= 180:
+                do_save_fnt()
+                need_redraw = 1
+            # [Load]
+            elif mx >= 240 and mx <= 276 and my >= 167 and my <= 180:
+                if load_fnt_file(active_path) == 1:
+                    status_msg = "Reloaded!"
+                else:
+                    status_msg = "No .FNT"
+                need_redraw = 1
+
+        elif btn == 1 and dragging == 1:
+            if mx >= 8 and mx < 80 and my >= 20 and my < 164:
+                gx = (mx - 8) // 9
+                gy = (my - 20) // 9
+                if get_glyph_bit(cur_glyph, gx, gy) != drag_val:
+                    cur_gx = gx
+                    cur_gy = gy
+                    set_glyph_bit(cur_glyph, gx, gy, drag_val)
+                    need_redraw = 1
+
+        if running == 1 and need_redraw == 1:
+            render_fontedit()
+            mouse.draw(mx, my)
+
+        cpu.idle()
+
+    while mouse.click() == 1:
+        mouse.update()
+    mouse.shutdown()
+    vga.reset()
+
+
+main()

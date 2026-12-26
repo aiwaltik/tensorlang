@@ -1,0 +1,17 @@
+import cpu
+import bios
+import serial
+
+cpu.org(0)
+
+def main():
+    serial.init(1)
+    bios.clear_screen(0x07)
+    bios.println("Hello World!", 0x0E)
+    bios.println("Welcome to Tiger oS!", 0x0F)
+    serial.log_line("Hello, World! Welcome to Tiger OS!")
+
+    cpu.cli()
+    cpu.hlt()
+
+main()

@@ -1,0 +1,410 @@
+# ==============================================================================
+# LamaOS v5.0 - Interactive Command Shell & .SH Script Runner (shell.tns)
+# Features: live CWD + 'LamaOS>' prompt, Up/Down history, Tab completion,
+# hierarchical FAT12 ops, > / >> redirection, .SH scripts, and external exec!
+# ==============================================================================
+import os
+import vga
+import color
+import cpu
+import irq
+import keyb
+import mem
+from api.sys_api import kver, sys_get_cwd, sys_get_arg, sys_set_arg
+from api.fs_api import fs_exists, fs_is_dir, fs_count, fs_open, fs_read_fd, fs_close
+from shell_cmds import cmd_help, cmd_pwd, cmd_cd, cmd_mkdir, cmd_rmdir, cmd_ls, cmd_cat, cmd_rm, cmd_touch, cmd_cp, cmd_mv, cmd_echo, cmd_env, cmd_export, cmd_unset, cmd_mem, cmd_ps, cmd_date, cmd_dmesg, cmd_ver, cmd_audio, cmd_power, clear_console
+
+HIST_SLOTS = 8
+HIST_STRIDE = 80
+LINE_MAX = 72
+
+def hist_get(hist_buf: int, slot: int) -> str:
+    return mem.read_str(cpu.ds(), hist_buf + slot * HIST_STRIDE, 76)
+
+def hist_push(hist_buf: int, hist_cnt_off: int, cmd_str: str):
+    ds = cpu.ds()
+    s = cmd_str.strip()
+    if len(s) == 0:
+        return
+    cnt = mem.read16(ds, hist_cnt_off)
+    if cnt > 0:
+        last_s = hist_get(hist_buf, cnt - 1)
+        if last_s == s:
+            return
+    if cnt < HIST_SLOTS:
+        mem.copy_str(ds, hist_buf + cnt * HIST_STRIDE, ds, mem.addr(s), 76)
+        mem.write16(ds, hist_cnt_off, cnt + 1)
+    else:
+        # Shift slots 1..7 -> 0..6
+        i = 0
+        while i < (HIST_SLOTS - 1):
+            mem.copy(ds, hist_buf + i * HIST_STRIDE, ds, hist_buf + (i + 1) * HIST_STRIDE, HIST_STRIDE)
+            i = i + 1
+        mem.copy_str(ds, hist_buf + (HIST_SLOTS - 1) * HIST_STRIDE, ds, mem.addr(s), 76)
+
+def erase_chars(n: int):
+    i = 0
+    while i < n:
+        print("\x08 \x08", end="")
+        i = i + 1
+
+def readline_interactive(line_buf: int, hist_buf: int, hist_cnt_off: int, tab_nbuf: int) -> str:
+    ds = cpu.ds()
+    cur_len = 0
+    mem.write8(ds, line_buf, 0)
+    h_cnt = mem.read16(ds, hist_cnt_off)
+    h_nav = h_cnt
+
+    while 1:
+        k = getch()
+        ka = k & 0xFF
+
+        if k == keyb.ENTER or ka == 13 or ka == 10:
+            print("")
+            mem.write8(ds, line_buf + cur_len, 0)
+            res = mem.read_str(ds, line_buf, LINE_MAX)
+            hist_push(hist_buf, hist_cnt_off, res)
+            return res
+        elif ka == 3:
+            # Ctrl+C cancels current input line cleanly
+            print("^C")
+            return ""
+        elif k == keyb.BACKSPACE or ka == 8:
+            if cur_len > 0:
+                cur_len = cur_len - 1
+                mem.write8(ds, line_buf + cur_len, 0)
+                print("\x08 \x08", end="")
+        elif k == keyb.ESC or ka == 27:
+            if cur_len > 0:
+                erase_chars(cur_len)
+                cur_len = 0
+                mem.write8(ds, line_buf, 0)
+        elif k == keyb.UP:
+            h_cnt = mem.read16(ds, hist_cnt_off)
+            if h_cnt > 0 and h_nav > 0:
+                h_nav = h_nav - 1
+                erase_chars(cur_len)
+                rec = hist_get(hist_buf, h_nav)
+                cur_len = mem.copy_str(ds, line_buf, ds, mem.addr(rec), LINE_MAX)
+                print(rec, end="")
+        elif k == keyb.DOWN:
+            h_cnt = mem.read16(ds, hist_cnt_off)
+            if h_nav < h_cnt:
+                h_nav = h_nav + 1
+                erase_chars(cur_len)
+                if h_nav == h_cnt:
+                    cur_len = 0
+                    mem.write8(ds, line_buf, 0)
+                else:
+                    rec = hist_get(hist_buf, h_nav)
+                    cur_len = mem.copy_str(ds, line_buf, ds, mem.addr(rec), LINE_MAX)
+                    print(rec, end="")
+        elif k == keyb.TAB or ka == 9:
+            # Tab filename completion in current working directory
+            tok_start = cur_len
+            while tok_start > 0:
+                prev_b = mem.read8(ds, line_buf + tok_start - 1)
+                if prev_b == 32 or prev_b == 47 or prev_b == 92:
+                    break
+                tok_start = tok_start - 1
+            plen = cur_len - tok_start
+            mem.write8(ds, line_buf + cur_len, 0)
+            pref = mem.read_str(ds, line_buf + tok_start, LINE_MAX).upper()
+
+            total_f = fs_count()
+            idx = 0
+            while idx < total_f:
+                mem.write8(ds, tab_nbuf, 0)
+                attr = irq.syscall(15, idx, tab_nbuf, 1)
+                ename = mem.read_str(ds, tab_nbuf, 15)
+                if len(ename) > 0 and ename.upper().startswith(pref):
+                    suffix = ename
+                    if (attr & 0x10) != 0:
+                        suffix = ename + "/"
+                    if tok_start + len(suffix) <= LINE_MAX:
+                        erase_chars(plen)
+                        wlen = mem.copy_str(ds, line_buf + tok_start, ds, mem.addr(suffix), LINE_MAX - tok_start)
+                        cur_len = tok_start + wlen
+                        print(suffix, end="")
+                    break
+                idx = idx + 1
+        elif (ka >= 32 and ka <= 126) or ka >= 128:
+            if cur_len < LINE_MAX:
+                mem.write8(ds, line_buf + cur_len, ka)
+                cur_len = cur_len + 1
+                mem.write8(ds, line_buf + cur_len, 0)
+                print(chr(ka), end="")
+
+def resolve_external_bin(cmd_name: str) -> str:
+    up = cmd_name.upper()
+    has_sep = 0
+    has_dot = 0
+    i = 0
+    while i < len(up):
+        if up[i] == "/" or up[i] == "\\":
+            has_sep = 1
+        elif up[i] == ".":
+            has_dot = 1
+        i = i + 1
+
+    if has_sep == 1 or has_dot == 1:
+        if fs_exists(cmd_name) == 1 and fs_is_dir(cmd_name) == 0:
+            return cmd_name
+        if has_dot == 0:
+            cand_b = cmd_name + ".BIN"
+            if fs_exists(cand_b) == 1 and fs_is_dir(cand_b) == 0:
+                return cand_b
+        return ""
+
+    c1 = up + ".BIN"
+    if fs_exists(c1) == 1 and fs_is_dir(c1) == 0:
+        return c1
+    c2 = "/BIN/" + c1
+    if fs_exists(c2) == 1 and fs_is_dir(c2) == 0:
+        return c2
+    c3 = "A:\\" + c1
+    if fs_exists(c3) == 1 and fs_is_dir(c3) == 0:
+        return c3
+    c4 = "/SYS/" + c1
+    if fs_exists(c4) == 1 and fs_is_dir(c4) == 0:
+        return c4
+    return ""
+
+def launch_gui_desktop():
+    bin_p = "/BIN/GUI.BIN"
+    if fs_exists(bin_p) == 0:
+        bin_p = "GUI.BIN"
+    if fs_exists(bin_p) == 0:
+        print(f"{color.LIGHT_RED}gui: GUI.BIN not found{color.WHITE}")
+        return
+    sys_set_arg("")
+    os.exec(bin_p)
+    sys_set_arg("")
+    vga.reset()
+    color.set(color.WHITE)
+    clear_console()
+
+def dispatch_single_cmd(raw_cmd: str) -> int:
+    # Returns 0 to exit shell, 1 to keep running, 2+<len> unused; returns 2 if target is a .SH script
+    line = raw_cmd.strip()
+    if len(line) == 0 or line[0] == "#":
+        return 1
+
+    # Split command name and rest of argument string
+    sp = -1
+    i = 0
+    n = len(line)
+    while i < n:
+        if line[i] == " " or line[i] == "\t":
+            sp = i
+            break
+        i = i + 1
+
+    if sp == -1:
+        cname = line
+        carg = ""
+    else:
+        cname = line[:sp]
+        carg = line[sp + 1:].strip()
+
+    clow = cname.lower()
+
+    if clow == "exit" or clow == "logout":
+        return 0
+    elif clow == "help" or clow == "?":
+        cmd_help()
+    elif clow == "pwd":
+        cmd_pwd()
+    elif clow == "cd":
+        cmd_cd(carg)
+    elif clow == "mkdir" or clow == "md":
+        cmd_mkdir(carg)
+    elif clow == "rmdir" or clow == "rd":
+        cmd_rmdir(carg)
+    elif clow == "ls" or clow == "dir":
+        cmd_ls(carg)
+    elif clow == "cat" or clow == "type":
+        cmd_cat(carg)
+    elif clow == "rm" or clow == "del":
+        cmd_rm(carg)
+    elif clow == "touch":
+        cmd_touch(carg)
+    elif clow == "cp" or clow == "copy":
+        cmd_cp(carg)
+    elif clow == "mv" or clow == "ren":
+        cmd_mv(carg)
+    elif clow == "echo":
+        cmd_echo(carg)
+    elif clow == "env":
+        cmd_env()
+    elif clow == "export" or clow == "set":
+        cmd_export(carg)
+    elif clow == "unset":
+        cmd_unset(carg)
+    elif clow == "mem" or clow == "free":
+        cmd_mem()
+    elif clow == "ps":
+        cmd_ps()
+    elif clow == "date" or clow == "time" or clow == "uptime":
+        cmd_date()
+    elif clow == "dmesg" or clow == "klog":
+        cmd_dmesg()
+    elif clow == "ver" or clow == "uname":
+        cmd_ver()
+    elif clow == "mute":
+        cmd_audio(1)
+    elif clow == "unmute":
+        cmd_audio(0)
+    elif clow == "clear" or clow == "cls":
+        clear_console()
+    elif clow == "gui" or clow == "startx":
+        launch_gui_desktop()
+    elif clow == "reboot":
+        cmd_power(0)
+    elif clow == "shutdown" or clow == "poweroff":
+        cmd_power(1)
+    elif clow == "sh" or clow == "source" or clow == ".":
+        return 2
+    elif clow.endswith(".sh"):
+        return 3
+    else:
+        resolved = resolve_external_bin(cname)
+        if len(resolved) > 0:
+            sys_set_arg(carg)
+            os.exec(resolved)
+            sys_set_arg("")
+            color.set(color.WHITE)
+            mem.write8(0x0000, 0x04F0, 0x0F)
+            mem.write8(0x0000, 0x04F1, 1)
+        else:
+            print(f"{color.LIGHT_RED}lama_sh: unknown command '{cname}' (type 'help'){color.WHITE}")
+    return 1
+
+def run_sh_script(script_path: str, sbuf: int, slbuf: int) -> int:
+    path = script_path.strip()
+    if len(path) == 0:
+        print("Usage: sh <script.sh>")
+        return 1
+    fd = fs_open(path, 0)
+    if fd == 0xFFFF and not path.upper().endswith(".SH"):
+        fd = fs_open(path + ".SH", 0)
+    if fd == 0xFFFF:
+        print(f"{color.LIGHT_RED}sh: cannot open script '{path}'{color.WHITE}")
+        return 1
+
+    ds = cpu.ds()
+    got = fs_read_fd(fd, sbuf, 1020)
+    fs_close(fd)
+    if got == 0 or got == 0xFFFF:
+        return 1
+
+    pos = 0
+    while pos < got:
+        llen = 0
+        while pos < got:
+            b = mem.read8(ds, sbuf + pos)
+            pos = pos + 1
+            if b == 10:
+                break
+            if b != 13 and llen < 90:
+                mem.write8(ds, slbuf + llen, b)
+                llen = llen + 1
+        mem.write8(ds, slbuf + llen, 0)
+        sline = mem.read_str(ds, slbuf, 90).strip()
+        if len(sline) > 0 and sline[0] != "#":
+            rc = dispatch_single_cmd(sline)
+            if rc == 0:
+                return 0
+    return 1
+
+def execute_line(full_line: str, sbuf: int, slbuf: int) -> int:
+    # Supports ';' command chaining
+    rem = full_line.strip()
+    while len(rem) > 0:
+        semi = -1
+        i = 0
+        n = len(rem)
+        while i < n:
+            if rem[i] == ";":
+                semi = i
+                break
+            i = i + 1
+        if semi == -1:
+            part = rem
+            rem = ""
+        else:
+            part = rem[:semi].strip()
+            rem = rem[semi + 1:].strip()
+
+        if len(part) > 0:
+            rc = dispatch_single_cmd(part)
+            if rc == 0:
+                return 0
+            elif rc == 2:
+                # 'sh <script>'
+                sp = -1
+                j = 0
+                while j < len(part):
+                    if part[j] == " " or part[j] == "\t":
+                        sp = j
+                        break
+                    j = j + 1
+                spath = ""
+                if sp != -1:
+                    spath = part[sp + 1:].strip()
+                if run_sh_script(spath, sbuf, slbuf) == 0:
+                    return 0
+            elif rc == 3:
+                # '<script.sh>' directly
+                sp = -1
+                j = 0
+                while j < len(part):
+                    if part[j] == " " or part[j] == "\t":
+                        sp = j
+                        break
+                    j = j + 1
+                spath = part
+                if sp != -1:
+                    spath = part[:sp]
+                if run_sh_script(spath, sbuf, slbuf) == 0:
+                    return 0
+    return 1
+
+def main():
+    color.set(color.WHITE)
+    mem.write8(0x0000, 0x04F0, 0x0F)
+    mem.write8(0x0000, 0x04F1, 1)
+    line_buf = mem.buffer(96)
+    hist_buf = mem.buffer(640)
+    hist_cnt_off = mem.buffer(4)
+    tab_nbuf = mem.buffer(20)
+    script_buf = mem.buffer(1024)
+    script_lbuf = mem.buffer(96)
+    mem.write16(cpu.ds(), hist_cnt_off, 0)
+
+    # If launched with a .SH script or '-c <cmd>' argument, execute it!
+    boot_arg = sys_get_arg().strip()
+    if len(boot_arg) > 0:
+        sys_set_arg("")
+        if boot_arg.upper().endswith(".SH"):
+            run_sh_script(boot_arg, script_buf, script_lbuf)
+            return
+        elif boot_arg.startswith("-c "):
+            execute_line(boot_arg[3:], script_buf, script_lbuf)
+            return
+
+    ver = kver()
+    maj = cpu.shr(ver, 8) & 0xFF
+    min_v = cpu.shr(ver, 4) & 0x0F
+    print(f"{color.LIGHT_CYAN}LamaOS v{maj}.{min_v} Interactive Shell{color.WHITE} (type {color.YELLOW}'help'{color.WHITE} or {color.YELLOW}'gui'{color.WHITE})")
+
+    running = 1
+    while running == 1:
+        cwd = sys_get_cwd()
+        print(f"{color.LIGHT_CYAN}{cwd}{color.WHITE} {color.LIGHT_GREEN}LamaOS>{color.WHITE} ", end="")
+        cmdline = readline_interactive(line_buf, hist_buf, hist_cnt_off, tab_nbuf)
+        if len(cmdline.strip()) > 0:
+            if execute_line(cmdline, script_buf, script_lbuf) == 0:
+                running = 0
+
+main()

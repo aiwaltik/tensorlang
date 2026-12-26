@@ -1,0 +1,10 @@
+<h1>Welcome to LamaOS v5.0</h1>
+<hr>
+<p>16-bit x86 Real Mode Operating System on a single 1.44 MB FAT12 Floppy.</p>
+<ul>
+<li>MCB Paragraph Allocator (320 KB + 63 KB High Pool)</li>
+<li>Hierarchical FAT12 Subdirectories (/BIN, /SYS, /ETC, /DOC, /SRC, /HOME)</li>
+<li>Self-Hosted TLCC Compiler + 2-Pass LASM Assembler</li>
+<li>NE2000 TCP/IP + HTTP/1.0 Hypertext Browser</li>
+</ul>
+<p>Read the <a href="file://A:/DOC/GUIDE.TML">Developer Guide</a> or visit <a href="http://10.0.2.2:3000/repo/index.tml">LamaNet Live Repo</a>.</p>

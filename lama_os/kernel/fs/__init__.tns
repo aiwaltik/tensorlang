@@ -1,0 +1,6 @@
+# LamaOS Kernel v5.0 - Hierarchical FAT12 & 16-FD VFS Package (__init__.tns)
+from .fat12_bpb import *
+from .fat12_dir import *
+from .vfs_path import *
+from .vfs_fd import *
+from .fat12_io import *

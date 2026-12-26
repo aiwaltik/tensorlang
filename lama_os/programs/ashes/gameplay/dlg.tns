@@ -1,0 +1,179 @@
+# ==============================================================================
+# gameplay/dlg.tns - Modular DLG1 Branching Dialogue & Quest Logic
+# Uses core/state.tns gvars/qstat (no hidden save state!)
+# ==============================================================================
+import cpu
+import mem
+from api.fs_api import fs_exists, fs_open, fs_read_far, fs_close
+from render.spr import spr_seg_get
+from core.state import gvar_get, gvar_set, qstat_set
+
+# --- Zero-disk .bss state ---
+DLG_FAR_OFF  = 28080
+dlg_opt_idx  = mem.buffer(8)
+
+dlg_loaded   = 0
+dlg_active   = 0
+dlg_node_cnt = 0
+dlg_opt_cnt  = 0
+dlg_str_off  = 0
+dlg_str_cnt  = 0
+dlg_cur_node = 0
+
+dlg_vis_cnt   = 0
+dlg_last_act  = 0
+dlg_last_arg  = 0
+dlg_last_val  = 0
+
+
+def dlg_load() -> int:
+    global dlg_loaded, dlg_node_cnt, dlg_opt_cnt, dlg_str_off, dlg_str_cnt
+    dseg = spr_seg_get()
+    if dseg == 0 or fs_exists("/ASHES/DLG00.DLG") == 0:
+        dlg_loaded = 0
+        return 0
+    fd = fs_open("/ASHES/DLG00.DLG", 0)
+    if fd == 0xFFFF:
+        dlg_loaded = 0
+        return 0
+    got = fs_read_far(fd, dseg, DLG_FAR_OFF, 512)
+    fs_close(fd)
+    if got < 12:
+        dlg_loaded = 0
+        return 0
+    if mem.read16(dseg, DLG_FAR_OFF) != 0x4C44 or mem.read16(dseg, DLG_FAR_OFF + 2) != 0x3147:
+        dlg_loaded = 0
+        return 0
+    dlg_node_cnt = mem.read16(dseg, DLG_FAR_OFF + 4)
+    dlg_opt_cnt  = mem.read16(dseg, DLG_FAR_OFF + 6)
+    dlg_str_off  = mem.read16(dseg, DLG_FAR_OFF + 8)
+    dlg_str_cnt  = mem.read16(dseg, DLG_FAR_OFF + 10)
+    dlg_loaded = 1
+    return 1
+
+
+def dlg_str_ptr(sid: int) -> int:
+    dseg = spr_seg_get()
+    if sid >= dlg_str_cnt:
+        return 0
+    pool_base = dlg_str_off + dlg_str_cnt * 2
+    rel = mem.read16(dseg, DLG_FAR_OFF + dlg_str_off + sid * 2)
+    return DLG_FAR_OFF + pool_base + rel
+
+
+def dlg_node_off(node_idx: int) -> int:
+    return DLG_FAR_OFF + 12 + node_idx * 10
+
+
+def dlg_opt_off(opt_idx: int) -> int:
+    return DLG_FAR_OFF + 12 + dlg_node_cnt * 10 + opt_idx * 10
+
+
+def dlg_cur_node_off() -> int:
+    return dlg_node_off(dlg_cur_node)
+
+
+def dlg_buf_ptr() -> int:
+    return DLG_FAR_OFF
+
+
+def dlg_opt_idx_ptr() -> int:
+    return dlg_opt_idx
+
+
+def dlg_vis_cnt_get() -> int:
+    return dlg_vis_cnt
+
+
+def dlg_set_vis_cnt(v: int):
+    global dlg_vis_cnt
+    dlg_vis_cnt = v
+
+
+def dlg_open(node_id: int) -> int:
+    global dlg_active, dlg_cur_node, dlg_last_act
+    dlg_last_act = 0
+    if dlg_loaded == 0:
+        return 0
+    dseg = spr_seg_get()
+    i = 0
+    while i < dlg_node_cnt:
+        if mem.read16(dseg, dlg_node_off(i)) == node_id:
+            dlg_cur_node = i
+            dlg_active = 1
+            return 1
+        i = i + 1
+    return 0
+
+
+def dlg_close():
+    global dlg_active
+    dlg_active = 0
+
+
+def dlg_is_active() -> int:
+    return dlg_active
+
+
+def dlg_take_act() -> int:
+    global dlg_last_act
+    a = dlg_last_act
+    dlg_last_act = 0
+    return a
+
+
+def dlg_get_act_arg() -> int:
+    return dlg_last_arg
+
+
+def dlg_get_act_val() -> int:
+    return dlg_last_val
+
+
+def dlg_choose(vis_slot: int) -> int:
+    """Apply option action & advance to next node. Returns 1 if state changed."""
+    global dlg_cur_node, dlg_active, dlg_last_act, dlg_last_arg, dlg_last_val
+    if dlg_active == 0 or vis_slot < 0 or vis_slot >= dlg_vis_cnt:
+        return 0
+    ds = cpu.ds()
+    dseg = spr_seg_get()
+    oi = mem.read8(ds, dlg_opt_idx + vis_slot)
+    ob = dlg_opt_off(oi)
+
+    act_type = mem.read8(dseg, ob + 5)
+    act_arg  = mem.read8(dseg, ob + 6)
+    act_val  = mem.read8(dseg, ob + 7)
+    nxt      = mem.read16(dseg, ob + 8)
+
+    if act_type == 1:
+        gvar_set(act_arg, act_val)
+    elif act_type == 2:
+        gvar_set(1, 1)
+    elif act_type == 7:
+        qstat_set(act_arg, act_val)
+
+    dlg_last_act = act_type
+    dlg_last_arg = act_arg
+    dlg_last_val = act_val
+
+    if nxt == 0xFFFF:
+        dlg_active = 0
+        return 1
+
+    i = 0
+    while i < dlg_node_cnt:
+        if mem.read16(dseg, dlg_node_off(i)) == nxt:
+            dlg_cur_node = i
+            return 1
+        i = i + 1
+
+    dlg_active = 0
+    return 1
+
+
+def dlg_option_locked(ctype: int, cval: int, atype: int, player_speech: int) -> int:
+    if ctype == 3 and player_speech < cval:
+        return 1
+    if atype == 2 and gvar_get(1) == 1:
+        return 1
+    return 0

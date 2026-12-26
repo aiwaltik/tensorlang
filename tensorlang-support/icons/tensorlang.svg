@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <defs>
+    <linearGradient id="tnsDarkTop" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#00F2FE" />
+      <stop offset="100%" stop-color="#0072FF" />
+    </linearGradient>
+    <linearGradient id="tnsDarkLeft" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0B192C" />
+      <stop offset="100%" stop-color="#1E3E62" />
+    </linearGradient>
+    <linearGradient id="tnsDarkRight" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1E1B4B" />
+      <stop offset="100%" stop-color="#3730A3" />
+    </linearGradient>
+    <filter id="tnsDarkGlow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="1.2" stdDeviation="1" flood-color="#000000" flood-opacity="0.6"/>
+    </filter>
+  </defs>
+
+  <!-- Left Face -->
+  <polygon points="5,10 16,16 16,28 5,22" fill="url(#tnsDarkLeft)" />
+  <!-- Right Face -->
+  <polygon points="16,16 27,10 27,22 16,28" fill="url(#tnsDarkRight)" />
+  <!-- Top Face -->
+  <polygon points="16,4 27,10 16,16 5,10" fill="url(#tnsDarkTop)" />
+
+  <!-- Top Tensor Grid Lines -->
+  <line x1="10.5" y1="7" x2="21.5" y2="13" stroke="#FFFFFF" stroke-width="0.75" stroke-opacity="0.45" stroke-dasharray="1.5,1.2" />
+  <line x1="21.5" y1="7" x2="10.5" y2="13" stroke="#FFFFFF" stroke-width="0.75" stroke-opacity="0.45" stroke-dasharray="1.5,1.2" />
+  <circle cx="16" cy="10" r="1.1" fill="#FFFFFF" opacity="0.85" />
+
+  <!-- Cube Ridge Highlights -->
+  <polyline points="5,10 16,16 27,10" fill="none" stroke="#FFFFFF" stroke-width="0.5" stroke-opacity="0.35" />
+  <line x1="16" y1="16" x2="16" y2="28" stroke="#000000" stroke-width="0.8" stroke-opacity="0.4" />
+
+  <!-- Stylized Bold T -->
+  <g filter="url(#tnsDarkGlow)">
+    <rect x="8" y="10" width="16" height="4" rx="1" fill="#FFFFFF" />
+    <rect x="13.5" y="12" width="5" height="12.5" rx="1" fill="#FFFFFF" />
+    <!-- Subtle accent line on T -->
+    <rect x="10" y="11" width="12" height="1" rx="0.5" fill="#00F2FE" opacity="0.8" />
+  </g>
+</svg>

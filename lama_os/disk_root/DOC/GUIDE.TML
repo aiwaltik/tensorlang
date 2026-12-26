@@ -1,0 +1,10 @@
+<h1>LamaOS Developer Guide</h1>
+<hr>
+<h2>On-Board Toolchain</h2>
+<p>Open <b>IDE.BIN</b> or run from Shell:</p>
+<pre>
+tlcc /SRC/HELLO.TNS
+lasm /SRC/HELLO.ASM
+/SRC/HELLO.BIN
+</pre>
+<p><a href="file://A:/DOC/WELCOME.TML">Back to Welcome Page</a></p>

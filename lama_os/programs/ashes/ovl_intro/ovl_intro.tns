@@ -1,0 +1,418 @@
+# ==============================================================================
+# ovl_intro/ovl_intro.tns - Separate 64 KB Code Segment Overlay (/ASHES/INTRO.OVL)
+# Loaded by ASHES.BIN via LamaOS kovl.tns (sys_ovl_load / CALL FAR / sys_ovl_unload)
+# Returns menu choice via env_set("ASH_C", "0"|"1"|"2"):
+#   0 = Exit to LamaOS, 1 = New Game (intro played), 2 = Continue SAVE1.SAV
+# ==============================================================================
+import vga
+import cpu
+import mem
+import keyb
+import mouse
+import irq
+from api.fs_api import fs_exists, fs_open, fs_read_far, fs_close
+from api.sys_api import sys_mcb_alloc, sys_mcb_free, kticks, env_set
+
+SHADOW_SEG   = 0x8000
+VRAM_SEG     = 0xA000
+FONT_FAR_OFF = 0
+INT_FAR_OFF  = 1280
+
+
+def _clamp_i(v: int, lo: int, hi: int) -> int:
+    if v < lo:
+        return lo
+    if v > hi:
+        return hi
+    return v
+
+
+def _draw_text5x7(seg: int, x: int, y: int, s: str, col: int):
+    n = len(s)
+    cx = x
+    i = 0
+    while i < n and cx + 5 <= 316:
+        b = ord(s[i]) & 0xFF
+        gi = 0
+        if b >= 32 and b < 128:
+            gi = b - 32
+        elif b >= 0x80 and b < 0xA0:
+            gi = 96 + (b - 0x80)
+        elif b >= 0xA0 and b < 0xB0:
+            gi = 128 + (b - 0xA0)
+        elif b >= 0xE0 and b < 0xF0:
+            gi = 144 + (b - 0xE0)
+        elif b == 0xF0 or b == 0xF1:
+            gi = 160
+        goff = FONT_FAR_OFF + 8 + gi * 7
+        ry = 0
+        while ry < 7:
+            bits = mem.read8(seg, goff + ry)
+            if bits != 0:
+                drow = (y + ry) * 320 + cx
+                if (bits & 16) != 0:
+                    mem.write8(SHADOW_SEG, drow, col)
+                if (bits & 8) != 0:
+                    mem.write8(SHADOW_SEG, drow + 1, col)
+                if (bits & 4) != 0:
+                    mem.write8(SHADOW_SEG, drow + 2, col)
+                if (bits & 2) != 0:
+                    mem.write8(SHADOW_SEG, drow + 3, col)
+                if (bits & 1) != 0:
+                    mem.write8(SHADOW_SEG, drow + 4, col)
+            ry = ry + 1
+        cx = cx + 6
+        i = i + 1
+
+
+def _set_pal(seg: int, level: int):
+    i = 0
+    while i < 16:
+        p = INT_FAR_OFF + 12 + i * 3
+        r = (mem.read8(seg, p) * level) // 8
+        g = (mem.read8(seg, p + 1) * level) // 8
+        b = (mem.read8(seg, p + 2) * level) // 8
+        vga.set_palette(i, r, g, b)
+        i = i + 1
+
+
+def _decode_rle(seg: int, off: int, length: int):
+    vga.fill_rect(0, 0, 320, 160, 0)
+    src = INT_FAR_OFF + off
+    end = src + length
+    px = 0
+    py = 0
+    while src + 1 < end and py < 80:
+        run = mem.read8(seg, src)
+        col = mem.read8(seg, src + 1)
+        src = src + 2
+        k = 0
+        while k < run and py < 80:
+            sx = px * 2
+            sy = py * 2
+            d0 = sy * 320 + sx
+            d1 = d0 + 320
+            mem.write8(SHADOW_SEG, d0, col)
+            mem.write8(SHADOW_SEG, d0 + 1, col)
+            if col == 0 or col == 1:
+                mem.write8(SHADOW_SEG, d1, 0)
+                mem.write8(SHADOW_SEG, d1 + 1, 0)
+            else:
+                mem.write8(SHADOW_SEG, d1, col)
+                mem.write8(SHADOW_SEG, d1 + 1, col)
+            px = px + 1
+            if px >= 160:
+                px = 0
+                py = py + 1
+            k = k + 1
+
+
+def _draw_caption_box():
+    vga.fill_rect(0, 160, 320, 40, 2)
+    vga.draw_span(SHADOW_SEG, 160, 0, 319, 4)
+    vga.draw_span(SHADOW_SEG, 199, 0, 319, 0)
+    vga.fill_rect(6, 164, 308, 32, 0)
+    vga.draw_span(SHADOW_SEG, 164, 6, 313, 6)
+    vga.draw_span(SHADOW_SEG, 195, 6, 313, 4)
+    vga.draw_column(SHADOW_SEG, 6, 164, 195, 6)
+    vga.draw_column(SHADOW_SEG, 313, 164, 195, 4)
+
+
+def _check_skip() -> int:
+    k = keyb.check_key()
+    if k != 0:
+        ka = k & 0xFF
+        sc = (k >> 8) & 0xFF
+        if ka == 27 or sc == 1:
+            return 2
+        return 1
+    mouse.update()
+    if mouse.click() == 1 or mouse.rclick() == 1:
+        return 1
+    return 0
+
+
+def _wait_for_key(seg: int) -> int:
+    mouse.update()
+    while mouse.click() == 1 or mouse.rclick() == 1:
+        mouse.update()
+        cpu.idle()
+    blink = 0
+    t0 = kticks()
+    while 1:
+        sk = _check_skip()
+        if sk != 0:
+            return sk
+        now = kticks()
+        if now - t0 >= 8:
+            t0 = now
+            blink = 1 - blink
+            vga.fill_rect(298, 181, 12, 10, 0)
+            if blink == 1:
+                _draw_text5x7(seg, 301, 181, ">", 11)
+            vga.flip()
+        cpu.idle()
+    return 0
+
+
+def _fade_pal(seg: int, start_lvl: int, end_lvl: int) -> int:
+    lvl = start_lvl
+    step = 1
+    if end_lvl < start_lvl:
+        step = -1
+    while lvl != end_lvl:
+        _set_pal(seg, lvl)
+        vga.vsync()
+        sk = _check_skip()
+        if sk != 0:
+            _set_pal(seg, end_lvl)
+            return sk
+        lvl = lvl + step
+    _set_pal(seg, end_lvl)
+    return 0
+
+
+def _type_two_lines(seg: int, line1: str, line2: str, is_title: int) -> int:
+    col1 = 7
+    if is_title == 1:
+        col1 = 11
+    n1 = len(line1)
+    n2 = len(line2)
+    step = 1
+    while step <= n1 + n2:
+        _draw_caption_box()
+        if step <= n1:
+            _draw_text5x7(seg, 12, 170, line1[:step], col1)
+        else:
+            _draw_text5x7(seg, 12, 170, line1, col1)
+            _draw_text5x7(seg, 12, 181, line2[:step - n1], 7)
+        vga.vsync()
+        vga.flip()
+        if (step & 3) == 0:
+            irq.syscall(27, 880, 1, 0)
+        sk = _check_skip()
+        if sk != 0:
+            _draw_caption_box()
+            _draw_text5x7(seg, 12, 170, line1, col1)
+            _draw_text5x7(seg, 12, 181, line2, 7)
+            vga.flip()
+            return sk
+        step = step + 1
+    return 0
+
+
+def _play_intro_slides(seg: int):
+    count = mem.read8(seg, INT_FAR_OFF + 6)
+    s = 0
+    while s < count and s < 4:
+        tbase = INT_FAR_OFF + 60 + s * 4
+        doff = mem.read16(seg, tbase)
+        dlen = mem.read16(seg, tbase + 2)
+        _decode_rle(seg, doff, dlen)
+        _draw_caption_box()
+        vga.vsync()
+        vga.flip()
+        if _fade_pal(seg, 0, 8) == 2:
+            break
+        l1 = ""
+        l2 = ""
+        is_t = 0
+        if s == 0:
+            l1 = "2089 ГОД. БУНКЕР СЕКТОР-7 В ТЬМЕ."
+            l2 = "СТАБИЛИЗАТОР РЕАКТОРА НА ИСХОДЕ."
+        elif s == 1:
+            l1 = "СНАРУЖИ - ПЕПЕЛ, РЕЙДЕРЫ И РАДИАЦИЯ."
+            l2 = "ВЫЖИВАЮТ ЛИШЬ САМЫЕ ОСТОРОЖНЫЕ."
+        elif s == 2:
+            l1 = "НА ВОСТОКЕ ЕЩЁ ЖИВ МАЯК ЗА КОРДОНОМ-0."
+            l2 = "ТАМ ХРАНИТСЯ ПОСЛЕДНИЙ МОДУЛЬ МФС."
+        else:
+            l1 = "ПЕПЕЛ-7 // ХРОНИКИ СЕКТОРА-7"
+            l2 = "НАЖМИ ЛЮБУЮ КЛАВИШУ, ЧТОБЫ НАЧАТЬ."
+            is_t = 1
+        if _type_two_lines(seg, l1, l2, is_t) == 2:
+            break
+        if _wait_for_key(seg) == 2:
+            break
+        if _fade_pal(seg, 8, 0) == 2:
+            break
+        s = s + 1
+
+
+def _draw_menu_buttons(seg: int, sel: int, has_save: int):
+    vga.fill_rect(90, 106, 140, 42, 0)
+    i = 0
+    while i < 3:
+        by = 109 + i * 12
+        bg = 0
+        fg = 7
+        lbl = "1. НОВАЯ ИГРА"
+        if i == 1:
+            lbl = "2. ПРОДОЛЖИТЬ"
+            if has_save == 0:
+                fg = 3
+        elif i == 2:
+            lbl = "3. ВЫХОД"
+        if i == sel:
+            bg = 6
+            fg = 11
+            if i == 1 and has_save == 0:
+                fg = 4
+        vga.fill_rect(93, by, 134, 11, bg)
+        _draw_text5x7(seg, 102, by + 2, lbl, fg)
+        i = i + 1
+
+
+def _cur_restore(cx: int, cy: int):
+    base = cy * 320 + cx
+    mem.write8(VRAM_SEG, base,       mem.read8(SHADOW_SEG, base))
+    mem.write8(VRAM_SEG, base - 1,   mem.read8(SHADOW_SEG, base - 1))
+    mem.write8(VRAM_SEG, base + 1,   mem.read8(SHADOW_SEG, base + 1))
+    mem.write8(VRAM_SEG, base - 320, mem.read8(SHADOW_SEG, base - 320))
+    mem.write8(VRAM_SEG, base + 320, mem.read8(SHADOW_SEG, base + 320))
+
+
+def _cur_draw(cx: int, cy: int):
+    base = cy * 320 + cx
+    mem.write8(VRAM_SEG, base,       12)
+    mem.write8(VRAM_SEG, base - 1,   11)
+    mem.write8(VRAM_SEG, base + 1,   11)
+    mem.write8(VRAM_SEG, base - 320, 11)
+    mem.write8(VRAM_SEG, base + 320, 11)
+
+
+def main():
+    vga.use_buffer()
+    env_set("ASH_C", "1")
+    seg = sys_mcb_alloc(1280)   # 20 KB temporary far data segment (FONT + INTRO)
+    if seg == 0:
+        return
+
+    if fs_exists("/ASHES/FONT.DAT") == 1:
+        ff = fs_open("/ASHES/FONT.DAT", 0)
+        if ff != 0xFFFF:
+            fs_read_far(ff, seg, FONT_FAR_OFF, 1200)
+            fs_close(ff)
+
+    if fs_exists("/ASHES/INTRO.DAT") == 0:
+        sys_mcb_free(seg)
+        return
+    fi = fs_open("/ASHES/INTRO.DAT", 0)
+    if fi == 0xFFFF:
+        sys_mcb_free(seg)
+        return
+    got = fs_read_far(fi, seg, INT_FAR_OFF, 16384)
+    fs_close(fi)
+    if got < 76 or mem.read16(seg, INT_FAR_OFF) != 0x4E49 or mem.read16(seg, INT_FAR_OFF + 2) != 0x3154:
+        sys_mcb_free(seg)
+        return
+
+    has_save = fs_exists("/ASHES/SAVE1.SAV")
+    sel = 0
+    _set_pal(seg, 0)
+    mouse.update()
+    cx = _clamp_i(mouse.x(), 1, 318)
+    cy = _clamp_i(mouse.y(), 1, 198)
+
+    # Draw static menu once
+    _decode_rle(seg, mem.read16(seg, INT_FAR_OFF + 60), mem.read16(seg, INT_FAR_OFF + 62))
+    vga.fill_rect(86, 102, 148, 50, 2)
+    vga.draw_span(SHADOW_SEG, 102, 86, 233, 4)
+    vga.draw_span(SHADOW_SEG, 151, 86, 233, 0)
+    vga.draw_column(SHADOW_SEG, 86, 102, 151, 4)
+    vga.draw_column(SHADOW_SEG, 233, 102, 151, 0)
+    _draw_menu_buttons(seg, sel, has_save)
+    _draw_caption_box()
+    _draw_text5x7(seg, 88, 170, "ПЕПЕЛ-7 // СЕКТОР-7", 11)
+    _draw_text5x7(seg, 64, 181, "СТРЕЛКИ / МЫШЬ / ENTER / ESC", 7)
+    vga.vsync()
+    vga.flip()
+    _cur_draw(cx, cy)
+    _fade_pal(seg, 0, 8)
+
+    prev_lb = mouse.click()
+    choice = -1
+    old_sel = sel
+    while choice == -1:
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            sc = (k >> 8) & 0xFF
+            if ka == 27 or sc == 1:
+                choice = 0
+            elif sc == 72 or ka == 119 or ka == 87:
+                sel = (sel + 2) % 3
+            elif sc == 80 or ka == 115 or ka == 83:
+                sel = (sel + 1) % 3
+            elif ka == 49:
+                choice = 1
+            elif ka == 50 and has_save == 1:
+                choice = 2
+            elif ka == 51:
+                choice = 0
+            elif ka == 13 or ka == 32:
+                if sel == 0:
+                    choice = 1
+                elif sel == 1 and has_save == 1:
+                    choice = 2
+                elif sel == 2:
+                    choice = 0
+
+        mouse.update()
+        ncx = _clamp_i(mouse.x(), 1, 318)
+        ncy = _clamp_i(mouse.y(), 1, 198)
+        lb = mouse.click()
+        moved = 0
+        if ncx != cx or ncy != cy:
+            _cur_restore(cx, cy)
+            cx = ncx
+            cy = ncy
+            moved = 1
+            if cx >= 93 and cx <= 227:
+                if cy >= 109 and cy < 120:
+                    sel = 0
+                elif cy >= 121 and cy < 132:
+                    sel = 1
+                elif cy >= 133 and cy < 144:
+                    sel = 2
+
+        if lb == 1 and prev_lb == 0:
+            if cx >= 93 and cx <= 227:
+                if cy >= 109 and cy < 120:
+                    choice = 1
+                elif cy >= 121 and cy < 132 and has_save == 1:
+                    choice = 2
+                elif cy >= 133 and cy < 144:
+                    choice = 0
+        prev_lb = lb
+
+        if choice == -1:
+            if sel != old_sel:
+                old_sel = sel
+                _cur_restore(cx, cy)
+                _draw_menu_buttons(seg, sel, has_save)
+                ry = 106
+                while ry < 148:
+                    roff = ry * 320 + 90
+                    mem.copy(VRAM_SEG, roff, SHADOW_SEG, roff, 140)
+                    ry = ry + 1
+                _cur_draw(cx, cy)
+            elif moved == 1:
+                _cur_draw(cx, cy)
+            else:
+                cpu.idle()
+
+    _fade_pal(seg, 8, 0)
+    if choice == 1:
+        _play_intro_slides(seg)
+        env_set("ASH_C", "1")
+    elif choice == 2:
+        env_set("ASH_C", "2")
+    else:
+        env_set("ASH_C", "0")
+
+    cpu.outb(0x61, cpu.inb(0x61) & 0xFC)
+    sys_mcb_free(seg)
+
+
+main()

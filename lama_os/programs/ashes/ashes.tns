@@ -1,0 +1,513 @@
+# ==============================================================================
+# Ashes of Sector 7 - Fallout-Style Isometric RPG for LamaOS
+# Thin entrypoint: init(), main loop & input dispatch across modular folders
+# ==============================================================================
+import vga
+import keyb
+import mouse
+import cpu
+from api.sys_api import kticks, sys_ovl_load, sys_ovl_call, sys_ovl_unload, env_get, env_set
+from core.cfg import (
+    HUD_Y, ITEM_STIM, C_PHOS, HOV_ENEMY, HOV_NPC, HOV_OBJ, HOV_FLOOR
+)
+from core.state import (
+    st_px, st_py, st_set_pos, st_set_pan, st_pan_ox, st_pan_oy,
+    st_pan_tick, st_set_pan_tick,
+    st_walk_t, st_walk_tick, st_set_walk,
+    st_npc_walk_t, st_npc_walk_tick, st_set_npc_walk,
+    st_shot_t, st_shot_tick, st_set_shot, st_enemy_pending, st_set_enemy_pending,
+    st_hurt_t, st_hurt_tick, st_set_hurt,
+    st_ft_t, st_ft_tick, st_set_ft, fx_trigger_float,
+    st_die_t, st_die_tick, st_set_die,
+    st_goal_active, st_set_goal, st_set_pending,
+    st_hp, st_hp_max, st_ap_max, st_rad,
+    st_set_hp, st_set_hp_max, st_set_ap, st_set_ap_max, st_set_rad, st_set_day,
+    st_hov_kind, st_hov_tx, st_hov_ty, st_hov_npc,
+    st_in_combat, st_set_in_combat,
+    st_barter_open, st_set_barter_open,
+    st_exit_confirm, st_set_exit_confirm,
+    st_player_dead, st_set_player_dead,
+    st_game_won, st_set_game_won,
+    st_sfx_on, st_set_sfx_on,
+    st_need_redraw, st_set_need_redraw,
+    st_log_count, st_log_scroll, st_set_log_scroll,
+    clamp_i, abs_i, set_log, beep, silence_speaker, reset_world_flags
+)
+from core.save import save_game, load_game_data
+from render.font import font_load
+from render.spr import spr_seg_alloc, init_palette, load_sprites, free_sprites, icons_load
+from render.iso import render_frame
+from world.map import load_map_file, update_camera
+from world.fov import update_fov
+from world.interact import interact_at, interact_adjacent, try_move, step_toward_goal
+from gameplay.rpg import (
+    rpg_init, rpg_is_open, rpg_toggle, rpg_close,
+    rpg_add_item, rpg_use_slot, rpg_hp_max, rpg_ap_max, rpg_weap_range
+)
+from gameplay.dlg import dlg_load, dlg_is_active, dlg_take_act
+from gameplay.barter import handle_barter_action
+from gameplay.combat import attack_npc, enemy_turn
+from ui.cursor import restore_vram_cursor, draw_vram_cursor, pick_target, update_hover_tip
+from ui.overlays import dlg_handle_key, dlg_handle_click, rpg_handle_click
+
+
+def do_load_game():
+    loc = load_game_data()
+    if loc >= 0:
+        load_map_file(loc)
+        update_camera()
+        update_fov()
+
+
+def do_reset_game():
+    rpg_init()
+    reset_world_flags()
+    hm = rpg_hp_max()
+    am = rpg_ap_max()
+    st_set_hp_max(hm)
+    st_set_hp(hm)
+    st_set_ap_max(am)
+    st_set_ap(am)
+    st_set_rad(0)
+    st_set_day(1)
+    st_set_player_dead(0)
+    st_set_game_won(0)
+    st_set_in_combat(0)
+    st_set_barter_open(0)
+    load_map_file(0)
+    st_set_pos(4, 4)
+    st_set_pan(0, 0)
+    update_camera()
+    update_fov()
+
+
+def do_use_inv_slot(slot: int):
+    ua = rpg_use_slot(slot, st_hp(), st_hp_max(), st_rad())
+    if ua == 1:
+        st_set_hp(clamp_i(st_hp() + 14, 1, st_hp_max()))
+        fx_trigger_float(st_px(), st_py(), "+14", C_PHOS, kticks())
+        set_log("СТИМПАК: +14 ОЗ")
+        beep(760, 2)
+    elif ua == 2:
+        st_set_rad(clamp_i(st_rad() - 30, 0, 999))
+        set_log("АНТИРАД: -30 РАД")
+        beep(680, 2)
+    elif ua == 3:
+        set_log("ОРУЖИЕ ЭКИПИРОВАНО.")
+        beep(520, 1)
+    elif ua == 4:
+        set_log("БРОНЯ ЭКИПИРОВАНА.")
+        beep(520, 1)
+    elif ua == 5:
+        set_log("ОЗ УЖЕ ПОЛНОЕ!")
+        beep(240, 1)
+    elif ua == 6:
+        set_log("РАДИАЦИЯ УЖЕ 0!")
+        beep(240, 1)
+
+
+def handle_dlg_action():
+    act = dlg_take_act()
+    if act == 2:
+        rpg_add_item(ITEM_STIM, 1)
+        set_log("ПОЛУЧЕНО: СТИМПАК!")
+        beep(820, 3)
+    elif act == 5:
+        st_set_in_combat(1)
+        st_set_ap(st_ap_max())
+        set_log("БОЙ НАЧАЛСЯ!")
+        beep(240, 4)
+    elif act == 6:
+        st_set_barter_open(1)
+        set_log("ТОРГОВЛЯ: [1-3] ОБМЕН")
+    elif act == 7:
+        set_log("ЗАДАНИЕ: НАЙТИ МФС НА МАЯКЕ (-> ВОСТОК)")
+        beep(740, 3)
+
+
+def run_intro_overlay() -> int:
+    env_set("ASH_C", "1")
+    if sys_ovl_load("/ASHES/INTRO.OVL", 0) == 0:
+        return 1
+    sys_ovl_call(0, 0)
+    sys_ovl_unload(0)
+    c = env_get("ASH_C")
+    if c == "0":
+        return 0
+    if c == "2":
+        return 2
+    return 1
+
+
+def main():
+    vga.init(0x13)
+    vga.use_buffer()
+    spr_seg_alloc()
+    font_load()
+    mouse.init()
+    menu_choice = run_intro_overlay()
+    if menu_choice == 0:
+        free_sprites()
+        mouse.shutdown()
+        vga.reset()
+        return
+    init_palette()
+    load_sprites()
+    icons_load()
+    dlg_load()
+    rpg_init()
+    hm = rpg_hp_max()
+    am = rpg_ap_max()
+    st_set_hp_max(hm)
+    st_set_hp(hm)
+    st_set_ap_max(am)
+    st_set_ap(am)
+
+    load_map_file(0)
+    if menu_choice == 2:
+        do_load_game()
+    else:
+        set_log("ДОБРО ПОЖАЛОВАТЬ В СЕКТОР-7.")
+        set_log("ЗАДАЧА: НАЙТИ МОДУЛЬ МФС НА МАЯКЕ (-> ВОСТОК).")
+        set_log("КЛИК ПО ОБЪЕКТУ: ДЕЙСТВИЕ/ДИАЛОГ. [I] ПЕРСОНАЖ.")
+        set_log("ЛОГ МОЖНО ЛИСТАТЬ КОЛЁСИКОМ ИЛИ ^ / V СПРАВА.")
+        update_camera()
+        update_fov()
+
+    mx = mouse.x()
+    my = mouse.y()
+    prev_lb = 0
+    prev_rb = 0
+    idle_tk = kticks()
+    running = 1
+
+    while running == 1:
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            sc = (k >> 8) & 0xFF
+            if st_barter_open() == 1:
+                if ka == 27 or sc == 1:
+                    st_set_barter_open(0)
+                elif ka == 49:
+                    handle_barter_action(1)
+                elif ka == 50:
+                    handle_barter_action(2)
+                elif ka == 51:
+                    handle_barter_action(3)
+                st_set_need_redraw(1)
+            elif st_player_dead() == 1 or st_game_won() == 1:
+                if ka == 108 or ka == 76:
+                    do_load_game()
+                    st_set_need_redraw(1)
+                elif ka == 114 or ka == 82:
+                    do_reset_game()
+                    st_set_need_redraw(1)
+                elif ka == 27 or sc == 1:
+                    running = 0
+            elif dlg_is_active() == 1:
+                dlg_handle_key(ka, sc)
+                handle_dlg_action()
+                st_set_need_redraw(1)
+            elif rpg_is_open() == 1:
+                if ka == 27 or sc == 1 or ka == 105 or ka == 73 or ka == 99 or ka == 67:
+                    rpg_close()
+                elif ka >= 49 and ka <= 56:
+                    do_use_inv_slot(ka - 49)
+                elif ka == 115 or ka == 83:
+                    save_game()
+                elif ka == 108 or ka == 76:
+                    do_load_game()
+                st_set_need_redraw(1)
+            elif ka == 105 or ka == 73 or ka == 99 or ka == 67:
+                rpg_toggle()
+                st_set_need_redraw(1)
+            elif ka == 27 or sc == 1:
+                if st_in_combat() == 1:
+                    st_set_in_combat(0)
+                    set_log("РЕЖИМ ИССЛЕДОВАНИЯ (ESC ещё раз - выход)")
+                    st_set_need_redraw(1)
+                else:
+                    running = 0
+            elif ka == 119 or ka == 87 or sc == 72:
+                st_set_goal(0, st_px(), st_py())
+                st_set_pan(0, 0)
+                try_move(0, -1)
+            elif ka == 115 or ka == 83 or sc == 80:
+                st_set_goal(0, st_px(), st_py())
+                st_set_pan(0, 0)
+                try_move(0, 1)
+            elif ka == 97 or ka == 65 or sc == 75:
+                st_set_goal(0, st_px(), st_py())
+                st_set_pan(0, 0)
+                try_move(-1, 0)
+            elif ka == 100 or ka == 68 or sc == 77:
+                st_set_goal(0, st_px(), st_py())
+                st_set_pan(0, 0)
+                try_move(1, 0)
+            elif ka == 101 or ka == 69:
+                interact_adjacent()
+            elif ka == 116 or ka == 84 or ka == 9:
+                nc = 1 - st_in_combat()
+                st_set_in_combat(nc)
+                st_set_ap(st_ap_max())
+                if nc == 1:
+                    set_log("РЕЖИМ БОЯ (ОД=" + str(st_ap_max()) + ")")
+                    beep(300, 3)
+                else:
+                    set_log("РЕЖИМ ИССЛЕДОВАНИЯ.")
+                    beep(500, 2)
+                st_set_need_redraw(1)
+            elif ka == 32 and st_in_combat() == 1:
+                enemy_turn()
+                st_set_ap(st_ap_max())
+                if st_player_dead() == 0:
+                    set_log("ХОД ЗАВЕРШЁН. ОД ПОЛНЫЕ.")
+                    beep(620, 2)
+                st_set_need_redraw(1)
+            elif ka == 109 or ka == 77:
+                ns = 1 - st_sfx_on()
+                st_set_sfx_on(ns)
+                if ns == 0:
+                    silence_speaker()
+                    set_log("ЗВУК: ВЫКЛ")
+                else:
+                    set_log("ЗВУК: ВКЛ")
+                st_set_need_redraw(1)
+
+        mouse.update()
+        nmx = mouse.x()
+        nmy = mouse.y()
+        lb = mouse.click()
+        rb = mouse.rclick()
+        dz = mouse.scroll()
+        lc = st_log_count()
+        ls = st_log_scroll()
+        if dz != 0 and lc > 2:
+            if dz < 0 and ls + 2 < lc:
+                st_set_log_scroll(ls + 1)
+                st_set_need_redraw(1)
+            elif dz > 0 and ls > 0:
+                st_set_log_scroll(ls - 1)
+                st_set_need_redraw(1)
+
+        if rb == 1 and prev_rb == 0 and dlg_is_active() == 0 and rpg_is_open() == 0:
+            st_set_goal(0, st_px(), st_py())
+            st_set_pending(0, 0, 0)
+            st_set_exit_confirm(0)
+            set_log("ОТМЕНА.")
+            st_set_need_redraw(1)
+        prev_rb = rb
+
+        if nmx != mx or nmy != my:
+            restore_vram_cursor()
+            mx = nmx
+            my = nmy
+            if dlg_is_active() == 1 or rpg_is_open() == 1:
+                draw_vram_cursor(mx, my)
+                st_set_need_redraw(1)
+            else:
+                old_k = st_hov_kind()
+                old_tx = st_hov_tx()
+                old_ty = st_hov_ty()
+                pick_target(mx, my)
+                draw_vram_cursor(mx, my)
+                if st_hov_kind() != old_k or st_hov_tx() != old_tx or st_hov_ty() != old_ty:
+                    update_hover_tip(st_hov_tx(), st_hov_ty())
+                    st_set_need_redraw(1)
+
+        if dlg_is_active() == 0 and rpg_is_open() == 0 and st_barter_open() == 0 and st_player_dead() == 0 and st_game_won() == 0:
+            edge_dx = 0
+            edge_dy = 0
+            if mx <= 12:
+                edge_dx = 8
+            elif mx >= 307:
+                edge_dx = -8
+            if my <= 12:
+                edge_dy = 6
+            elif my >= 188 or (my >= 150 and my < 160):
+                edge_dy = -6
+            if edge_dx != 0 or edge_dy != 0:
+                now_p = kticks()
+                if now_p != st_pan_tick():
+                    st_set_pan_tick(now_p)
+                    st_set_pan(
+                        clamp_i(st_pan_ox() + edge_dx, -260, 260),
+                        clamp_i(st_pan_oy() + edge_dy, -160, 160)
+                    )
+                    update_camera()
+                    st_set_need_redraw(1)
+
+        if lb == 1 and prev_lb == 0:
+            if st_player_dead() == 1 or st_game_won() == 1:
+                st_set_need_redraw(1)
+            elif st_barter_open() == 1:
+                if mx < 42 or mx > 278 or my < 34 or my > 126:
+                    st_set_barter_open(0)
+                elif my >= 52 and my < 66:
+                    handle_barter_action(1)
+                elif my >= 66 and my < 80:
+                    handle_barter_action(2)
+                elif my >= 80 and my < 94:
+                    handle_barter_action(3)
+                st_set_need_redraw(1)
+            elif dlg_is_active() == 1:
+                dlg_handle_click(mx, my)
+                handle_dlg_action()
+                st_set_need_redraw(1)
+            elif my >= HUD_Y:
+                if mx >= 300 and my >= HUD_Y + 17:
+                    if my < HUD_Y + 28:
+                        if st_log_scroll() + 2 < st_log_count():
+                            st_set_log_scroll(st_log_scroll() + 1)
+                    elif st_log_scroll() > 0:
+                        st_set_log_scroll(st_log_scroll() - 1)
+                    st_set_need_redraw(1)
+                elif mx >= 186 and mx <= 214 and my >= HUD_Y + 3 and my <= HUD_Y + 15:
+                    st_set_exit_confirm(0)
+                    rpg_toggle()
+                    st_set_need_redraw(1)
+                elif mx >= 217 and mx <= 247 and my >= HUD_Y + 3 and my <= HUD_Y + 15:
+                    st_set_exit_confirm(0)
+                    nc = 1 - st_in_combat()
+                    st_set_in_combat(nc)
+                    st_set_ap(st_ap_max())
+                    if nc == 1:
+                        set_log("РЕЖИМ БОЯ ВКЛ.")
+                    else:
+                        set_log("РЕЖИМ ИССЛЕДОВАНИЯ.")
+                    st_set_need_redraw(1)
+                elif mx >= 250 and mx <= 280 and my >= HUD_Y + 3 and my <= HUD_Y + 15:
+                    st_set_exit_confirm(0)
+                    enemy_turn()
+                    st_set_ap(st_ap_max())
+                    if st_player_dead() == 0:
+                        set_log("ХОД ЗАВЕРШЁН. ОД ПОЛНЫЕ.")
+                    st_set_need_redraw(1)
+                elif mx >= 283 and mx <= 313 and my >= HUD_Y + 3 and my <= HUD_Y + 15:
+                    if st_exit_confirm() == 1:
+                        running = 0
+                    else:
+                        st_set_exit_confirm(1)
+                        set_log("ТОЧНО ВЫЙТИ? НАЖМИ [ВЫХ] ЕЩЁ РАЗ.")
+                        st_set_need_redraw(1)
+            elif rpg_is_open() == 1:
+                rc = rpg_handle_click(mx, my)
+                if rc == -1:
+                    rpg_close()
+                elif rc >= 1 and rc <= 8:
+                    do_use_inv_slot(rc - 1)
+                elif rc == 9:
+                    save_game()
+                elif rc == 10:
+                    do_load_game()
+                st_set_need_redraw(1)
+            else:
+                pick_target(mx, my)
+                hk = st_hov_kind()
+                htx = st_hov_tx()
+                hty = st_hov_ty()
+                if hk == HOV_ENEMY and st_hov_npc() >= 0:
+                    dist_c = abs_i(htx - st_px()) + abs_i(hty - st_py())
+                    if dist_c <= rpg_weap_range():
+                        attack_npc(st_hov_npc())
+                    else:
+                        st_set_pending(0, 0, 0)
+                        st_set_goal(1, htx, hty)
+                        if st_walk_t() == 0:
+                            step_toward_goal()
+                elif (hk == HOV_NPC or hk == HOV_OBJ) and htx >= 0:
+                    dist_c = abs_i(htx - st_px()) + abs_i(hty - st_py())
+                    if dist_c <= 2:
+                        interact_at(htx, hty)
+                    else:
+                        st_set_pan(0, 0)
+                        update_camera()
+                        st_set_pending(1, htx, hty)
+                        st_set_goal(1, htx, hty)
+                        if st_walk_t() == 0:
+                            step_toward_goal()
+                elif hk == HOV_FLOOR and htx >= 0:
+                    st_set_pan(0, 0)
+                    update_camera()
+                    st_set_pending(0, 0, 0)
+                    st_set_goal(1, htx, hty)
+                    if st_walk_t() == 0:
+                        step_toward_goal()
+        prev_lb = lb
+
+        wt = st_walk_t()
+        if wt > 0:
+            now_t = kticks()
+            if now_t != st_walk_tick():
+                wt = wt + 1
+                if wt >= 4:
+                    wt = 0
+                st_set_walk(wt, now_t)
+                update_camera()
+                st_set_need_redraw(1)
+        elif st_goal_active() == 1 and dlg_is_active() == 0:
+            step_toward_goal()
+
+        nwt = st_npc_walk_t()
+        if nwt > 0:
+            now_n = kticks()
+            if now_n != st_npc_walk_tick():
+                nwt = nwt + 1
+                if nwt >= 4:
+                    nwt = 0
+                st_set_npc_walk(nwt, now_n)
+                st_set_need_redraw(1)
+
+        sh_t = st_shot_t()
+        if sh_t > 0:
+            now_s = kticks()
+            if now_s != st_shot_tick():
+                sh_t = sh_t - 1
+                st_set_shot(sh_t, now_s)
+                if sh_t == 0 and st_enemy_pending() == 1:
+                    st_set_enemy_pending(0)
+                    enemy_turn()
+                st_set_need_redraw(1)
+
+        hu_t = st_hurt_t()
+        if hu_t > 0:
+            now_h = kticks()
+            if now_h != st_hurt_tick():
+                st_set_hurt(hu_t - 1, now_h)
+                st_set_need_redraw(1)
+
+        ft_v = st_ft_t()
+        if ft_v > 0:
+            now_f = kticks()
+            if now_f != st_ft_tick():
+                st_set_ft(ft_v - 1, now_f)
+                st_set_need_redraw(1)
+
+        di_v = st_die_t()
+        if di_v > 0:
+            now_d = kticks()
+            if now_d != st_die_tick():
+                st_set_die(di_v - 1, now_d)
+                st_set_need_redraw(1)
+
+        # Gentle idle tick only for blinking terminals/radiation (every ~18 ticks = ~1s)
+        if dlg_is_active() == 0 and rpg_is_open() == 0 and st_barter_open() == 0:
+            now_i = kticks()
+            if now_i - idle_tk >= 18:
+                idle_tk = now_i
+                st_set_need_redraw(1)
+
+        if running == 1 and st_need_redraw() == 1:
+            render_frame(mx, my)
+            st_set_need_redraw(0)
+        else:
+            cpu.idle()
+
+    silence_speaker()
+    free_sprites()
+    mouse.shutdown()
+    vga.reset()
+
+
+main()

@@ -1,0 +1,312 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "TensorCSS",
+  "scopeName": "source.tcss",
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#at_rules"
+    },
+    {
+      "include": "#rule_blocks"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.block.css",
+          "begin": "/\\*",
+          "end": "\\*/"
+        },
+        {
+          "name": "comment.line.double-slash.css",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.line.number-sign.css",
+          "match": "(?:^|(?<=\\s))#(?!([0-9a-fA-F]{3,8}\\b|[a-zA-Z_\\-][a-zA-Z0-9_\\-]*\\s*(?:[:,.{>]|$))).*$"
+        }
+      ]
+    },
+    "at_rules": {
+      "patterns": [
+        {
+          "name": "meta.at-rule.import.css",
+          "match": "(@(?:import|theme|media))\\b",
+          "captures": {
+            "1": {
+              "name": "keyword.control.at-rule.css"
+            }
+          }
+        }
+      ]
+    },
+    "rule_blocks": {
+      "patterns": [
+        {
+          "name": "meta.property-list.css",
+          "begin": "\\{",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.section.property-list.begin.css"
+            }
+          },
+          "end": "\\}",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.section.property-list.end.css"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#comments"
+            },
+            {
+              "include": "#declarations"
+            }
+          ]
+        },
+        {
+          "include": "#selectors"
+        }
+      ]
+    },
+    "selectors": {
+      "patterns": [
+        {
+          "name": "entity.other.attribute-name.pseudo-class.css",
+          "match": "(:)(hover|active|disabled|focus|checked|selected|visited|first-child|last-child|root)\\b",
+          "captures": {
+            "1": {
+              "name": "punctuation.definition.entity.css"
+            },
+            "2": {
+              "name": "entity.other.attribute-name.pseudo-class.css"
+            }
+          }
+        },
+        {
+          "name": "entity.name.tag.custom.css",
+          "match": "\\b(Window|Text|Button|StatusBox|ClockBox|RepaintClock|MenuItem|Icon|Input|Table|ProgressBar|Checkbox|Slider|Card|Screen|VStack|HStack|FlexBox|Grid|Panel|Label|DesktopIcon|Dialog|ScrollView|Tabs|Tab|Toolbar|StatusBar|Canvas|List|ListItem|Taskbar|Render|App|Component|StyleSheet|Link|Style|TCSS|tnsx)\\b"
+        },
+        {
+          "name": "entity.other.attribute-name.class.css",
+          "match": "\\.[a-zA-Z_\\-][a-zA-Z0-9_\\-]*"
+        },
+        {
+          "name": "entity.other.attribute-name.id.css",
+          "match": "#[a-zA-Z_\\-][a-zA-Z0-9_\\-]*"
+        },
+        {
+          "name": "entity.name.tag.wildcard.css",
+          "match": "\\*"
+        },
+        {
+          "name": "keyword.operator.combinator.css",
+          "match": "[>+~]"
+        },
+        {
+          "name": "punctuation.separator.sequence.css",
+          "match": ","
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "name": "meta.property-value.custom.css",
+          "begin": "(--[a-zA-Z_\\-][a-zA-Z0-9_\\-]*)\\s*(:)",
+          "beginCaptures": {
+            "1": {
+              "name": "variable.css support.type.property-name.css"
+            },
+            "2": {
+              "name": "punctuation.separator.key-value.css"
+            }
+          },
+          "end": "(;)|(?=\\})",
+          "endCaptures": {
+            "1": {
+              "name": "punctuation.terminator.rule.css"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#property_values"
+            }
+          ]
+        },
+        {
+          "name": "meta.property-value.tcss.css",
+          "begin": "\\b(display|flex-direction|flex-grow|flex-shrink|flex-wrap|flex|justify-content|justify|align-items|align-self|align|gap|row-gap|column-gap|padding|padding-top|padding-right|padding-bottom|padding-left|pad|margin|margin-top|margin-right|margin-bottom|margin-left|border|border-width|border-color|border-style|border-radius|bevel|sunken|shadow|bg|fg|background|background-color|color|accent|width|height|min-width|min-height|max-width|max-height|x|y|left|top|right|bottom|z-index|col-span|row-span|cols|rows|overflow|opacity|cursor|font-size|font-weight|text-align|title|text)\\s*(:)",
+          "beginCaptures": {
+            "1": {
+              "name": "support.type.property-name.tcss.css support.type.property-name.css"
+            },
+            "2": {
+              "name": "punctuation.separator.key-value.css"
+            }
+          },
+          "end": "(;)|(?=\\})",
+          "endCaptures": {
+            "1": {
+              "name": "punctuation.terminator.rule.css"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#property_values"
+            }
+          ]
+        },
+        {
+          "name": "meta.property-value.css",
+          "begin": "([a-zA-Z_\\-][a-zA-Z0-9_\\-]*)\\s*(:)",
+          "beginCaptures": {
+            "1": {
+              "name": "support.type.property-name.css"
+            },
+            "2": {
+              "name": "punctuation.separator.key-value.css"
+            }
+          },
+          "end": "(;)|(?=\\})",
+          "endCaptures": {
+            "1": {
+              "name": "punctuation.terminator.rule.css"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#property_values"
+            }
+          ]
+        }
+      ]
+    },
+    "property_values": {
+      "patterns": [
+        {
+          "include": "#colors"
+        },
+        {
+          "include": "#functions"
+        },
+        {
+          "include": "#strings"
+        },
+        {
+          "include": "#numbers"
+        },
+        {
+          "include": "#constants"
+        },
+        {
+          "include": "#comments"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "meta.function.var.css",
+          "begin": "\\b(var|rgb|rgba|vga|palette)(\\()",
+          "beginCaptures": {
+            "1": {
+              "name": "support.function.misc.css"
+            },
+            "2": {
+              "name": "punctuation.section.function.begin.css"
+            }
+          },
+          "end": "\\)",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.section.function.end.css"
+            }
+          },
+          "patterns": [
+            {
+              "name": "variable.argument.css",
+              "match": "--[a-zA-Z_\\-][a-zA-Z0-9_\\-]*"
+            },
+            {
+              "include": "#colors"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#strings"
+            }
+          ]
+        }
+      ]
+    },
+    "colors": {
+      "patterns": [
+        {
+          "name": "support.constant.color.tcss.css support.constant.color.css",
+          "match": "(?:\\bcolor\\.)?\\b(BLACK|BLUE|GREEN|CYAN|RED|MAGENTA|BROWN|LIGHT_GRAY|DARK_GRAY|LIGHT_BLUE|LIGHT_GREEN|LIGHT_CYAN|LIGHT_RED|LIGHT_MAGENTA|YELLOW|WHITE|RESET|TRANSPARENT)\\b"
+        },
+        {
+          "name": "support.constant.color.token.css support.constant.color.css",
+          "match": "\\b(black|blue|green|cyan|red|magenta|brown|light-gray|light_gray|dark-gray|dark_gray|light-blue|light_blue|light-green|light_green|light-cyan|light_cyan|light-red|light_red|light-magenta|light_magenta|yellow|white|transparent|accent|primary|secondary|surface|danger|warning|success|muted)\\b"
+        },
+        {
+          "name": "constant.other.color.rgb-value.hex.css",
+          "match": "#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})\\b"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.css",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.css",
+              "match": "\\\\."
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.single.css",
+          "begin": "'",
+          "end": "'",
+          "patterns": [
+            {
+              "name": "constant.character.escape.css",
+              "match": "\\\\."
+            }
+          ]
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.css",
+          "match": "-?\\b[0-9]+(?:\\.[0-9]+)?(px|%|em|rem|vh|vw|fr|ch)?\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "support.constant.property-value.css",
+          "match": "\\b(flex|row|column|row-reverse|column-reverse|nowrap|wrap|block|inline|inline-block|grid|none|auto|stretch|start|end|flex-start|flex-end|center|space-between|space-around|space-evenly|left|right|top|bottom|solid|dashed|dotted|bevel|sunken|raised|inset|outset|hidden|visible|scroll|true|false|bold|normal|pointer|default)\\b"
+        },
+        {
+          "name": "keyword.other.important.css",
+          "match": "!important\\b"
+        }
+      ]
+    }
+  }
+}

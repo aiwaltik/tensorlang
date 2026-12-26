@@ -1,0 +1,265 @@
+# ==============================================================================
+# world/interact.tns - Movement, path stepping, triggers & world interactions
+# ==============================================================================
+import cpu
+import mem
+from api.sys_api import kticks
+from core.cfg import (
+    T_DOOR, T_DOOR_OP, T_TERM, T_CRATE, T_RAD,
+    ITEM_STIM, ITEM_MFS
+)
+from core.state import (
+    ptr_trig_x, ptr_trig_y, ptr_trig_loc, ptr_trig_tx, ptr_trig_ty,
+    ptr_npc_dlg, ptr_npc_hostile, ptr_obj_loot,
+    st_map_w, st_map_h, st_cur_loc, st_trig_count,
+    st_px, st_py, st_set_pos, st_set_prev_pos, st_set_p_dir, st_set_walk,
+    st_goal_active, st_goal_x, st_goal_y, st_set_goal,
+    st_pending_act, st_pending_tx, st_pending_ty, st_set_pending,
+    st_in_combat, st_ap, st_set_ap, st_rad, st_set_rad,
+    st_hp, st_set_hp, st_day, st_set_day,
+    st_set_game_won, st_set_need_redraw, fx_trigger_hurt,
+    is_crate_looted, mark_crate_looted,
+    abs_i, set_log, beep
+)
+from gameplay.rpg import rpg_add_item, rpg_has_item
+from gameplay.dlg import dlg_open
+from gameplay.combat import attack_npc
+from world.map import tile_at, set_tile, is_blocking, find_npc_at, find_obj_at, load_map_file, update_camera
+from world.fov import update_fov
+
+
+def check_triggers():
+    ds = cpu.ds()
+    px = st_px()
+    py = st_py()
+    tc = st_trig_count()
+    i = 0
+    while i < tc:
+        if mem.read8(ds, ptr_trig_x() + i) == px and mem.read8(ds, ptr_trig_y() + i) == py:
+            tloc = mem.read8(ds, ptr_trig_loc() + i)
+            nx = mem.read8(ds, ptr_trig_tx() + i)
+            ny = mem.read8(ds, ptr_trig_ty() + i)
+            if load_map_file(tloc) == 1:
+                st_set_pos(nx, ny)
+                st_set_day(st_day() + 1)
+                update_camera()
+                update_fov()
+                beep(660, 4)
+            return
+        i = i + 1
+
+
+def interact_at(tx: int, ty: int) -> int:
+    ds = cpu.ds()
+    if abs_i(tx - st_px()) + abs_i(ty - st_py()) > 2:
+        set_log("СЛИШКОМ ДАЛЕКО! Подойди ближе.")
+        st_set_need_redraw(1)
+        return 0
+    t = tile_at(tx, ty)
+    if t == T_DOOR:
+        set_tile(tx, ty, T_DOOR_OP)
+        set_log("ДВЕРЬ ОТКРЫТА.")
+        beep(520, 2)
+        st_set_need_redraw(1)
+        return 1
+    if t == T_DOOR_OP:
+        set_tile(tx, ty, T_DOOR)
+        set_log("ДВЕРЬ ЗАКРЫТА.")
+        beep(380, 2)
+        st_set_need_redraw(1)
+        return 1
+    if t == T_TERM:
+        set_log("ТЕРМ: СИГНАЛ МФС НА МАЯКЕ.")
+        beep(880, 3)
+        st_set_need_redraw(1)
+        return 1
+    if t == T_CRATE:
+        if is_crate_looted(tx, ty) == 1:
+            set_log("ЯЩИК ПУСТ.")
+            beep(260, 1)
+        else:
+            loot = 0
+            oi = find_obj_at(tx, ty)
+            if oi >= 0:
+                loot = mem.read8(ds, ptr_obj_loot() + oi)
+            if loot == ITEM_MFS or (st_cur_loc() == 2 and tx == 18 and ty == 7):
+                if rpg_add_item(ITEM_MFS, 1) == 1:
+                    mark_crate_looted(tx, ty)
+                    set_log("НАЙДЕН МОДУЛЬ МФС! ВЕРНИСЬ В СЕКТОР-7!")
+                    beep(1040, 5)
+                else:
+                    set_log("ИНВЕНТАРЬ ПОЛОН! ОСВОБОДИ СЛОТ ДЛЯ МФС.")
+                    beep(180, 3)
+            else:
+                if rpg_add_item(ITEM_STIM, 1) == 1:
+                    mark_crate_looted(tx, ty)
+                    set_log("ЯЩИК: +1 СТИМПАК В ИНВЕНТАРЬ.")
+                    beep(720, 2)
+                else:
+                    set_log("ИНВЕНТАРЬ ПОЛОН! ОСВОБОДИ СЛОТ.")
+                    beep(180, 3)
+        st_set_need_redraw(1)
+        return 1
+    ni = find_npc_at(tx, ty)
+    if ni >= 0:
+        did = mem.read8(ds, ptr_npc_dlg() + ni)
+        if did == 0 and rpg_has_item(ITEM_MFS) == 1:
+            st_set_game_won(1)
+            set_log("ПОБЕДА! МФС ДОСТАВЛЕН В СЕКТОР-7!")
+            beep(1040, 6)
+        elif dlg_open(did) == 1:
+            beep(600, 2)
+        elif mem.read8(ds, ptr_npc_hostile() + ni) == 1:
+            set_log("РЕЙДЕР: СТОЯТЬ! (БОЙ)")
+            beep(240, 4)
+        else:
+            set_log("ЖИТЕЛЬ: ПРИНЕСИ МФС В СЕКТОР-7.")
+            beep(600, 2)
+        st_set_need_redraw(1)
+        return 1
+    set_log("ЗДЕСЬ НЕЧЕГО ИСПОЛЬЗОВАТЬ.")
+    st_set_need_redraw(1)
+    return 0
+
+
+def interact_adjacent():
+    dirs = mem.rodata_i16(0, -1, 1, 0, 0, 1, -1, 0)
+    ds = cpu.ds()
+    px = st_px()
+    py = st_py()
+    i = 0
+    while i < 4:
+        dx = mem.read16(ds, dirs + i * 4)
+        dy = mem.read16(ds, dirs + i * 4 + 2)
+        if cpu.uge(dx, 32768):
+            dx = dx - 65536
+        if cpu.uge(dy, 32768):
+            dy = dy - 65536
+        tx = px + dx
+        ty = py + dy
+        t = tile_at(tx, ty)
+        if t == T_DOOR or t == T_DOOR_OP or t == T_TERM or t == T_CRATE or find_npc_at(tx, ty) >= 0:
+            interact_at(tx, ty)
+            return
+        i = i + 1
+    set_log("РЯДОМ НЕЧЕГО ИСПОЛЬЗОВАТЬ.")
+    st_set_need_redraw(1)
+
+
+def try_move(dx: int, dy: int):
+    if dy < 0:
+        st_set_p_dir(0)
+    elif dx > 0:
+        st_set_p_dir(1)
+    elif dy > 0:
+        st_set_p_dir(2)
+    elif dx < 0:
+        st_set_p_dir(3)
+
+    px = st_px()
+    py = st_py()
+    nx = px + dx
+    ny = py + dy
+    if nx < 0 or nx >= st_map_w() or ny < 0 or ny >= st_map_h():
+        return
+
+    in_c = st_in_combat()
+    ap = st_ap()
+    if in_c == 1 and ap <= 0:
+        set_log("НЕТ ОД! Нажми [SPACE] / КОН.")
+        st_set_need_redraw(1)
+        return
+
+    ni = find_npc_at(nx, ny)
+    if ni >= 0:
+        if mem.read8(cpu.ds(), ptr_npc_hostile() + ni) == 1:
+            attack_npc(ni)
+        else:
+            set_log("ЖИТЕЛЬ: ПРИНЕСИ МФС В СЕКТОР-7.")
+            st_set_need_redraw(1)
+        return
+
+    t = tile_at(nx, ny)
+    if t == T_DOOR:
+        set_tile(nx, ny, T_DOOR_OP)
+        set_log("ДВЕРЬ ОТКРЫТА.")
+        beep(520, 2)
+        st_set_need_redraw(1)
+        return
+    if is_blocking(t) == 1:
+        return
+
+    st_set_prev_pos(px, py)
+    st_set_pos(nx, ny)
+    st_set_walk(1, kticks())
+    if in_c == 1:
+        st_set_ap(ap - 1)
+    if t == T_RAD:
+        st_set_rad(st_rad() + 5)
+        hp = st_hp()
+        if hp > 1:
+            st_set_hp(hp - 1)
+        fx_trigger_hurt(-1, 2, kticks())
+        set_log("ГЕЙГЕР: +5 РАД! (-1 ОЗ)")
+        beep(180, 2)
+    update_camera()
+    update_fov()
+    check_triggers()
+    st_set_need_redraw(1)
+
+
+def step_toward_goal():
+    if st_goal_active() == 0:
+        return
+    px = st_px()
+    py = st_py()
+    gx = st_goal_x()
+    gy = st_goal_y()
+    pact = st_pending_act()
+    ptx = st_pending_tx()
+    pty = st_pending_ty()
+
+    if pact == 1:
+        if abs_i(ptx - px) + abs_i(pty - py) <= 1:
+            st_set_goal(0, gx, gy)
+            st_set_pending(0, 0, 0)
+            interact_at(ptx, pty)
+            return
+    if px == gx and py == gy:
+        st_set_goal(0, gx, gy)
+        if pact == 1:
+            st_set_pending(0, 0, 0)
+            interact_at(ptx, pty)
+        return
+
+    dx = 0
+    dy = 0
+    if gx > px:
+        dx = 1
+    elif gx < px:
+        dx = -1
+    if gy > py:
+        dy = 1
+    elif gy < py:
+        dy = -1
+
+    old_x = px
+    old_y = py
+    if abs_i(gx - px) >= abs_i(gy - py):
+        if dx != 0:
+            try_move(dx, 0)
+        if st_px() == old_x and st_py() == old_y and dy != 0:
+            try_move(0, dy)
+    else:
+        if dy != 0:
+            try_move(0, dy)
+        if st_px() == old_x and st_py() == old_y and dx != 0:
+            try_move(dx, 0)
+
+    if st_px() == old_x and st_py() == old_y:
+        st_set_goal(0, gx, gy)
+        if pact == 1 and abs_i(ptx - st_px()) + abs_i(pty - st_py()) <= 2:
+            st_set_pending(0, 0, 0)
+            interact_at(ptx, pty)
+        else:
+            st_set_pending(0, 0, 0)

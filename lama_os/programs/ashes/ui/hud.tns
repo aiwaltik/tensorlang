@@ -1,0 +1,126 @@
+# ==============================================================================
+# ui/hud.tns - Bottom riveted steel HUD, HP/AP LEDs, buttons & scrollable log
+# ==============================================================================
+import vga
+from core.cfg import (
+    SHADOW_SEG, HUD_Y, HUD_H,
+    C_BLACK, C_DARK, C_STEEL, C_GRAY, C_WHITE, C_PHOS, C_PHOS_DK, C_AMBER, C_RED,
+    HOV_ENEMY, HOV_NPC, HOV_OBJ
+)
+from core.state import (
+    st_hp, st_hp_max, st_ap, st_in_combat, st_hov_kind, st_hover_tip,
+    st_log_count, st_log_scroll, get_log_line
+)
+from gameplay.rpg import rpg_is_open
+from render.font import draw_mini_text
+
+
+def draw_btn(x: int, y: int, w: int, h: int, lbl: str, bg: int, fg: int):
+    vga.fill_rect(x, y, w, h, bg)
+    vga.draw_span(SHADOW_SEG, y, x, x + w - 1, C_GRAY)
+    vga.draw_span(SHADOW_SEG, y + h - 1, x, x + w - 1, C_BLACK)
+    vga.draw_column(SHADOW_SEG, x, y, y + h - 1, C_GRAY)
+    vga.draw_column(SHADOW_SEG, x + w - 1, y, y + h - 1, C_BLACK)
+    tx = x + ((w - len(lbl) * 8) // 2)
+    ty = y + ((h - 8) // 2)
+    vga.draw_text(tx, ty, lbl, fg)
+
+
+def render_hud():
+    vga.fill_rect(0, HUD_Y, 320, HUD_H, C_STEEL)
+    vga.draw_span(SHADOW_SEG, HUD_Y, 0, 319, C_GRAY)
+    vga.draw_span(SHADOW_SEG, HUD_Y + 1, 0, 319, C_BLACK)
+    vga.draw_span(SHADOW_SEG, HUD_Y + HUD_H - 1, 0, 319, C_BLACK)
+    vga.draw_column(SHADOW_SEG, 0, HUD_Y, 199, C_GRAY)
+    vga.draw_column(SHADOW_SEG, 319, HUD_Y, 199, C_BLACK)
+
+    vga.pixel(3, HUD_Y + 3, C_GRAY)
+    vga.pixel(316, HUD_Y + 3, C_GRAY)
+    vga.pixel(3, 196, C_GRAY)
+    vga.pixel(316, 196, C_GRAY)
+
+    # Recessed HP bar
+    hp = st_hp()
+    hm = st_hp_max()
+    vga.draw_text(6, HUD_Y + 5, "ОЗ", C_PHOS)
+    vga.fill_rect(25, HUD_Y + 5, 54, 7, C_BLACK)
+    vga.draw_span(SHADOW_SEG, HUD_Y + 5, 25, 78, C_DARK)
+    vga.draw_span(SHADOW_SEG, HUD_Y + 11, 25, 78, C_GRAY)
+    hp_w = (hp * 52) // hm
+    hp_col = C_PHOS
+    if hp * 3 < hm:
+        hp_col = C_RED
+    elif hp * 3 < hm * 2:
+        hp_col = C_AMBER
+    if hp_w > 0:
+        vga.fill_rect(26, HUD_Y + 6, hp_w, 5, hp_col)
+
+    # Segmented AP LED lamps
+    ap = st_ap()
+    in_c = st_in_combat()
+    vga.draw_text(84, HUD_Y + 5, "ОД", C_AMBER)
+    i = 0
+    while i < 8:
+        lx = 102 + i * 6
+        lcol = C_DARK
+        if i < ap:
+            lcol = C_AMBER
+            if in_c == 1:
+                lcol = C_PHOS
+        vga.fill_rect(lx, HUD_Y + 5, 4, 7, lcol)
+        vga.pixel(lx, HUD_Y + 5, C_BLACK)
+        i = i + 1
+
+    # Contextual action badge
+    hk = st_hov_kind()
+    if hk == HOV_ENEMY:
+        draw_mini_text(158, HUD_Y + 6, "АТК", C_RED)
+    elif hk == HOV_NPC or hk == HOV_OBJ:
+        draw_mini_text(158, HUD_Y + 6, "ДЕЙ", C_PHOS)
+    else:
+        draw_mini_text(158, HUD_Y + 6, "ХОД", C_AMBER)
+
+    # Buttons
+    inv_bg = C_DARK
+    if rpg_is_open() == 1:
+        inv_bg = C_PHOS_DK
+    draw_btn(186, HUD_Y + 3, 28, 12, "ИНВ", inv_bg, C_PHOS)
+    cmb_bg = C_DARK
+    if in_c == 1:
+        cmb_bg = C_RED
+    draw_btn(217, HUD_Y + 3, 30, 12, "БОЙ", cmb_bg, C_WHITE)
+    draw_btn(250, HUD_Y + 3, 30, 12, "КОН", C_DARK, C_AMBER)
+    draw_btn(283, HUD_Y + 3, 30, 12, "ВЫХ", C_DARK, C_WHITE)
+
+    # Recessed green CRT message log
+    vga.fill_rect(6, HUD_Y + 17, 308, 21, C_BLACK)
+    vga.draw_span(SHADOW_SEG, HUD_Y + 17, 6, 313, C_PHOS_DK)
+    vga.draw_span(SHADOW_SEG, HUD_Y + 37, 6, 313, C_GRAY)
+    vga.draw_column(SHADOW_SEG, 6, HUD_Y + 17, HUD_Y + 37, C_PHOS_DK)
+    vga.draw_column(SHADOW_SEG, 313, HUD_Y + 17, HUD_Y + 37, C_GRAY)
+
+    ls = st_log_scroll()
+    lc = st_log_count()
+    l_mid = get_log_line(ls + 1)
+    l_bot = get_log_line(ls)
+    if ls == 0 and (hk == HOV_ENEMY or hk == HOV_NPC or hk == HOV_OBJ):
+        draw_mini_text(9, HUD_Y + 19, l_bot, C_PHOS_DK)
+        draw_mini_text(9, HUD_Y + 28, st_hover_tip(), C_AMBER)
+    else:
+        draw_mini_text(9, HUD_Y + 19, l_mid, C_PHOS_DK)
+        draw_mini_text(9, HUD_Y + 28, l_bot, C_PHOS)
+
+    vga.draw_column(SHADOW_SEG, 302, HUD_Y + 18, HUD_Y + 36, C_DARK)
+    up_c = C_GRAY
+    if ls + 2 < lc:
+        up_c = C_PHOS
+    dn_c = C_GRAY
+    if ls > 0:
+        dn_c = C_AMBER
+    draw_mini_text(305, HUD_Y + 19, "^", up_c)
+    draw_mini_text(305, HUD_Y + 29, "V", dn_c)
+    thumb_y = HUD_Y + 28
+    if lc > 2:
+        max_sc = lc - 2
+        thumb_y = HUD_Y + 28 - (ls * 3) // max_sc
+    vga.fill_rect(307, thumb_y, 2, 2, C_PHOS)

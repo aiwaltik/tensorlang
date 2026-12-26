@@ -1,0 +1,267 @@
+# ==============================================================================
+# render/spr.tns - SPR1 Isometric Sprite Bank Loader & Fast Blitters (MCB seg)
+# ==============================================================================
+import vga
+import cpu
+import mem
+from api.fs_api import fs_exists, fs_open, fs_read_far, fs_close
+from api.sys_api import sys_mcb_alloc, sys_mcb_free
+from core.cfg import SHADOW_SEG, VIEW_PX_H, SPR_W, SPR_H, T_WALL, T_DOOR, T_CRATE
+from core.cfg import C_BLACK, C_DARK, C_STEEL, C_GRAY, C_WHITE, C_PHOS, C_PHOS_DK
+from core.cfg import C_AMBER, C_RED, C_BLUE, C_SAND, C_CONC, C_WALL, C_WALL_HI
+from core.state import abs_i
+
+DIM_LUT_OFF    = 12         # 128 B directly inside CORE.SPR in spr_seg!
+
+# Far offsets inside 32 KB MCB spr_seg (frees 1280 B of .bss!)
+ICON_FAR_OFF   = 22528      # 1088 B (22528..23616)
+SPR_LX_FAR_OFF = 24576      # 640 B  (20 * 32)
+SPR_RX_FAR_OFF = 25216      # 640 B  (20 * 32)
+RAW_MAP_FAR_OFF = 25856     # 1024 B (MAP1 staging buffer)
+FONT_FAR_OFF    = 26880     # 1200 B (FNT1 5x7 font)
+DLG_FAR_OFF     = 28080     # 512 B  (DLG1 dialogue)
+ITM_FAR_OFF     = 28592     # 256 B  (ITM1 items)
+SAV_FAR_OFF     = 28848     # 208 B  (ASV3 save staging)
+LOG_FAR_OFF     = 29056     # 320 B  (5x64 CRT log)
+
+spr_seg = 0
+spr_loaded = 0
+spr_count = 0
+spr_off_tbl = 0
+spr_pix_base = 0
+
+icon_loaded = 0
+icon_count  = 0
+
+
+def init_palette():
+    vga.set_palette(C_BLACK,   0,  0,  0)
+    vga.set_palette(C_DARK,    5,  7,  6)
+    vga.set_palette(C_STEEL,  12, 14, 13)
+    vga.set_palette(C_GRAY,   24, 26, 24)
+    vga.set_palette(C_WHITE,  56, 58, 52)
+    vga.set_palette(C_PHOS,   16, 56, 20)
+    vga.set_palette(C_PHOS_DK, 6, 24,  9)
+    vga.set_palette(C_AMBER,  60, 42, 10)
+    vga.set_palette(C_RED,    54, 14, 12)
+    vga.set_palette(C_BLUE,   14, 38, 48)
+    vga.set_palette(C_SAND,   38, 30, 18)
+    vga.set_palette(C_CONC,   24, 26, 23)
+    vga.set_palette(C_WALL,   16, 18, 20)
+    vga.set_palette(C_WALL_HI,32, 34, 36)
+
+
+def spr_seg_alloc() -> int:
+    global spr_seg
+    if spr_seg == 0:
+        spr_seg = sys_mcb_alloc(2048)   # 32 KB shared far data segment
+    return spr_seg
+
+
+def load_sprites() -> int:
+    global spr_seg, spr_loaded, spr_count, spr_off_tbl, spr_pix_base
+    if fs_exists("/ASHES/CORE.SPR") == 0:
+        spr_loaded = 0
+        return 0
+
+    if spr_seg == 0:
+        spr_seg = sys_mcb_alloc(2048)
+    if spr_seg == 0:
+        spr_loaded = 0
+        return 0
+
+    fd = fs_open("/ASHES/CORE.SPR", 0)
+    if fd == 0xFFFF:
+        spr_loaded = 0
+        return 0
+
+    got = fs_read_far(fd, spr_seg, 0, 22528)
+    fs_close(fd)
+    if got < 140:
+        spr_loaded = 0
+        return 0
+
+    # Check magic "SPR1" (0x5053, 0x3152)
+    if mem.read16(spr_seg, 0) != 0x5053 or mem.read16(spr_seg, 2) != 0x3152:
+        spr_loaded = 0
+        return 0
+
+    spr_count = mem.read16(spr_seg, 4)
+    pal_cnt = mem.read8(spr_seg, 9)
+
+    pal_base = 140
+    spr_off_tbl = pal_base + pal_cnt * 3
+    spr_pix_base = spr_off_tbl + spr_count * 2
+
+    i = 0
+    while i < pal_cnt:
+        r = mem.read8(spr_seg, pal_base + i * 3)
+        g = mem.read8(spr_seg, pal_base + i * 3 + 1)
+        b = mem.read8(spr_seg, pal_base + i * 3 + 2)
+        vga.set_palette(i, r, g, b)
+        i = i + 1
+
+    ds = cpu.ds()
+    sid = 0
+    while sid < spr_count and sid < 20:
+        sbase = spr_pix_base + mem.read16(spr_seg, spr_off_tbl + sid * 2)
+        tbase = sid * 32
+        ry = 0
+        while ry < 32:
+            rptr = sbase + ry * 32
+            lx = 32
+            rx = 0
+            cx = 0
+            while cx < 32:
+                if mem.read8(spr_seg, rptr + cx) != 0:
+                    if lx == 32:
+                        lx = cx
+                    rx = cx + 1
+                cx = cx + 1
+            mem.write8(spr_seg, SPR_LX_FAR_OFF + tbase + ry, lx)
+            mem.write8(spr_seg, SPR_RX_FAR_OFF + tbase + ry, rx)
+            ry = ry + 1
+        sid = sid + 1
+
+    spr_loaded = 1
+    return 1
+
+
+def spr_seg_get() -> int:
+    return spr_seg
+
+
+def free_sprites():
+    global spr_seg, spr_loaded
+    if spr_seg != 0:
+        sys_mcb_free(spr_seg)
+        spr_seg = 0
+    spr_loaded = 0
+
+
+def icons_load() -> int:
+    global icon_loaded, icon_count
+    if spr_seg == 0 or fs_exists("/ASHES/ITEMS.SPR") == 0:
+        icon_loaded = 0
+        return 0
+    fd = fs_open("/ASHES/ITEMS.SPR", 0)
+    if fd == 0xFFFF:
+        icon_loaded = 0
+        return 0
+    got = fs_read_far(fd, spr_seg, ICON_FAR_OFF, 2048)
+    fs_close(fd)
+    # Magic "ICO1" (0x4349, 0x314F)
+    if got < 128 or mem.read16(spr_seg, ICON_FAR_OFF) != 0x4349 or mem.read16(spr_seg, ICON_FAR_OFF + 2) != 0x314F:
+        icon_loaded = 0
+        return 0
+    icon_count = mem.read8(spr_seg, ICON_FAR_OFF + 6)
+    icon_loaded = 1
+    return 1
+
+
+def blit_item_icon(dx: int, dy: int, item_id: int):
+    if icon_loaded == 0 or spr_seg == 0 or item_id <= 0 or item_id > icon_count:
+        return
+    src = ICON_FAR_OFF + 8 + (item_id - 1) * 120
+    ry = 0
+    while ry < 10:
+        srow = src + ry * 12
+        drow = (dy + ry) * 320 + dx
+        rx = 0
+        while rx < 12:
+            c = mem.read8(spr_seg, srow + rx)
+            if c != 0:
+                mem.write8(SHADOW_SEG, drow + rx, c)
+            rx = rx + 1
+        ry = ry + 1
+
+
+def blit_floor_spr(sx: int, sy: int, spr_id: int, dim: int):
+    if spr_loaded == 0 or spr_id >= spr_count:
+        return
+
+    ds = cpu.ds()
+    src = spr_pix_base + mem.read16(spr_seg, spr_off_tbl + spr_id * 2)
+
+    y = 16
+    while y < 32:
+        py_s = sy + y
+        if py_s >= 0 and py_s < VIEW_PX_H:
+            dy = abs_i(y - 23)
+            half = (8 - dy) * 2
+            if half > 0:
+                lx = 16 - half
+                rx = 16 + half
+                if sx + lx < 0:
+                    lx = 0 - sx
+                if sx + rx > 320:
+                    rx = 320 - sx
+                span = rx - lx
+                if span > 0:
+                    srow = src + y * SPR_W + lx
+                    drow = py_s * 320 + sx + lx
+                    if dim == 0:
+                        mem.copy(SHADOW_SEG, drow, spr_seg, srow, span)
+                    else:
+                        x = 0
+                        while x < span:
+                            c = mem.read8(spr_seg, srow + x)
+                            if c != 0:
+                                if c < 128:
+                                    c = mem.read8(spr_seg, DIM_LUT_OFF + c)
+                                mem.write8(SHADOW_SEG, drow + x, c)
+                            x = x + 1
+        y = y + 1
+
+
+def blit_iso_spr(sx: int, sy: int, spr_id: int, dim: int):
+    if spr_loaded == 0 or spr_id >= spr_count:
+        return
+
+    ds = cpu.ds()
+    src = spr_pix_base + mem.read16(spr_seg, spr_off_tbl + spr_id * 2)
+    tbase = spr_id * 32
+
+    y0 = 0
+    if sy < 0:
+        y0 = 0 - sy
+    y1 = SPR_H
+    if sy + SPR_H > VIEW_PX_H:
+        y1 = VIEW_PX_H - sy
+
+    is_solid = 0
+    if spr_id == T_WALL or spr_id == T_DOOR or spr_id == T_CRATE:
+        is_solid = 1
+
+    y = y0
+    while y < y1:
+        lx = mem.read8(spr_seg, SPR_LX_FAR_OFF + tbase + y)
+        if lx < 32:
+            rx = mem.read8(spr_seg, SPR_RX_FAR_OFF + tbase + y)
+            if sx + lx < 0:
+                lx = 0 - sx
+            if sx + rx > 320:
+                rx = 320 - sx
+            span = rx - lx
+            if span > 0:
+                srow = src + y * SPR_W + lx
+                drow = (sy + y) * 320 + sx + lx
+                if dim == 0 and is_solid == 1:
+                    mem.copy(SHADOW_SEG, drow, spr_seg, srow, span)
+                elif dim == 1:
+                    x = 0
+                    while x < span:
+                        c = mem.read8(spr_seg, srow + x)
+                        if c != 0:
+                            if c < 128:
+                                c = mem.read8(spr_seg, DIM_LUT_OFF + c)
+                            mem.write8(SHADOW_SEG, drow + x, c)
+                        x = x + 1
+                else:
+                    x = 0
+                    while x < span:
+                        c = mem.read8(spr_seg, srow + x)
+                        if c != 0:
+                            mem.write8(SHADOW_SEG, drow + x, c)
+                        x = x + 1
+        y = y + 1

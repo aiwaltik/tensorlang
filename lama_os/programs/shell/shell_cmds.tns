@@ -1,0 +1,646 @@
+# ==============================================================================
+# LamaOS v5.0 - Built-In Shell Commands & VFS/MCB/Process Utilities (shell_cmds.tns)
+# ==============================================================================
+import vga
+import color
+import cpu
+import irq
+import mem
+from api.sys_api import kver, kticks, ksyscalls, kheap_used, kheap_free, kreboot, kshutdown, sys_mcb_used_kb, sys_mcb_free_kb, sys_mcb_used_paras, sys_mcb_free_paras, sys_mcb_enum, sys_proc_enum, sys_get_cwd, sys_set_cwd, ktask_state, ktask_runs, klog_read, env_get, env_set, env_line, env_unset
+from api.fs_api import fs_exists, fs_delete, fs_count, fs_rename, fs_copy, fs_open, fs_read_fd, fs_write_fd, fs_close, fs_mkdir, fs_rmdir, fs_chdir, fs_stat, fs_is_dir, fs_free_kb
+from api.drv_api import rtc_packed_time, rtc_packed_date, rtc_total_ram_kb, rtc_year
+from api.sound_api import sound_mute, sound_unmute, sound_is_muted
+
+def pad2(n: int) -> str:
+    if n < 10:
+        return "0" + str(n)
+    return str(n)
+
+def pad_r(s: str, width: int) -> str:
+    ds = cpu.ds()
+    buf = mem.buffer(96)
+    n = mem.write_str(ds, buf, s)
+    lim = width
+    if lim > 80:
+        lim = 80
+    while n < lim:
+        mem.write8(ds, buf + n, 32)
+        n = n + 1
+    mem.write8(ds, buf + lim, 0)
+    return mem.read_str(ds, buf, 80)
+
+def pad_l(s: str, width: int) -> str:
+    ds = cpu.ds()
+    src = mem.buffer(96)
+    dst = mem.buffer(96)
+    n = mem.write_str(ds, src, s)
+    if n >= width:
+        if n > 80:
+            mem.write8(ds, src + 80, 0)
+        return mem.read_str(ds, src, 80)
+    pad_n = width - n
+    if pad_n + n > 80:
+        pad_n = 80 - n
+    i = 0
+    while i < pad_n:
+        mem.write8(ds, dst + i, 32)
+        i = i + 1
+    j = 0
+    while j < n:
+        mem.write8(ds, dst + pad_n + j, mem.read8(ds, src + j))
+        j = j + 1
+    mem.write8(ds, dst + pad_n + n, 0)
+    return mem.read_str(ds, dst, 80)
+
+def hex4(val: int) -> str:
+    digits = "0123456789ABCDEF"
+    d3 = digits[cpu.shr(val, 12) & 0x0F]
+    d2 = digits[cpu.shr(val, 8) & 0x0F]
+    d1 = digits[cpu.shr(val, 4) & 0x0F]
+    d0 = digits[val & 0x0F]
+    return d3 + d2 + d1 + d0
+
+def u32_str(lo: int, hi: int) -> str:
+    if lo == 0 and hi == 0:
+        return "0"
+    b = mem.buffer(8)
+    out = mem.buffer(16)
+    ds = cpu.ds()
+    mem.write8(ds, b, cpu.shr(hi, 8) & 0xFF)
+    mem.write8(ds, b + 1, hi & 0xFF)
+    mem.write8(ds, b + 2, cpu.shr(lo, 8) & 0xFF)
+    mem.write8(ds, b + 3, lo & 0xFF)
+    pos = 0
+    while 1:
+        nz = mem.read8(ds, b) | mem.read8(ds, b + 1) | mem.read8(ds, b + 2) | mem.read8(ds, b + 3)
+        if nz == 0:
+            break
+        rem = 0
+        i = 0
+        while i < 4:
+            cur = rem * 256 + mem.read8(ds, b + i)
+            mem.write8(ds, b + i, cur // 10)
+            rem = cur % 10
+            i = i + 1
+        mem.write8(ds, out + pos, 48 + rem)
+        pos = pos + 1
+    l = 0
+    r = pos - 1
+    while l < r:
+        tl = mem.read8(ds, out + l)
+        tr = mem.read8(ds, out + r)
+        mem.write8(ds, out + l, tr)
+        mem.write8(ds, out + r, tl)
+        l = l + 1
+        r = r - 1
+    mem.write8(ds, out + pos, 0)
+    return mem.read_str(ds, out, 15)
+
+def split_pair(raw: str, second: int) -> str:
+    s = raw.strip()
+    n = len(s)
+    sp = -1
+    i = 0
+    while i < n:
+        if s[i] == " " or s[i] == "\t":
+            sp = i
+            break
+        i = i + 1
+    if sp == -1:
+        if second == 0:
+            return s
+        return ""
+    if second == 0:
+        return s[:sp].strip()
+    return s[sp + 1:].strip()
+
+def basename_of(path_s: str) -> str:
+    n = len(path_s)
+    last_sep = -1
+    i = 0
+    while i < n:
+        if path_s[i] == "/" or path_s[i] == "\\":
+            last_sep = i
+        i = i + 1
+    if last_sep == -1:
+        return path_s
+    return path_s[last_sep + 1:]
+
+def expand_env_vars(txt: str) -> str:
+    # Expands $VAR tokens using env_get(VAR)
+    n = len(txt)
+    has_dollar = 0
+    i = 0
+    while i < n:
+        if txt[i] == "$":
+            has_dollar = 1
+            break
+        i = i + 1
+    if has_dollar == 0:
+        return txt
+
+    out = ""
+    i = 0
+    while i < n:
+        if txt[i] == "$":
+            kstart = i + 1
+            kend = kstart
+            while kend < n:
+                ch = ord(txt[kend])
+                is_alnum = 0
+                if (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or (ch >= 48 and ch <= 57) or ch == 95:
+                    is_alnum = 1
+                if is_alnum == 0:
+                    break
+                kend = kend + 1
+            if kend > kstart:
+                kname = txt[kstart:kend].upper()
+                out = out + env_get(kname)
+                i = kend
+            else:
+                out = out + "$"
+                i = i + 1
+        else:
+            out = out + txt[i]
+            i = i + 1
+    return out
+
+def cmd_help():
+    # Kept compact (13 lines) so both 'exit   - exit shell' and the next 'LamaOS>' prompt fit on 80x25 VGA!
+    print(f"{color.LIGHT_CYAN}LamaOS v5.0 Shell Commands:{color.WHITE}")
+    print("  ls [dir]        - list files/<DIR>    cd <dir> / pwd  - change/print CWD")
+    print("  mkdir / rmdir   - create/remove dir   cat <file>      - print file (VFS)")
+    print("  cp <s> <d>      - copy file           mv <s> <d>      - rename/move")
+    print("  rm <f> / touch  - delete/create file  echo [txt > f]  - print or > / >>")
+    print("  env / unset <k> - view/delete kenv    export K=V      - set env variable")
+    print("  mem / ps        - MCB RAM & procs     dmesg / date    - klog & RTC clock")
+    print("  gui             - launch Desktop UI   sh <file.sh>    - run shell script")
+    print("  clear           - clear screen        reboot/shutdown - power control")
+    print("  tree / stat / hexview / filediff / fetch / top / sysbench / whoami")
+    print("  exit   - exit shell")
+
+def cmd_pwd():
+    print(sys_get_cwd())
+
+def cmd_cd(arg_str: str):
+    target = arg_str.strip()
+    if len(target) == 0 or target == "~":
+        if sys_set_cwd("/HOME") == 0:
+            sys_set_cwd("/")
+        return
+    if sys_set_cwd(target) == 0:
+        print(f"{color.LIGHT_RED}cd: no such directory: {target}{color.WHITE}")
+
+def cmd_mkdir(arg_str: str):
+    d = arg_str.strip()
+    if len(d) == 0:
+        print("Usage: mkdir <dirname>")
+        return
+    if fs_mkdir(d) != 0:
+        print(f"{color.LIGHT_RED}mkdir: cannot create directory '{d}'{color.WHITE}")
+
+def cmd_rmdir(arg_str: str):
+    d = arg_str.strip()
+    if len(d) == 0:
+        print("Usage: rmdir <dirname>")
+        return
+    if fs_rmdir(d) != 0:
+        print(f"{color.LIGHT_RED}rmdir: failed to remove '{d}' (missing or not empty){color.WHITE}")
+
+def fmt_size_short(sz_lo: int, sz_hi: int) -> str:
+    if sz_hi == 0:
+        if cpu.ult(sz_lo, 1024):
+            return u32_str(sz_lo, 0) + "B"
+        kb = cpu.udiv(sz_lo, 1024)
+        return u32_str(kb, 0) + "K"
+    if cpu.ult(sz_hi, 16):
+        kb = cpu.shl(sz_hi, 6) + cpu.shr(sz_lo, 10)
+        return u32_str(kb, 0) + "K"
+    mb = cpu.shr(sz_hi, 4)
+    return u32_str(mb, 0) + "M"
+
+def cmd_ls(arg_str: str):
+    ds = cpu.ds()
+    nbuf = mem.buffer(20)
+    sbuf = mem.buffer(16)
+    orig_cwd = mem.buffer(128)
+    mem.write8(ds, orig_cwd, 0)
+
+    raw = arg_str.strip()
+    long_fmt = 0
+    target = raw
+    if raw == "-l":
+        long_fmt = 1
+        target = ""
+    elif raw.startswith("-l "):
+        long_fmt = 1
+        target = raw[3:].strip()
+
+    changed = 0
+    if len(target) > 0:
+        irq.syscall(43, orig_cwd, 126, 0)
+        if fs_chdir(target) != 0:
+            if fs_stat(target, sbuf) == 0:
+                sz_lo = mem.read16(ds, sbuf)
+                sz_hi = mem.read16(ds, sbuf + 2)
+                sz_s = pad_l(u32_str(sz_lo, sz_hi), 10)
+                up_t = target.upper()
+                if mem.read8(ds, orig_cwd) != 0:
+                    irq.syscall(42, orig_cwd, 0, 0)
+                if up_t.endswith(".BIN"):
+                    print(f"  {color.WHITE}{sz_s} B  {color.WHITE}{target}")
+                elif up_t.endswith(".SH"):
+                    print(f"  {color.WHITE}{sz_s} B  {color.WHITE}{target}")
+                else:
+                    print(f"  {color.WHITE}{sz_s} B  {color.WHITE}{target}")
+                return
+            if mem.read8(ds, orig_cwd) != 0:
+                irq.syscall(42, orig_cwd, 0, 0)
+            print(f"{color.LIGHT_RED}ls: cannot access '{target}'{color.WHITE}")
+            return
+        changed = 1
+
+    cwd = sys_get_cwd()
+    cnt = fs_count()
+    print(f"{color.WHITE}Directory of {color.LIGHT_CYAN}{cwd}{color.WHITE}")
+
+    dirs_n = 0
+    files_n = 0
+    col = 0
+    cols_per_row = 4
+    i = 0
+    while i < cnt:
+        mem.write8(ds, nbuf, 0)
+        attr = irq.syscall(15, i, nbuf, 1)
+        ename = mem.read_str(ds, nbuf, 15)
+        if len(ename) > 0 and ename != "." and ename != "..":
+            if (attr & 0x10) != 0:
+                dirs_n = dirs_n + 1
+                if long_fmt == 1:
+                    print(f"  {color.LIGHT_CYAN}drwxr-xr-x        <DIR>  {ename}/{color.WHITE}")
+                else:
+                    if col == 0:
+                        print(" ", end="")
+                    name_p = pad_r(ename + "/", 12)
+                    print(f" {color.LIGHT_CYAN}{name_p}{color.WHITE} <DIR>", end="")
+                    col = col + 1
+                    if col >= cols_per_row:
+                        print("")
+                        col = 0
+            else:
+                files_n = files_n + 1
+                sz_lo = 0
+                sz_hi = 0
+                if fs_stat(ename, sbuf) == 0:
+                    sz_lo = mem.read16(ds, sbuf)
+                    sz_hi = mem.read16(ds, sbuf + 2)
+                up_e = ename.upper()
+                if long_fmt == 1:
+                    sz_s = pad_l(u32_str(sz_lo, sz_hi), 10)
+                    if up_e.endswith(".BIN"):
+                        print(f"  {color.WHITE}-rwxr-xr-x  {sz_s} B  {color.WHITE}{ename}")
+                    elif up_e.endswith(".SH"):
+                        print(f"  {color.WHITE}-rwxr-xr-x  {sz_s} B  {color.WHITE}{ename}")
+                    else:
+                        print(f"  {color.WHITE}-rw-r--r--  {sz_s} B  {color.WHITE}{ename}")
+                else:
+                    if col == 0:
+                        print(" ", end="")
+                    name_p = pad_r(ename, 12)
+                    sz_p = pad_l(fmt_size_short(sz_lo, sz_hi), 5)
+                    print(f" {color.WHITE}{name_p} {sz_p}", end="")
+                    col = col + 1
+                    if col >= cols_per_row:
+                        print("")
+                        col = 0
+        i = i + 1
+
+    if long_fmt == 0 and col > 0:
+        print("")
+
+    if changed == 1 and mem.read8(ds, orig_cwd) != 0:
+        irq.syscall(42, orig_cwd, 0, 0)
+
+    print(f"  {color.LIGHT_CYAN}{dirs_n}{color.WHITE} dir(s), {color.LIGHT_CYAN}{files_n}{color.WHITE} file(s) | {color.LIGHT_GREEN}{fs_free_kb()} KB{color.WHITE} free")
+
+def cmd_cat(arg_str: str):
+    fname = arg_str.strip()
+    if len(fname) == 0:
+        print("Usage: cat <file>")
+        return
+    if fs_is_dir(fname) == 1:
+        print(f"{color.LIGHT_RED}cat: '{fname}' is a directory{color.WHITE}")
+        return
+    fd = fs_open(fname, 0)
+    if fd == 0xFFFF:
+        print(f"{color.LIGHT_RED}cat: cannot open '{fname}'{color.WHITE}")
+        return
+
+    cbuf = mem.buffer(128)
+    obuf = mem.buffer(248)
+    ds = cpu.ds()
+    last_ch = 10
+    while 1:
+        got = fs_read_fd(fd, cbuf, 112)
+        if got == 0 or got == 0xFFFF:
+            break
+        opos = 0
+        j = 0
+        while j < got:
+            b = mem.read8(ds, cbuf + j)
+            if b == 13:
+                j = j + 1
+                continue
+            if b == 10:
+                mem.write8(ds, obuf + opos, 13)
+                mem.write8(ds, obuf + opos + 1, 10)
+                opos = opos + 2
+                last_ch = 10
+            elif b == 9:
+                mem.write8(ds, obuf + opos, 32)
+                mem.write8(ds, obuf + opos + 1, 32)
+                opos = opos + 2
+                last_ch = 9
+            elif (b >= 32 and b <= 126) or (b >= 128 and b <= 254):
+                mem.write8(ds, obuf + opos, b)
+                opos = opos + 1
+                last_ch = b
+            else:
+                mem.write8(ds, obuf + opos, 46)
+                opos = opos + 1
+                last_ch = 46
+            j = j + 1
+        mem.write8(ds, obuf + opos, 0)
+        if opos > 0:
+            chunk = mem.read_str(ds, obuf, 240)
+            print(chunk, end="")
+
+    fs_close(fd)
+    if last_ch != 10:
+        print("")
+
+def cmd_rm(arg_str: str):
+    fname = arg_str.strip()
+    if len(fname) == 0:
+        print("Usage: rm <file>")
+        return
+    up = fname.upper()
+    if up == "KERNEL.BIN" or up == "A:\\KERNEL.BIN" or up == "/KERNEL.BIN":
+        print(f"{color.LIGHT_RED}rm: KERNEL.BIN is protected{color.WHITE}")
+        return
+    if fs_is_dir(fname) == 1:
+        print(f"{color.LIGHT_RED}rm: '{fname}' is a directory (use rmdir){color.WHITE}")
+        return
+    if fs_delete(fname) != 0:
+        print(f"{color.LIGHT_RED}rm: cannot remove '{fname}'{color.WHITE}")
+
+def cmd_touch(arg_str: str):
+    fname = arg_str.strip()
+    if len(fname) == 0:
+        print("Usage: touch <file>")
+        return
+    if fs_exists(fname) == 1:
+        return
+    fd = fs_open(fname, 1)
+    if fd == 0xFFFF:
+        print(f"{color.LIGHT_RED}touch: cannot create '{fname}'{color.WHITE}")
+        return
+    fs_close(fd)
+
+def cmd_cp(arg_str: str):
+    src = split_pair(arg_str, 0)
+    dst = split_pair(arg_str, 1)
+    if len(src) == 0 or len(dst) == 0:
+        print("Usage: cp <src> <dst>")
+        return
+    if fs_is_dir(src) == 1:
+        print(f"{color.LIGHT_RED}cp: '{src}' is a directory{color.WHITE}")
+        return
+    if fs_is_dir(dst) == 1:
+        if dst.endswith("/") or dst.endswith("\\"):
+            dst = dst + basename_of(src)
+        else:
+            dst = dst + "/" + basename_of(src)
+    if fs_copy(src, dst) != 0:
+        print(f"{color.LIGHT_RED}cp: failed to copy '{src}' -> '{dst}'{color.WHITE}")
+
+def cmd_mv(arg_str: str):
+    src = split_pair(arg_str, 0)
+    dst = split_pair(arg_str, 1)
+    if len(src) == 0 or len(dst) == 0:
+        print("Usage: mv <old> <new>")
+        return
+    if fs_is_dir(dst) == 1:
+        if dst.endswith("/") or dst.endswith("\\"):
+            dst = dst + basename_of(src)
+        else:
+            dst = dst + "/" + basename_of(src)
+    if fs_rename(src, dst) == 0:
+        return
+    # Cross-directory fallback via chunked VFS copy + delete
+    if fs_is_dir(src) == 0 and fs_copy(src, dst) == 0:
+        fs_delete(src)
+        return
+    print(f"{color.LIGHT_RED}mv: cannot move '{src}' -> '{dst}'{color.WHITE}")
+
+def cmd_echo(raw_arg: str):
+    # Check for >> (append, mode=2) or > (overwrite, mode=1)
+    n = len(raw_arg)
+    redir_pos = -1
+    redir_mode = 0
+    i = 0
+    while i < n:
+        if raw_arg[i] == ">":
+            redir_pos = i
+            if (i + 1) < n and raw_arg[i + 1] == ">":
+                redir_mode = 2
+            else:
+                redir_mode = 1
+            break
+        i = i + 1
+
+    if redir_mode == 0:
+        print(expand_env_vars(raw_arg))
+        return
+
+    body = raw_arg[:redir_pos]
+    if len(body) > 0 and body[len(body) - 1] == " ":
+        body = body[:len(body) - 1]
+    body = expand_env_vars(body)
+
+    skip = 1
+    if redir_mode == 2:
+        skip = 2
+    target = raw_arg[redir_pos + skip:].strip()
+    if len(target) == 0:
+        print(f"{color.LIGHT_RED}echo: missing redirect filename{color.WHITE}")
+        return
+
+    # VFS_MODE_WRITE = 1 (overwrite), VFS_MODE_APPEND = 2 (append)
+    fd = fs_open(target, redir_mode)
+    if fd == 0xFFFF:
+        print(f"{color.LIGHT_RED}echo: cannot open '{target}' for write{color.WHITE}")
+        return
+    payload = body + "\n"
+    fs_write_fd(fd, mem.addr(payload), len(payload))
+    fs_close(fd)
+
+def cmd_env():
+    cnt = 0
+    s = 0
+    while s < 16:
+        kv = env_line(s)
+        if len(kv) > 0:
+            print(f"  {kv}")
+            cnt = cnt + 1
+        s = s + 1
+    if cnt == 0:
+        print("  (environment empty)")
+
+def cmd_export(arg_str: str):
+    s = arg_str.strip()
+    if len(s) == 0:
+        cmd_env()
+        return
+    eq = -1
+    i = 0
+    while i < len(s):
+        if s[i] == "=":
+            eq = i
+            break
+        i = i + 1
+    if eq != -1:
+        k = s[:eq].strip().upper()
+        v = expand_env_vars(s[eq + 1:].strip())
+    else:
+        k = split_pair(s, 0).upper()
+        v = expand_env_vars(split_pair(s, 1))
+    if len(k) == 0:
+        print("Usage: export KEY=VALUE")
+        return
+    if env_set(k, v) == 0:
+        print(f"{color.LIGHT_RED}export: kenv table full (16 slots max){color.WHITE}")
+
+def cmd_unset(arg_str: str):
+    k = arg_str.strip().upper()
+    if len(k) == 0:
+        print("Usage: unset <KEY>")
+        return
+    env_unset(k)
+
+def cmd_mem():
+    m_used_kb = sys_mcb_used_kb()
+    m_free_kb = sys_mcb_free_kb()
+    m_used_p = sys_mcb_used_paras()
+    m_free_p = sys_mcb_free_paras()
+    kh_u = kheap_used()
+    kh_f = kheap_free()
+    bios_kb = rtc_total_ram_kb()
+    disk_kb = fs_free_kb()
+
+    mbuf = mem.buffer(16)
+    ds = cpu.ds()
+    blks_used = 0
+    blks_free = 0
+    idx = 0
+    while idx < 24:
+        if sys_mcb_enum(idx, mbuf) == 0:
+            break
+        if mem.read8(ds, mbuf + 6) == 1:
+            blks_used = blks_used + 1
+        else:
+            blks_free = blks_free + 1
+        idx = idx + 1
+
+    print(f"{color.LIGHT_CYAN}=== LamaOS v5.0 Memory & Storage Status ==={color.WHITE}")
+    print(f"  MCB Pool (Low+High): {color.YELLOW}{m_used_kb} KB{color.WHITE} used ({m_used_p}p) / {color.LIGHT_GREEN}{m_free_kb} KB{color.WHITE} free ({m_free_p}p)")
+    print(f"  MCB Arena Blocks   : {blks_used} allocated, {blks_free} free ({blks_used + blks_free} total)")
+    print(f"  Kernel Heap (0x0800): {kh_u} B used / {kh_f} B free")
+    print(f"  BIOS Base Memory   : {bios_kb} KB | FAT12 Volume Free: {disk_kb} KB")
+
+def cmd_ps():
+    pbuf = mem.buffer(32)
+    ds = cpu.ds()
+    print(f"{color.LIGHT_CYAN}PID  PPID STATE     SEG     KB   NAME{color.WHITE}")
+    slot = 0
+    while slot < 8:
+        st = sys_proc_enum(slot, pbuf)
+        if st != 0:
+            pid = mem.read16(ds, pbuf)
+            ppid = mem.read16(ds, pbuf + 4)
+            cseg = mem.read16(ds, pbuf + 6)
+            kb = cpu.shr(mem.read16(ds, pbuf + 8), 6)
+            nm = mem.read_str(ds, pbuf + 20, 12)
+            pid_s = pad_r(str(pid), 5)
+            ppid_s = pad_r(str(ppid), 5)
+            kb_s = pad_r(str(kb), 5)
+            seg_s = hex4(cseg)
+            if st == 1:
+                print(f"{color.WHITE}{pid_s}{ppid_s}{color.LIGHT_GREEN}RUNNING  {color.WHITE} 0x{seg_s}  {kb_s}{nm}")
+            elif st == 2:
+                print(f"{color.WHITE}{pid_s}{ppid_s}{color.YELLOW}SUSPENDED{color.WHITE} 0x{seg_s}  {kb_s}{nm}")
+            else:
+                print(f"{color.WHITE}{pid_s}{ppid_s}{color.LIGHT_CYAN}READY    {color.WHITE} 0x{seg_s}  {kb_s}{nm}")
+        slot = slot + 1
+
+    wline = ""
+    w = 0
+    while w < 4:
+        wst = ktask_state(w)
+        wr = ktask_runs(w)
+        st_c = "PAUSE"
+        if wst == 1:
+            st_c = "RUN"
+        wline = wline + f"[W{w}:{st_c}/{wr}] "
+        w = w + 1
+    print(f"{color.LIGHT_CYAN}Kernel Workers:{color.WHITE} {wline}")
+
+def cmd_date():
+    pt = rtc_packed_time()
+    hh = cpu.shr(pt, 8) & 0xFF
+    mm = pt & 0xFF
+    pd = rtc_packed_date()
+    mon = cpu.shr(pd, 8) & 0xFF
+    day = pd & 0xFF
+    yr = rtc_year()
+    ticks = kticks()
+    up_s = cpu.shr(ticks, 1) // 9
+    print(f"RTC: {yr}-{pad2(mon)}-{pad2(day)} {pad2(hh)}:{pad2(mm)} | Uptime: {up_s}s ({ticks} ticks, {ksyscalls()} syscalls)")
+
+def cmd_dmesg():
+    log_s = klog_read()
+    if len(log_s) == 0:
+        print("(kernel log empty)")
+    else:
+        print(log_s)
+
+def cmd_ver():
+    ver = kver()
+    maj = cpu.shr(ver, 8) & 0xFF
+    min_v = cpu.shr(ver, 4) & 0x0F
+    print(f"{color.LIGHT_CYAN}LamaOS Kernel v{maj}.{min_v}{color.WHITE} (16-bit Real Mode x86, Hierarchical FAT12 + MCB)")
+
+def cmd_audio(mute_flag: int):
+    if mute_flag == 1:
+        sound_mute()
+        print("PC speaker muted.")
+    elif mute_flag == 0:
+        sound_unmute()
+        print("PC speaker unmuted.")
+    else:
+        st = sound_is_muted()
+        print(f"Audio muted={st}")
+
+def cmd_power(is_shutdown: int):
+    if is_shutdown == 1:
+        kshutdown()
+    else:
+        kreboot()
+
+def clear_console():
+    color.set(color.WHITE)
+    mem.write8(0x0000, 0x04F0, 0x0F)
+    mem.write8(0x0000, 0x04F1, 1)
+    mem.fill16(0xB800, 0, 0x0F20, 2000)
+    mem.write16(0x0000, 0x0450, 0)
+    irq.int86(0x10, 0x0200, 0, 0, 0)

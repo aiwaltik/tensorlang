@@ -1,0 +1,259 @@
+# ==============================================================================
+# ui/cursor.tns - VRAM crosshair cursor, smart target picking & hover tooltips
+# ==============================================================================
+import cpu
+import mem
+from core.cfg import (
+    SHADOW_SEG, VRAM_SEG, VIEW_PX_H,
+    T_DOOR, T_DOOR_OP, T_TERM, T_CRATE, T_EXIT, T_RAD, T_WALL,
+    C_BLACK, C_WHITE, C_AMBER, C_PHOS, C_RED,
+    HOV_NONE, HOV_FLOOR, HOV_OBJ, HOV_NPC, HOV_ENEMY
+)
+from core.state import (
+    ptr_map_fog, ptr_npc_active, ptr_npc_x, ptr_npc_y, ptr_npc_hp, ptr_npc_hostile,
+    st_map_w, st_map_h, st_npc_count, st_px, st_py,
+    st_hov_kind, st_hov_npc, st_set_hov, st_set_hxy, st_set_hover_tip,
+    is_crate_looted, clamp_i, abs_i
+)
+from gameplay.rpg import rpg_weap_range, rpg_weap_ap
+from world.map import tile_at, iso_x, iso_y, screen_to_iso_x, screen_to_iso_y
+from render.spr import spr_seg_get
+
+cur_bg    = mem.buffer(64)
+cur_saved = 0
+cur_ox    = 160
+cur_oy    = 100
+
+
+def reset_cur_saved():
+    global cur_saved
+    cur_saved = 0
+
+
+def _cur_color() -> int:
+    hk = st_hov_kind()
+    if hk == HOV_OBJ or hk == HOV_NPC:
+        return C_PHOS
+    if hk == HOV_ENEMY:
+        return C_RED
+    return C_WHITE
+
+
+def restore_vram_cursor():
+    global cur_saved
+    if cur_saved == 0:
+        return
+    ds = cpu.ds()
+    if cur_ox >= 0 and cur_ox < 314 and cur_oy >= 0 and cur_oy < 193:
+        ry = 0
+        while ry < 7:
+            mem.copy(VRAM_SEG, (cur_oy + ry) * 320 + cur_ox, ds, cur_bg + ry * 7, 7)
+            ry = ry + 1
+    cur_saved = 0
+
+
+def save_cursor_bg(seg: int, mx: int, my: int):
+    global cur_ox, cur_oy, cur_saved
+    cx = clamp_i(mx, 0, 313)
+    cy = clamp_i(my, 0, 193)
+    ds = cpu.ds()
+    ry = 0
+    while ry < 7:
+        mem.copy(ds, cur_bg + ry * 7, seg, (cy + ry) * 320 + cx, 7)
+        ry = ry + 1
+    cur_ox = cx
+    cur_oy = cy
+    cur_saved = 1
+
+
+def restore_shadow_cursor():
+    ds = cpu.ds()
+    if cur_saved == 1 and cur_ox >= 0 and cur_ox < 314 and cur_oy >= 0 and cur_oy < 193:
+        ry = 0
+        while ry < 7:
+            mem.copy(SHADOW_SEG, (cur_oy + ry) * 320 + cur_ox, ds, cur_bg + ry * 7, 7)
+            ry = ry + 1
+
+
+def draw_cursor_to_seg(seg: int, mx: int, my: int):
+    """High-contrast 7x7 pointer (bright white/color core + black outline)."""
+    cx = clamp_i(mx, 0, 313)
+    cy = clamp_i(my, 0, 193)
+    cc = _cur_color()
+    # Black outline backdrop (diagonal arrow tip at cx,cy)
+    mem.write8(seg, cy * 320 + cx, C_BLACK)
+    mem.write8(seg, cy * 320 + cx + 1, C_BLACK)
+    mem.write8(seg, (cy + 1) * 320 + cx, C_BLACK)
+    mem.write8(seg, (cy + 1) * 320 + cx + 2, C_BLACK)
+    mem.write8(seg, (cy + 2) * 320 + cx, C_BLACK)
+    mem.write8(seg, (cy + 2) * 320 + cx + 3, C_BLACK)
+    mem.write8(seg, (cy + 3) * 320 + cx, C_BLACK)
+    mem.write8(seg, (cy + 3) * 320 + cx + 4, C_BLACK)
+    mem.write8(seg, (cy + 4) * 320 + cx, C_BLACK)
+    mem.write8(seg, (cy + 4) * 320 + cx + 3, C_BLACK)
+    mem.write8(seg, (cy + 4) * 320 + cx + 4, C_BLACK)
+    mem.write8(seg, (cy + 5) * 320 + cx, C_BLACK)
+    mem.write8(seg, (cy + 5) * 320 + cx + 1, C_BLACK)
+    mem.write8(seg, (cy + 5) * 320 + cx + 2, C_BLACK)
+    # Bright inner fill
+    mem.write8(seg, (cy + 1) * 320 + cx + 1, cc)
+    mem.write8(seg, (cy + 2) * 320 + cx + 1, cc)
+    mem.write8(seg, (cy + 2) * 320 + cx + 2, cc)
+    mem.write8(seg, (cy + 3) * 320 + cx + 1, cc)
+    mem.write8(seg, (cy + 3) * 320 + cx + 2, cc)
+    mem.write8(seg, (cy + 3) * 320 + cx + 3, cc)
+    mem.write8(seg, (cy + 4) * 320 + cx + 1, cc)
+    mem.write8(seg, (cy + 4) * 320 + cx + 2, cc)
+
+
+def draw_vram_cursor(mx: int, my: int):
+    save_cursor_bg(VRAM_SEG, mx, my)
+    draw_cursor_to_seg(VRAM_SEG, mx, my)
+
+
+def draw_obj_brackets(tx: int, ty: int, col: int, top_y: int, bot_y: int):
+    x0 = iso_x(tx, ty) + 4
+    x1 = x0 + 23
+    y0 = iso_y(tx, ty) + top_y
+    y1 = iso_y(tx, ty) + bot_y
+    i = 0
+    while i < 4:
+        if y0 >= 0 and y0 < VIEW_PX_H:
+            if x0 + i >= 0 and x0 + i < 320:
+                mem.write8(SHADOW_SEG, y0 * 320 + x0 + i, col)
+            if x1 - i >= 0 and x1 - i < 320:
+                mem.write8(SHADOW_SEG, y0 * 320 + x1 - i, col)
+        if y1 >= 0 and y1 < VIEW_PX_H:
+            if x0 + i >= 0 and x0 + i < 320:
+                mem.write8(SHADOW_SEG, y1 * 320 + x0 + i, col)
+            if x1 - i >= 0 and x1 - i < 320:
+                mem.write8(SHADOW_SEG, y1 * 320 + x1 - i, col)
+        if x0 >= 0 and x0 < 320:
+            if y0 + i >= 0 and y0 + i < VIEW_PX_H:
+                mem.write8(SHADOW_SEG, (y0 + i) * 320 + x0, col)
+            if y1 - i >= 0 and y1 - i < VIEW_PX_H:
+                mem.write8(SHADOW_SEG, (y1 - i) * 320 + x0, col)
+        if x1 >= 0 and x1 < 320:
+            if y0 + i >= 0 and y0 + i < VIEW_PX_H:
+                mem.write8(SHADOW_SEG, (y0 + i) * 320 + x1, col)
+            if y1 - i >= 0 and y1 - i < VIEW_PX_H:
+                mem.write8(SHADOW_SEG, (y1 - i) * 320 + x1, col)
+        i = i + 1
+
+
+def pick_target(mx: int, my: int):
+    ds = cpu.ds()
+    mseg = spr_seg_get()
+    st_set_hov(HOV_NONE, -1, -1, -1)
+
+    if my >= VIEW_PX_H:
+        st_set_hxy(-1, -1)
+        return
+
+    mw = st_map_w()
+    mh = st_map_h()
+    fog = ptr_map_fog()
+
+    # 1. Check visible NPCs front-to-back
+    best_depth = -1000
+    found_k = HOV_NONE
+    found_tx = -1
+    found_ty = -1
+    found_ni = -1
+    nc = st_npc_count()
+    i = 0
+    while i < nc:
+        if mem.read8(ds, ptr_npc_active() + i) == 1:
+            nx = mem.read8(ds, ptr_npc_x() + i)
+            ny = mem.read8(ds, ptr_npc_y() + i)
+            if mem.read8(mseg, fog + ny * mw + nx) == 3:
+                sx = iso_x(nx, ny)
+                sy = iso_y(nx, ny)
+                if mx >= sx + 5 and mx <= sx + 26 and my >= sy + 2 and my <= sy + 28:
+                    d = nx + ny
+                    if d >= best_depth:
+                        best_depth = d
+                        found_ni = i
+                        found_tx = nx
+                        found_ty = ny
+                        if mem.read8(ds, ptr_npc_hostile() + i) == 1:
+                            found_k = HOV_ENEMY
+                        else:
+                            found_k = HOV_NPC
+        i = i + 1
+
+    if found_k != HOV_NONE:
+        st_set_hov(found_k, found_tx, found_ty, found_ni)
+        st_set_hxy(found_tx, found_ty)
+        return
+
+    # 2. Check visible interactive objects front-to-back
+    y = mh - 1
+    while y >= 0:
+        x = mw - 1
+        while x >= 0:
+            if mem.read8(mseg, fog + y * mw + x) != 0:
+                t = tile_at(x, y)
+                if t == T_DOOR or t == T_TERM or t == T_CRATE:
+                    sx = iso_x(x, y)
+                    sy = iso_y(x, y)
+                    if mx >= sx + 3 and mx <= sx + 28 and my >= sy + 6 and my <= sy + 30:
+                        st_set_hov(HOV_OBJ, x, y, -1)
+                        st_set_hxy(x, y)
+                        return
+            x = x - 1
+        y = y - 1
+
+    # 3. Fallback to floor tile coordinate
+    ftx = screen_to_iso_x(mx, my)
+    fty = screen_to_iso_y(mx, my)
+    st_set_hxy(ftx, fty)
+    if ftx >= 0 and ftx < mw and fty >= 0 and fty < mh:
+        if mem.read8(mseg, fog + fty * mw + ftx) != 0:
+            st_set_hov(HOV_FLOOR, ftx, fty, -1)
+
+
+def update_hover_tip(tx: int, ty: int):
+    ds = cpu.ds()
+    hk = st_hov_kind()
+    hni = st_hov_npc()
+    if hk == HOV_ENEMY and hni >= 0:
+        nhp = mem.read8(ds, ptr_npc_hp() + hni)
+        dist = abs_i(tx - st_px()) + abs_i(ty - st_py())
+        rng = rpg_weap_range()
+        if dist <= rng:
+            st_set_hover_tip("РЕЙДЕР [ОЗ:" + str(nhp) + "] - КЛИК: АТАКА (" + str(rpg_weap_ap()) + " ОД)")
+        else:
+            st_set_hover_tip("РЕЙДЕР [ОЗ:" + str(nhp) + "] - КЛИК: ПОДОЙТИ (" + str(dist) + "/" + str(rng) + ")")
+        return
+    if hk == HOV_NPC and hni >= 0:
+        st_set_hover_tip("ЖИТЕЛЬ (КЛИК - ПОГОВОРИТЬ)")
+        return
+    mw = st_map_w()
+    mh = st_map_h()
+    if tx < 0 or tx >= mw or ty < 0 or ty >= mh:
+        st_set_hover_tip("КЛИК: ИДТИ / ДЕЙСТВИЕ  |  ПКМ: ОТМЕНА  |  [I] ИНВ")
+        return
+    if mem.read8(spr_seg_get(), ptr_map_fog() + ty * mw + tx) == 0:
+        st_set_hover_tip("НЕИЗВЕДАННАЯ ОБЛАСТЬ")
+        return
+    t = tile_at(tx, ty)
+    if t == T_DOOR:
+        st_set_hover_tip("ГЕРМОДВЕРЬ (КЛИК - ОТКРЫТЬ)")
+    elif t == T_DOOR_OP:
+        st_set_hover_tip("ДВЕРНОЙ ПРОЁМ (КЛИК - ИДТИ)")
+    elif t == T_TERM:
+        st_set_hover_tip("ТЕРМИНАЛ (КЛИК - ПРОЧИТАТЬ)")
+    elif t == T_CRATE:
+        if is_crate_looted(tx, ty) == 1:
+            st_set_hover_tip("ЯЩИК (УЖЕ ПУСТ)")
+        else:
+            st_set_hover_tip("ЯЩИК (КЛИК - ОБЫСКАТЬ)")
+    elif t == T_EXIT:
+        st_set_hover_tip("ВЫХОД (ПЕРЕХОД В ДРУГУЮ ЛОКАЦИЮ)")
+    elif t == T_RAD:
+        st_set_hover_tip("РАДИАЦИЯ! (+5 РАД, -1 ОЗ)")
+    elif t == T_WALL:
+        st_set_hover_tip("СТЕНА БУНКЕРА")
+    else:
+        st_set_hover_tip("КЛИК: ИДТИ / ДЕЙСТВИЕ  |  ПКМ: ОТМЕНА  |  [I] ИНВ")

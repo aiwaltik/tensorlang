@@ -1,0 +1,5 @@
+Item,Q1,Q2,Total
+Kernel,120,140,=B2+C2
+Drivers,80,95,=B3+C3
+Userland,210,250,=B4+C4
+Sum,=SUM(B2:B4),=SUM(C2:C4),=SUM(D2:D4)

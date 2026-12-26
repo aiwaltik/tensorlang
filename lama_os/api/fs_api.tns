@@ -1,0 +1,165 @@
+# LamaOS Kernel v5.0 - Hierarchical Filesystem & 16-FD VFS Syscall API (fs_api.tns)
+import cpu
+import irq
+import mem
+
+SYS_FS_EXISTS = 10
+SYS_FS_SIZE = 11
+SYS_FS_READ = 12
+SYS_FS_WRITE = 13
+SYS_FS_DELETE = 14
+SYS_FS_COUNT = 15
+SYS_FS_LOAD_SEG = 20
+SYS_FS_RENAME = 21
+SYS_VFS_OPEN = 35
+SYS_VFS_READ = 36
+SYS_VFS_WRITE = 37
+SYS_VFS_SEEK = 38
+SYS_VFS_CLOSE = 39
+SYS_FS_MKDIR = 40
+SYS_FS_RMDIR = 41
+SYS_FS_CHDIR = 42
+SYS_FS_GETCWD = 43
+SYS_FS_STAT = 44
+
+def fs_exists(filename: str):
+    return irq.syscall(10, mem.addr(filename), 0, 0)
+
+def fs_size(filename: str):
+    return irq.syscall(11, mem.addr(filename), 0, 0)
+
+def fs_read_into(filename: str, dst_off: int, max_len: int):
+    return irq.syscall(12, mem.addr(filename), dst_off, max_len)
+
+def fs_read_str(filename: str) -> str:
+    rbuf = mem.buffer(1024)
+    mem.write8(cpu.ds(), rbuf, 0)
+    n = irq.syscall(12, mem.addr(filename), rbuf, 1023)
+    return mem.read_str(cpu.ds(), rbuf, 1023)
+
+def fs_write_str(filename: str, content: str):
+    slen = mem.str_len(cpu.ds(), mem.addr(content), 2048)
+    return irq.syscall(13, mem.addr(filename), mem.addr(content), slen)
+
+def fs_write_buf(filename: str, src_off: int, length: int):
+    return irq.syscall(13, mem.addr(filename), src_off, length)
+
+def fs_touch(filename: str):
+    return fs_write_str(filename, "")
+
+def fs_delete(filename: str):
+    return irq.syscall(14, mem.addr(filename), 0, 0)
+
+def fs_count():
+    return irq.syscall(15, 0, 0, 0)
+
+def fs_entry_name(index: int) -> str:
+    nbuf = mem.buffer(16)
+    mem.write8(cpu.ds(), nbuf, 0)
+    irq.syscall(15, index, nbuf, 0)
+    return mem.read_str(cpu.ds(), nbuf, 15)
+
+def fs_entry_size(index: int):
+    nbuf = mem.buffer(16)
+    return irq.syscall(15, index, nbuf, 0)
+
+def fs_entry_attr(index: int) -> int:
+    nbuf = mem.buffer(16)
+    return irq.syscall(15, index, nbuf, 1)
+
+def fs_is_entry_dir(index: int) -> int:
+    if (fs_entry_attr(index) & 0x10) != 0:
+        return 1
+    return 0
+
+def fs_load_seg(filename: str, dst_seg: int, dst_off: int):
+    return irq.syscall(20, mem.addr(filename), dst_seg, dst_off)
+
+def fs_rename(old_name: str, new_name: str):
+    return irq.syscall(21, mem.addr(old_name), mem.addr(new_name), 0)
+
+def fs_copy(src_name: str, dst_name: str):
+    cbuf = mem.buffer(512)
+    sfd = irq.syscall(35, mem.addr(src_name), 0, 0)
+    if sfd == 0xFFFF:
+        if irq.syscall(10, mem.addr(src_name), 0, 0) == 0:
+            return 1
+        if irq.syscall(44, mem.addr(src_name), 0, 1) != 0:
+            return 1
+        sz = irq.syscall(11, mem.addr(src_name), 0, 0)
+        if cpu.ugt(sz, 512):
+            return 1
+        got = irq.syscall(12, mem.addr(src_name), cbuf, sz)
+        return irq.syscall(13, mem.addr(dst_name), cbuf, got)
+    dfd = irq.syscall(35, mem.addr(dst_name), 1, 0)
+    if dfd == 0xFFFF:
+        irq.syscall(39, sfd, 0, 0)
+        return 1
+    err = 0
+    while 1:
+        n = irq.syscall(36, sfd, cbuf, 512)
+        if n == 0:
+            break
+        if n == 0xFFFF:
+            err = 1
+            break
+        w = irq.syscall(37, dfd, cbuf, n)
+        if w != n:
+            err = 1
+            break
+    irq.syscall(39, dfd, 0, 0)
+    irq.syscall(39, sfd, 0, 0)
+    return err
+
+def fs_open(path: str, mode: int = 0) -> int:
+    return irq.syscall(35, mem.addr(path), mode, 0)
+
+def fs_read_fd(fd: int, dst_off: int, count: int) -> int:
+    return irq.syscall(36, fd, dst_off, count)
+
+def fs_read_far(fd: int, dst_seg: int, dst_off: int, count: int) -> int:
+    iov = mem.buffer(8)
+    mem.write16(cpu.ds(), iov, dst_seg)
+    mem.write16(cpu.ds(), iov + 2, dst_off)
+    mem.write16(cpu.ds(), iov + 4, count)
+    return irq.syscall(36, fd, iov, 0xFFFF)
+
+def fs_write_fd(fd: int, src_off: int, count: int) -> int:
+    return irq.syscall(37, fd, src_off, count)
+
+def fs_write_far(fd: int, src_seg: int, src_off: int, count: int) -> int:
+    iov = mem.buffer(8)
+    mem.write16(cpu.ds(), iov, src_seg)
+    mem.write16(cpu.ds(), iov + 2, src_off)
+    mem.write16(cpu.ds(), iov + 4, count)
+    return irq.syscall(37, fd, iov, 0xFFFF)
+
+def fs_seek(fd: int, pos_lo: int, pos_hi: int = 0, whence: int = 0) -> int:
+    return irq.syscall(38, fd, pos_lo, (cpu.shl(whence & 3, 12)) | (pos_hi & 0x0FFF))
+
+def fs_close(fd: int) -> int:
+    return irq.syscall(39, fd, 0, 0)
+
+def fs_mkdir(path: str) -> int:
+    return irq.syscall(40, mem.addr(path), 0, 0)
+
+def fs_rmdir(path: str) -> int:
+    return irq.syscall(41, mem.addr(path), 0, 0)
+
+def fs_chdir(path: str) -> int:
+    return irq.syscall(42, mem.addr(path), 0, 0)
+
+def fs_getcwd() -> str:
+    buf = mem.buffer(128)
+    mem.write8(cpu.ds(), buf, 0)
+    irq.syscall(43, buf, 126, 0)
+    return mem.read_str(cpu.ds(), buf, 126)
+
+def fs_stat(path: str, stat_buf_off: int) -> int:
+    return irq.syscall(44, mem.addr(path), stat_buf_off, 0)
+
+def fs_is_dir(path: str) -> int:
+    return irq.syscall(44, mem.addr(path), 0, 1)
+
+def fs_free_kb() -> int:
+    return irq.syscall(44, 0, 0, 2)

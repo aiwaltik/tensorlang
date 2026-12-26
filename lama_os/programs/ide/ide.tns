@@ -1,0 +1,1208 @@
+# ==============================================================================
+# LamaOS Studio IDE v5.0 - Far Gap-Buffer Multi-Tab Code Studio (ide.tns)
+# Features:
+#   - 48 KB / 32 KB MCB Far-Segment Gap-Buffer + VFS FD Streaming Load/Save
+#   - Strict is_dirty guard (zero silent tab-switch disk overwrites!) + '*' badge
+#   - Hierarchical CWD & Subdirectory Sidebar + Multi-Tab Workspace
+#   - TensorLang & x86 ASM Syntax Highlighting, Line Numbers, Find, Clipboard
+#   - F5 Build (TLCC.BIN -B / LASM.BIN + IPC & .BIN diagnostics in Output Panel)
+#   - F6 Run (executes compiled .BIN / .SH and cleanly restores Mode 0x13 UI)
+# ==============================================================================
+
+import os
+import cpu
+import irq
+import mem
+import vga
+import color
+import mouse
+import keyb
+from library import fill_rect, button_frame
+from ide_ui import (
+    draw_buf_str, draw_ui_base, draw_ui_workspace, draw_output_panel
+)
+from ide_buffer import *
+from api.fs_api import (
+    fs_count, fs_entry_name, fs_is_entry_dir, fs_is_dir,
+    fs_chdir, fs_getcwd, fs_exists, fs_size
+)
+from api.sys_api import sys_get_arg, sys_exec
+from api.ipc_api import ipc_clear, ipc_stat, ipc_recv
+from api.keyb_api import key_poll_layout, key_toggle_layout, key_is_f12, key_translate_cp866
+from api.dialog_api import ConfirmBox, SaveFileDialog, InputBoxDialog
+
+VIS_ROWS = 13
+VIS_COLS = 27
+SIDEBAR_VIS = 13
+MAX_SIDEBAR = 24
+
+orig_cwd_buf = mem.buffer(80)
+build_cwd_buf = mem.buffer(80)
+join_tmp_buf = mem.buffer(80)
+dir_tmp_buf = mem.buffer(80)
+arg_tmp_buf = mem.buffer(80)
+bname_buf = mem.buffer(20)
+stem_bin_buf = mem.buffer(20)
+stem_asm_buf = mem.buffer(20)
+stat_r_buf = mem.buffer(32)
+num_tmp_buf = mem.buffer(14)
+
+sidebar_names_buf = mem.buffer(384)
+sidebar_kinds_buf = mem.buffer(24)
+sidebar_disp_buf = mem.buffer(16)
+
+diag_buf = mem.buffer(132)
+diag_cols_buf = mem.buffer(8)
+find_buf = mem.buffer(32)
+
+find_len = 0
+new_seq = 1
+
+num_tabs = 1
+active_tab = 0
+focus_panel = 1
+sidebar_sel = 0
+sidebar_scroll = 0
+num_sidebar = 0
+need_redraw = 1
+ide_running = 1
+theme_dark = 0
+autorun = 0
+tab_size = 4
+last_kb_lang = 0
+ide_mx = 160
+ide_my = 100
+ide_old_mx = 160
+ide_old_my = 100
+ide_old_click = 0
+
+
+def toggle_kb_layout():
+    global last_kb_lang, need_redraw
+    nl = key_toggle_layout()
+    last_kb_lang = nl
+    if nl == 1:
+        set_status_off(mem.addr("Layout: RU (CP866)"))
+    else:
+        set_status_off(mem.addr("Layout: EN (ASCII)"))
+    need_redraw = 1
+
+
+def _ch_up(b: int) -> int:
+    if b >= 97 and b <= 122:
+        return b - 32
+    return b
+
+
+def copy_trim_upper(dst_off: int, src_off: int, max_len: int) -> int:
+    ds_s = cpu.ds()
+    i = 0
+    while i < 120:
+        b = mem.read8(ds_s, src_off + i)
+        if b == 0 or b > 32:
+            break
+        i = i + 1
+    w = 0
+    while w < max_len:
+        b = mem.read8(ds_s, src_off + i)
+        if b == 0:
+            break
+        mem.write8(ds_s, dst_off + w, _ch_up(b))
+        w = w + 1
+        i = i + 1
+    while w > 0 and mem.read8(ds_s, dst_off + w - 1) <= 32:
+        w = w - 1
+    mem.write8(ds_s, dst_off + w, 0)
+    return w
+
+
+def buf_eq(a_off: int, b_off: int) -> int:
+    ds_s = cpu.ds()
+    i = 0
+    while i < 78:
+        ca = _ch_up(mem.read8(ds_s, a_off + i))
+        cb = _ch_up(mem.read8(ds_s, b_off + i))
+        if ca != cb:
+            return 0
+        if ca == 0:
+            return 1
+        i = i + 1
+    return 1
+
+
+def buf_has_err(src_off: int) -> int:
+    ds_s = cpu.ds()
+    i = 0
+    while i < 62:
+        b0 = _ch_up(mem.read8(ds_s, src_off + i))
+        if b0 == 0:
+            return 0
+        if b0 == 69:
+            if _ch_up(mem.read8(ds_s, src_off + i + 1)) == 82 and _ch_up(mem.read8(ds_s, src_off + i + 2)) == 82:
+                return 1
+        i = i + 1
+    return 0
+
+
+def buf_ext_kind(src_off: int) -> int:
+    ds_s = cpu.ds()
+    dot = -1
+    i = 0
+    while i < 76:
+        b = mem.read8(ds_s, src_off + i)
+        if b == 0:
+            break
+        if b == 92 or b == 47 or b == 58:
+            dot = -1
+        elif b == 46:
+            dot = i
+        i = i + 1
+    if dot < 0:
+        return 0
+    eoff = src_off + dot + 1
+    c1 = _ch_up(mem.read8(ds_s, eoff))
+    c2 = _ch_up(mem.read8(ds_s, eoff + 1))
+    c3 = _ch_up(mem.read8(ds_s, eoff + 2))
+    c4 = _ch_up(mem.read8(ds_s, eoff + 3))
+    w12 = (c1 * 256) + c2
+    w34 = (c3 * 256) + c4
+    if w12 == 21582 and w34 == 21248:
+        return 1
+    if w12 == 16723 and w34 == 19712:
+        return 2
+    if w12 == 21320 and c3 == 0:
+        return 3
+    if w12 == 16969 and w34 == 19968:
+        return 4
+    if w12 == 21581 and w34 == 19456:
+        return 5
+    if w12 == 21571 and w34 == 21331:
+        return 5
+    if c4 == 0 and c3 != 0:
+        if w12 == 21592 or w12 == 17222 or w12 == 18766 or w12 == 19789:
+            return 6
+    return 0
+
+
+def num_off(val: int) -> int:
+    u16_to_buf(num_tmp_buf, val)
+    return num_tmp_buf
+
+
+def bios_puts_off(m_off: int):
+    ds_s = cpu.ds()
+    i = 0
+    while i < 72:
+        ch = mem.read8(ds_s, m_off + i)
+        if ch == 0:
+            break
+        irq.int86(0x10, 0x0E00 | ch, 0x000F, 0, 0)
+        i = i + 1
+
+
+def wait_any_key():
+    while keyb.check_key() != 0:
+        cpu.idle()
+    while keyb.check_key() == 0:
+        cpu.idle()
+
+
+def build_stat_right(ln: int, col: int, dlen: int) -> int:
+    ds_s = cpu.ds()
+    mem.write8(ds_s, stat_r_buf, 76)
+    mem.write8(ds_s, stat_r_buf + 1, 58)
+    n = 2 + u16_to_buf(stat_r_buf + 2, ln)
+    mem.write8(ds_s, stat_r_buf + n, 32)
+    mem.write8(ds_s, stat_r_buf + n + 1, 67)
+    mem.write8(ds_s, stat_r_buf + n + 2, 58)
+    n = n + 3 + u16_to_buf(stat_r_buf + n + 3, col)
+    mem.write8(ds_s, stat_r_buf + n, 32)
+    n = n + 1 + u16_to_buf(stat_r_buf + n + 1, dlen)
+    mem.write8(ds_s, stat_r_buf + n, 66)
+    mem.write8(ds_s, stat_r_buf + n + 1, 0)
+    return n + 1
+
+
+def set_diag_off(slot: int, msg_off: int, col: int):
+    ds_s = cpu.ds()
+    mem.copy_str(ds_s, diag_buf + (slot * 44), ds_s, msg_off, 38)
+    mem.write16(ds_s, diag_cols_buf + (slot * 2), col)
+
+
+def set_diag_offs(slot: int, a_off: int, b_off: int, col: int):
+    ds_s = cpu.ds()
+    dst = diag_buf + (slot * 44)
+    n = mem.copy_str(ds_s, dst, ds_s, a_off, 24)
+    mem.copy_str(ds_s, dst + n, ds_s, b_off, 38 - n)
+    mem.write16(ds_s, diag_cols_buf + (slot * 2), col)
+
+
+def cwd_is_root() -> int:
+    ds_s = cpu.ds()
+    n = mem.copy_str(ds_s, dir_tmp_buf, ds_s, mem.addr(fs_getcwd()), 76)
+    if n == 0:
+        return 1
+    b0 = mem.read8(ds_s, dir_tmp_buf)
+    if n == 1 and (b0 == 92 or b0 == 47):
+        return 1
+    if n == 3 and mem.read8(ds_s, dir_tmp_buf + 1) == 58:
+        b2 = mem.read8(ds_s, dir_tmp_buf + 2)
+        if b2 == 92 or b2 == 47:
+            return 1
+    return 0
+
+
+def qualify_into_join(s_off: int):
+    ds_s = cpu.ds()
+    b0 = mem.read8(ds_s, s_off)
+    b1 = mem.read8(ds_s, s_off + 1)
+    if b0 == 92 or b0 == 47 or b1 == 58:
+        mem.copy_str(ds_s, join_tmp_buf, ds_s, s_off, 76)
+        return
+    clen = mem.copy_str(ds_s, join_tmp_buf, ds_s, mem.addr(fs_getcwd()), 56)
+    if clen > 0:
+        last_c = mem.read8(ds_s, join_tmp_buf + clen - 1)
+        if last_c != 92 and last_c != 47 and clen < 58:
+            mem.write8(ds_s, join_tmp_buf + clen, 92)
+            clen = clen + 1
+    mem.copy_str(ds_s, join_tmp_buf + clen, ds_s, s_off, 76 - clen)
+
+
+def extract_parent_into_dir(full_off: int) -> int:
+    ds_s = cpu.ds()
+    last_sep = -1
+    i = 0
+    while i < 76:
+        b = mem.read8(ds_s, full_off + i)
+        if b == 0:
+            break
+        if b == 92 or b == 47:
+            last_sep = i
+        i = i + 1
+    if last_sep < 0:
+        mem.write8(ds_s, dir_tmp_buf, 0)
+        return 0
+    keep = last_sep
+    if last_sep == 0:
+        keep = 1
+    elif last_sep == 2 and mem.read8(ds_s, full_off + 1) == 58:
+        keep = 3
+    return mem.copy_str(ds_s, dir_tmp_buf, ds_s, full_off, keep)
+
+
+def build_stem_ext(src_bname_off: int, ext_off: int, dst_off: int):
+    ds_s = cpu.ds()
+    i = 0
+    while i < 12:
+        ch = mem.read8(ds_s, src_bname_off + i)
+        if ch == 0 or ch == 46:
+            break
+        i = i + 1
+    mem.copy_str(ds_s, dst_off, ds_s, src_bname_off, i)
+    mem.copy_str(ds_s, dst_off + i, ds_s, ext_off, 6)
+
+
+def update_cwd_header():
+    ds_s = cpu.ds()
+    clen = mem.copy_str(ds_s, dir_tmp_buf, ds_s, mem.addr(fs_getcwd()), 76)
+    start = 0
+    if clen > 8:
+        start = clen - 8
+    mem.copy_str(ds_s, sidebar_disp_buf, ds_s, dir_tmp_buf + start, 8)
+
+
+def build_sidebar_disp(idx: int):
+    ds_s = cpu.ds()
+    kind = mem.read8(ds_s, sidebar_kinds_buf + idx)
+    if kind == 2:
+        mem.copy_str(ds_s, sidebar_disp_buf, ds_s, mem.addr("[..]"), 8)
+        return
+    src_off = sidebar_names_buf + (idx * 16)
+    if kind == 1:
+        mem.write8(ds_s, sidebar_disp_buf, 47)
+        mem.copy_str(ds_s, sidebar_disp_buf + 1, ds_s, src_off, 7)
+        return
+    mem.copy_str(ds_s, sidebar_disp_buf, ds_s, src_off, 8)
+
+
+def sync_mouse_after_modal():
+    global ide_mx, ide_my, ide_old_mx, ide_old_my, ide_old_click, need_redraw
+    mouse.init()
+    mouse.update()
+    ide_mx = mouse.x()
+    ide_my = mouse.y()
+    ide_old_mx = ide_mx
+    ide_old_my = ide_my
+    ide_old_click = mouse.click()
+    need_redraw = 1
+
+
+def refresh_files():
+    global num_sidebar, sidebar_sel, sidebar_scroll
+    ds_s = cpu.ds()
+    cnt = 0
+    if cwd_is_root() == 0:
+        mem.copy_str(ds_s, sidebar_names_buf, ds_s, mem.addr(".."), 15)
+        mem.write8(ds_s, sidebar_kinds_buf, 2)
+        cnt = 1
+
+    total = fs_count()
+    want_dir = 1
+    while want_dir >= 0:
+        i = 0
+        while i < total and cnt < MAX_SIDEBAR:
+            if fs_is_entry_dir(i) == want_dir:
+                nlen = mem.copy_str(ds_s, bname_buf, ds_s, mem.addr(fs_entry_name(i)), 15)
+                if nlen > 0 and mem.read8(ds_s, bname_buf) != 46:
+                    ok = want_dir
+                    if want_dir == 0:
+                        ek = buf_ext_kind(bname_buf)
+                        if ek != 0 and ek != 4:
+                            ok = 1
+                    if ok == 1:
+                        mem.copy_str(ds_s, sidebar_names_buf + (cnt * 16), ds_s, bname_buf, 15)
+                        mem.write8(ds_s, sidebar_kinds_buf + cnt, want_dir)
+                        cnt = cnt + 1
+            i = i + 1
+        want_dir = want_dir - 1
+
+    num_sidebar = cnt
+    if sidebar_sel >= cnt:
+        if cnt > 0:
+            sidebar_sel = cnt - 1
+        else:
+            sidebar_sel = 0
+    if sidebar_scroll > sidebar_sel:
+        sidebar_scroll = sidebar_sel
+    if sidebar_sel >= sidebar_scroll + SIDEBAR_VIS:
+        sidebar_scroll = (sidebar_sel - SIDEBAR_VIS) + 1
+    if sidebar_scroll < 0:
+        sidebar_scroll = 0
+
+
+def restore_gfx():
+    global need_redraw
+    vga.init(0x13)
+    vga.use_buffer()
+    sync_mouse_after_modal()
+    refresh_files()
+    need_redraw = 1
+
+
+def action_save_as() -> int:
+    mouse.erase(ide_old_mx, ide_old_my)
+    update_cur_basename()
+    n = copy_trim_upper(
+        arg_tmp_buf,
+        mem.addr(SaveFileDialog("Save Source As", mem.read_str(cpu.ds(), tab_label_buf, 16))),
+        72
+    )
+    sync_mouse_after_modal()
+    if n == 0:
+        return 0
+    qualify_into_join(arg_tmp_buf)
+    set_current_file_off(join_tmp_buf)
+    set_open_file_off(active_tab, join_tmp_buf)
+    return save_active_file()
+
+
+def save_active_file() -> int:
+    global need_redraw
+    if mem.read8(cpu.ds(), cur_file_buf) == 0:
+        return action_save_as()
+    if gb_save_cur_file() == 1:
+        set_open_file_off(active_tab, cur_file_buf)
+        refresh_files()
+        update_cur_basename()
+        set_diag_offs(0, mem.addr("[SAVE] Wrote "), tab_label_buf, color.LIGHT_GREEN)
+        set_diag_offs(1, mem.addr("Path: "), cur_file_buf, color.WHITE)
+        set_diag_offs(2, mem.addr("Bytes: "), num_off(gb_doc_len()), color.LIGHT_CYAN)
+        need_redraw = 1
+        return 1
+    update_cur_basename()
+    set_diag_offs(0, mem.addr("[ERR] Save failed: "), tab_label_buf, color.LIGHT_RED)
+    need_redraw = 1
+    return 0
+
+
+def confirm_unsaved() -> int:
+    global is_dirty
+    if is_dirty == 0:
+        return 1
+    mouse.erase(ide_old_mx, ide_old_my)
+    update_cur_basename()
+    ans = ConfirmBox(
+        "Unsaved Changes",
+        fmt_cat_offs(mem.addr("Save "), tab_label_buf, mem.addr("?")),
+        "Save",
+        "Discard"
+    )
+    sync_mouse_after_modal()
+    if ans == 1:
+        return save_active_file()
+    is_dirty = 0
+    return 1
+
+
+def switch_tab(new_tab: int):
+    global active_tab, need_redraw
+    if new_tab == active_tab or new_tab < 0 or new_tab >= num_tabs:
+        return
+    if confirm_unsaved() == 0:
+        return
+    save_tab_state(active_tab)
+    active_tab = new_tab
+    load_tab_state(new_tab, VIS_ROWS, VIS_COLS)
+    need_redraw = 1
+
+
+def close_tab(close_idx: int):
+    global num_tabs, active_tab, need_redraw
+    if num_tabs <= 1 or close_idx < 0 or close_idx >= num_tabs:
+        return
+    if close_idx == active_tab:
+        if confirm_unsaved() == 0:
+            return
+        shift_tabs_left(close_idx, num_tabs)
+        num_tabs = num_tabs - 1
+        if active_tab >= num_tabs:
+            active_tab = num_tabs - 1
+        load_tab_state(active_tab, VIS_ROWS, VIS_COLS)
+    else:
+        save_tab_state(active_tab)
+        shift_tabs_left(close_idx, num_tabs)
+        num_tabs = num_tabs - 1
+        if active_tab > close_idx:
+            active_tab = active_tab - 1
+    need_redraw = 1
+
+
+def _alloc_tab_slot(path_off: int):
+    global active_tab, num_tabs
+    save_tab_state(active_tab)
+    if num_tabs < MAX_TABS:
+        active_tab = num_tabs
+        num_tabs = num_tabs + 1
+    set_open_file_off(active_tab, path_off)
+    reset_tab_state(active_tab)
+
+
+def open_file_tab_off(full_off: int):
+    global focus_panel, need_redraw
+    found_t = -1
+    t_i = 0
+    while t_i < num_tabs:
+        if buf_eq(tab_paths_buf + (t_i * 80), full_off) == 1:
+            found_t = t_i
+            break
+        t_i = t_i + 1
+
+    if found_t == active_tab:
+        focus_panel = 1
+        need_redraw = 1
+        return
+
+    if found_t != -1:
+        switch_tab(found_t)
+        focus_panel = 1
+        return
+
+    if confirm_unsaved() == 0:
+        return
+    _alloc_tab_slot(full_off)
+    load_tab_state(active_tab, VIS_ROWS, VIS_COLS)
+    focus_panel = 1
+    need_redraw = 1
+
+
+def create_new_tab():
+    global new_seq, focus_panel, need_redraw
+    if confirm_unsaved() == 0:
+        return
+    fmt_cat_offs(mem.addr("NEW"), num_off(new_seq), mem.addr(".TNS"))
+    new_seq = new_seq + 1
+    qualify_into_join(cat_tmp_buf)
+    _alloc_tab_slot(join_tmp_buf)
+    set_current_file_off(join_tmp_buf)
+    gb_reset_empty()
+    update_cur_basename()
+    set_status_offs(mem.addr("New: "), tab_label_buf)
+    focus_panel = 1
+    need_redraw = 1
+
+
+def action_open_dialog():
+    global focus_panel, sidebar_sel, sidebar_scroll, need_redraw
+    if confirm_unsaved() == 0:
+        return
+    mouse.erase(ide_old_mx, ide_old_my)
+    n = copy_trim_upper(
+        arg_tmp_buf,
+        mem.addr(InputBoxDialog("Open File / Dir", "Path or filename:", "")),
+        72
+    )
+    sync_mouse_after_modal()
+    if n == 0:
+        focus_panel = 0
+        need_redraw = 1
+        return
+    if fs_is_dir(mem.read_str(cpu.ds(), arg_tmp_buf, 72)) == 1:
+        fs_chdir(mem.read_str(cpu.ds(), arg_tmp_buf, 72))
+        sidebar_sel = 0
+        sidebar_scroll = 0
+        refresh_files()
+        focus_panel = 0
+        need_redraw = 1
+        return
+    qualify_into_join(arg_tmp_buf)
+    open_file_tab_off(join_tmp_buf)
+
+
+def action_find():
+    global find_len, need_redraw, last_kb_lang
+    ds_s = cpu.ds()
+    mouse.erase(ide_old_mx, ide_old_my)
+    n = mem.copy_str(
+        ds_s,
+        arg_tmp_buf,
+        ds_s,
+        mem.addr(InputBoxDialog("Find in Buffer", "Search text:", mem.read_str(ds_s, find_buf, 22))),
+        26
+    )
+    last_kb_lang = key_poll_layout()
+    sync_mouse_after_modal()
+    if n <= 0:
+        need_redraw = 1
+        return
+    find_len = mem.copy_str(ds_s, find_buf, ds_s, arg_tmp_buf, 26)
+    if gb_find_next(find_buf, find_len) == 1:
+        gb_scroll_ensure_visible(VIS_ROWS, VIS_COLS)
+        set_status_offs(mem.addr("Found: "), find_buf)
+        set_diag_offs(0, mem.addr("[FIND] Match: "), find_buf, color.LIGHT_GREEN)
+        set_diag_offs(1, mem.addr("Line: "), num_off(buf_cy + 1), color.LIGHT_CYAN)
+        set_diag_off(2, mem.addr("Press F3 for next match"), color.WHITE)
+    else:
+        set_status_off(mem.addr("Not found"))
+        set_diag_offs(0, mem.addr("[FIND] No match: "), find_buf, color.YELLOW)
+    need_redraw = 1
+
+
+def action_find_next():
+    global need_redraw
+    if find_len <= 0:
+        action_find()
+        return
+    if gb_find_next(find_buf, find_len) == 1:
+        gb_scroll_ensure_visible(VIS_ROWS, VIS_COLS)
+        set_status_offs(mem.addr("Match Ln "), num_off(buf_cy + 1))
+    else:
+        set_status_off(mem.addr("Not found"))
+    need_redraw = 1
+
+
+def activate_sidebar_item(idx: int):
+    global sidebar_sel, sidebar_scroll, need_redraw
+    if idx < 0 or idx >= num_sidebar:
+        return
+    ds_s = cpu.ds()
+    kind = mem.read8(ds_s, sidebar_kinds_buf + idx)
+    entry_off = sidebar_names_buf + (idx * 16)
+    if kind == 2:
+        fs_chdir("..")
+        sidebar_sel = 0
+        sidebar_scroll = 0
+        refresh_files()
+        need_redraw = 1
+    elif kind == 1:
+        fs_chdir(mem.read_str(ds_s, entry_off, 15))
+        sidebar_sel = 0
+        sidebar_scroll = 0
+        refresh_files()
+        need_redraw = 1
+    else:
+        qualify_into_join(entry_off)
+        open_file_tab_off(join_tmp_buf)
+
+
+def chdir_file_parent():
+    ds_s = cpu.ds()
+    mem.copy_str(ds_s, build_cwd_buf, ds_s, mem.addr(fs_getcwd()), 76)
+    if extract_parent_into_dir(cur_file_buf) > 0:
+        fs_chdir(mem.read_str(ds_s, dir_tmp_buf, 76))
+
+
+def restore_build_cwd():
+    ds_s = cpu.ds()
+    if mem.read8(ds_s, build_cwd_buf) != 0:
+        fs_chdir(mem.read_str(ds_s, build_cwd_buf, 76))
+
+
+def run_current():
+    global need_redraw
+    ds_s = cpu.ds()
+    get_basename_from_buf(cur_file_buf, bname_buf, 16)
+    ext_k = buf_ext_kind(bname_buf)
+    target_off = stem_bin_buf
+
+    if ext_k == 3:
+        if is_dirty == 1:
+            if save_active_file() == 0:
+                return
+        mem.copy_str(ds_s, stem_bin_buf, ds_s, mem.addr("SHELL.BIN"), 16)
+        mem.copy_str(ds_s, arg_tmp_buf, ds_s, bname_buf, 16)
+        target_off = bname_buf
+        chdir_file_parent()
+    else:
+        if ext_k == 4:
+            mem.copy_str(ds_s, stem_bin_buf, ds_s, bname_buf, 16)
+        else:
+            build_stem_ext(bname_buf, mem.addr(".BIN"), stem_bin_buf)
+        mem.write8(ds_s, arg_tmp_buf, 0)
+        chdir_file_parent()
+        has_bin = fs_exists(mem.read_str(ds_s, stem_bin_buf, 16))
+        if has_bin == 0 and fs_exists("OUT.BIN") == 1:
+            if buf_eq(bname_buf, mem.addr("MAIN.ASM")) == 1 or buf_eq(bname_buf, mem.addr("MAIN.TNS")) == 1:
+                mem.copy_str(ds_s, stem_bin_buf, ds_s, mem.addr("OUT.BIN"), 16)
+                has_bin = 1
+        if has_bin == 0:
+            restore_build_cwd()
+            set_diag_offs(0, mem.addr("[RUN] Missing: "), stem_bin_buf, color.LIGHT_RED)
+            set_diag_offs(1, mem.addr("Source: "), bname_buf, color.YELLOW)
+            set_diag_off(2, mem.addr("Press F5 / Build first to compile!"), color.LIGHT_CYAN)
+            set_status_offs(mem.addr("Missing "), stem_bin_buf)
+            need_redraw = 1
+            return
+
+    mouse.shutdown()
+    vga.reset()
+    color.reset()
+    color.set(color.WHITE)
+    os.clear()
+    bios_puts_off(mem.addr("=== Executing ===\r\n"))
+    rc = sys_exec(mem.read_str(ds_s, stem_bin_buf, 16), mem.read_str(ds_s, arg_tmp_buf, 16))
+    bios_puts_off(mem.addr("\r\n[IDE] Exited. Press any key..."))
+    wait_any_key()
+    restore_build_cwd()
+    restore_gfx()
+
+    set_diag_offs(0, mem.addr("[RUN] Executed "), target_off, color.LIGHT_GREEN)
+    set_diag_offs(1, mem.addr("Exit code: "), num_off(rc), color.WHITE)
+    set_diag_off(2, mem.addr("Mode 0x13 workspace restored"), color.LIGHT_CYAN)
+    set_status_offs(mem.addr("Ran: "), target_off)
+
+
+def build_current():
+    global need_redraw
+    if save_active_file() == 0:
+        return
+
+    ds_s = cpu.ds()
+    get_basename_from_buf(cur_file_buf, bname_buf, 16)
+    ext_k = buf_ext_kind(bname_buf)
+
+    if ext_k == 3:
+        set_diag_offs(0, mem.addr("[SH] Script saved: "), bname_buf, color.LIGHT_GREEN)
+        set_diag_off(1, mem.addr("Shell scripts need no compilation"), color.WHITE)
+        set_diag_off(2, mem.addr("Press F6 / Run to execute script"), color.LIGHT_CYAN)
+        set_status_offs(mem.addr("Ready: "), bname_buf)
+        need_redraw = 1
+        if autorun == 1:
+            run_current()
+        return
+
+    if ext_k != 1 and ext_k != 2:
+        set_diag_offs(0, mem.addr("[BUILD] Saved: "), bname_buf, color.YELLOW)
+        set_diag_off(1, mem.addr("Supported targets: .TNS, .ASM, .SH"), color.WHITE)
+        set_diag_off(2, mem.addr("Select a .TNS or .ASM tab to build"), color.LIGHT_CYAN)
+        need_redraw = 1
+        return
+
+    build_stem_ext(bname_buf, mem.addr(".BIN"), stem_bin_buf)
+    build_stem_ext(bname_buf, mem.addr(".ASM"), stem_asm_buf)
+    chdir_file_parent()
+
+    ipc_clear(0)
+    mem.write8(ds_s, arg_tmp_buf, 0)
+    ipc_len = 0
+    ipc_err = 0
+    build_ok = 0
+    rc = 0
+    has_bin = 0
+    bin_sz = 0
+
+    mouse.shutdown()
+    vga.reset()
+    color.reset()
+    color.set(color.WHITE)
+    os.clear()
+
+    if ext_k == 1:
+        rc = sys_exec("TLCC.BIN", fmt_cat_offs(bname_buf, mem.addr(" -B"), 0))
+    else:
+        rc = sys_exec("LASM.BIN", mem.read_str(ds_s, bname_buf, 16))
+
+    if ipc_stat(0) > 0:
+        ipc_len = mem.copy_str(ds_s, arg_tmp_buf, ds_s, mem.addr(ipc_recv(0)), 62)
+    if buf_has_err(arg_tmp_buf) == 1:
+        ipc_err = 1
+
+    has_bin = fs_exists(mem.read_str(ds_s, stem_bin_buf, 16))
+    if ext_k == 1 and rc == 0 and has_bin == 0 and ipc_err == 0:
+        if fs_exists(mem.read_str(ds_s, stem_asm_buf, 16)) == 1:
+            rc2 = sys_exec("LASM.BIN", mem.read_str(ds_s, stem_asm_buf, 16))
+            if rc2 != 0:
+                rc = rc2
+            has_bin = fs_exists(mem.read_str(ds_s, stem_bin_buf, 16))
+
+    if has_bin == 0 and fs_exists("OUT.BIN") == 1:
+        if buf_eq(bname_buf, mem.addr("MAIN.TNS")) == 1 or buf_eq(bname_buf, mem.addr("MAIN.ASM")) == 1:
+            mem.copy_str(ds_s, stem_bin_buf, ds_s, mem.addr("OUT.BIN"), 16)
+            has_bin = 1
+
+    if has_bin == 1:
+        bin_sz = fs_size(mem.read_str(ds_s, stem_bin_buf, 16))
+
+    restore_build_cwd()
+    restore_gfx()
+
+    if ext_k == 1:
+        set_diag_offs(0, mem.addr("[TLCC -B] "), bname_buf, color.LIGHT_CYAN)
+    else:
+        set_diag_offs(0, mem.addr("[LASM] "), bname_buf, color.LIGHT_CYAN)
+
+    if ipc_len > 0:
+        icol = color.YELLOW
+        if ipc_err == 1:
+            icol = color.LIGHT_RED
+        set_diag_offs(1, mem.addr("[IPC] "), arg_tmp_buf, icol)
+    else:
+        set_diag_offs(1, mem.addr("[EXEC] rc="), num_off(rc), color.WHITE)
+
+    if rc == 0 and has_bin == 1 and ipc_err == 0:
+        fmt_cat_offs(stem_bin_buf, mem.addr(" B="), num_off(bin_sz))
+        set_diag_offs(2, mem.addr("[OK] "), cat_tmp_buf, color.LIGHT_GREEN)
+        set_status_offs(mem.addr("Built: "), stem_bin_buf)
+        build_ok = 1
+    else:
+        set_diag_offs(2, mem.addr("[ERR] Build failed: "), bname_buf, color.LIGHT_RED)
+        set_status_off(mem.addr("Build ERR"))
+
+    need_redraw = 1
+    if build_ok == 1 and autorun == 1:
+        run_current()
+
+
+def render_ui():
+    mouse.erase(ide_old_mx, ide_old_my)
+    sr_len = build_stat_right(buf_cy + 1, buf_cx + 1, gb_doc_len())
+    draw_ui_base(theme_dark, status_buf, is_dirty, stat_r_buf, sr_len)
+    draw_ui_workspace()
+
+    ed_bg = color.WHITE
+    txt_fg = color.BLACK
+    ln_bg = color.LIGHT_GRAY
+    dir_fg = color.BLUE
+    if theme_dark != 0:
+        ed_bg = color.BLACK
+        txt_fg = color.WHITE
+        ln_bg = color.DARK_GRAY
+        dir_fg = color.LIGHT_CYAN
+
+    fill_rect(2, 17, 72, 137, ed_bg)
+    button_frame(2, 17, 72, 137, color.DARK_GRAY, color.WHITE)
+    fill_rect(3, 18, 70, 11, color.BLUE)
+    update_cwd_header()
+    draw_buf_str(5, 20, sidebar_disp_buf, 8, color.WHITE)
+
+    r = 0
+    while r < SIDEBAR_VIS:
+        s_idx = sidebar_scroll + r
+        if s_idx < num_sidebar:
+            fy = 32 + (r * 9)
+            kind = mem.read8(cpu.ds(), sidebar_kinds_buf + s_idx)
+            fg = txt_fg
+            if kind != 0:
+                fg = dir_fg
+            if s_idx == sidebar_sel:
+                sel_bg = color.LIGHT_GRAY
+                fg = color.BLACK
+                if focus_panel == 0:
+                    sel_bg = color.BLUE
+                    fg = color.YELLOW
+                fill_rect(4, fy - 1, 68, 9, sel_bg)
+            build_sidebar_disp(s_idx)
+            draw_buf_str(5, fy, sidebar_disp_buf, 8, fg)
+        r = r + 1
+
+    fill_rect(75, 17, 244, 137, ed_bg)
+    button_frame(75, 17, 244, 137, color.DARK_GRAY, color.WHITE)
+    fill_rect(76, 18, 242, 12, color.DARK_GRAY)
+
+    tx = 77
+    t_i = 0
+    while t_i < num_tabs:
+        is_act = 0
+        if t_i == active_tab:
+            is_act = 1
+        llen = build_tab_label(t_i, is_act, num_tabs)
+        tw = (llen * 8) + 14
+        t_bg = color.LIGHT_GRAY
+        t_fg = color.DARK_GRAY
+        x_col = color.DARK_GRAY
+        if is_act == 1:
+            t_bg = ed_bg
+            t_fg = txt_fg
+            x_col = color.RED
+        fill_rect(tx, 18, tw, 12, t_bg)
+        draw_buf_str(tx + 2, 20, tab_label_buf, 12, t_fg)
+        draw_buf_str(tx + tw - 9, 20, mem.addr("x"), 1, x_col)
+        tx = tx + tw + 2
+        t_i = t_i + 1
+
+    if num_tabs < MAX_TABS and tx + 12 <= 317:
+        fill_rect(tx, 19, 12, 10, color.LIGHT_GRAY)
+        draw_buf_str(tx + 2, 20, mem.addr("+"), 1, color.BLACK)
+
+    fill_rect(76, 31, 24, 121, ln_bg)
+    vga.vline(100, 31, 121, color.DARK_GRAY)
+    gb_render_ide_viewport(VIS_ROWS, VIS_COLS, focus_panel, theme_dark)
+
+    draw_output_panel(diag_buf, diag_cols_buf)
+
+    mouse.draw(ide_mx, ide_my)
+    vga.flip()
+
+
+def toggle_theme():
+    global theme_dark, need_redraw
+    theme_dark = 1 - theme_dark
+    if theme_dark == 1:
+        set_status_off(mem.addr("Theme: Cyber Dark"))
+    else:
+        set_status_off(mem.addr("Theme: Classic Light"))
+    need_redraw = 1
+
+
+def handle_toolbar_click(mx: int):
+    global need_redraw, ide_running
+    if mx >= 2 and mx <= 31:
+        create_new_tab()
+    elif mx >= 32 and mx <= 69:
+        action_open_dialog()
+    elif mx >= 70 and mx <= 107:
+        save_active_file()
+    elif mx >= 108 and mx <= 154:
+        build_current()
+    elif mx >= 155 and mx <= 186:
+        run_current()
+    elif mx >= 187 and mx <= 224:
+        action_find()
+    elif mx >= 225 and mx <= 270:
+        toggle_theme()
+    elif mx >= 271 and mx <= 300:
+        mouse.erase(ide_old_mx, ide_old_my)
+        if ConfirmBox("Clear Buffer", "Clear all text in tab?", "Clear", "Cancel") == 1:
+            gb_clear_user()
+            set_status_off(mem.addr("Buffer cleared"))
+        sync_mouse_after_modal()
+    elif mx >= 301 and mx <= 318:
+        if confirm_unsaved() == 1:
+            ide_running = 0
+
+
+def handle_tab_bar_click(mx: int):
+    tx = 77
+    clicked_t = -1
+    close_t = -1
+    t_i = 0
+    while t_i < num_tabs:
+        is_act = 0
+        if t_i == active_tab:
+            is_act = 1
+        llen = build_tab_label(t_i, is_act, num_tabs)
+        tw = (llen * 8) + 14
+        if mx >= tx and mx <= tx + tw:
+            if mx >= tx + tw - 10:
+                close_t = t_i
+            else:
+                clicked_t = t_i
+        tx = tx + tw + 2
+        t_i = t_i + 1
+
+    if close_t != -1 and num_tabs > 1:
+        close_tab(close_t)
+    elif clicked_t != -1:
+        switch_tab(clicked_t)
+    elif num_tabs < MAX_TABS and mx >= tx and mx <= tx + 12:
+        create_new_tab()
+
+
+def handle_mouse_click():
+    global need_redraw, sidebar_sel, sidebar_scroll, focus_panel
+    mx = ide_mx
+    my = ide_my
+
+    if my < 16:
+        handle_toolbar_click(mx)
+    elif my >= 188 and mx >= 295:
+        toggle_kb_layout()
+    elif mx >= 2 and mx <= 73 and my >= 18 and my <= 29:
+        if cwd_is_root() == 0:
+            fs_chdir("..")
+            sidebar_sel = 0
+            sidebar_scroll = 0
+            refresh_files()
+            need_redraw = 1
+    elif mx >= 2 and mx <= 73 and my >= 31 and my <= 152:
+        focus_panel = 0
+        clicked_r = (my - 31) // 9
+        target_idx = sidebar_scroll + clicked_r
+        if clicked_r >= 0 and clicked_r < SIDEBAR_VIS and target_idx < num_sidebar:
+            sidebar_sel = target_idx
+            activate_sidebar_item(target_idx)
+        need_redraw = 1
+    elif mx >= 75 and mx <= 318 and my >= 18 and my <= 30:
+        handle_tab_bar_click(mx)
+    elif mx >= 75 and mx <= 318 and my >= 31 and my <= 152:
+        focus_panel = 1
+        clicked_r = (my - 32) // 9
+        if clicked_r < 0:
+            clicked_r = 0
+        if clicked_r >= VIS_ROWS:
+            clicked_r = VIS_ROWS - 1
+        clicked_c = 0
+        if mx >= 101:
+            clicked_c = buf_scroll_x + ((mx - 101) // 8)
+        gb_goto_line_col(buf_scroll_y + clicked_r, clicked_c)
+        gb_scroll_ensure_visible(VIS_ROWS, VIS_COLS)
+        need_redraw = 1
+
+
+def handle_keyboard(k: int):
+    global ide_running, focus_panel, autorun
+    global sidebar_sel, sidebar_scroll, need_redraw
+    ka = k & 0xFF
+    if key_is_f12(k) == 1:
+        toggle_kb_layout()
+        return
+
+    if k == keyb.ESC or k == keyb.F10 or ka == 27 or ka == 17:
+        if confirm_unsaved() == 1:
+            ide_running = 0
+        return
+
+    if k == keyb.F1 or k == 158:
+        mouse.erase(ide_old_mx, ide_old_my)
+        ConfirmBox(
+            "LamaOS Studio v5.0",
+            fmt_cat_offs(mem.addr("MCB KB:"), num_off(gb_cap_kb()), mem.addr(" F5:Bld F12:RU")),
+            "OK",
+            "Close"
+        )
+        sync_mouse_after_modal()
+        return
+
+    if k == keyb.F2 or k == 159 or k == keyb.CTRL_S or ka == 19:
+        save_active_file()
+    elif k == keyb.F4:
+        action_save_as()
+    elif ka == 15:
+        action_open_dialog()
+    elif ka == 14:
+        create_new_tab()
+    elif ka == 6:
+        action_find()
+    elif k == keyb.F3 or ka == 7:
+        action_find_next()
+    elif k == keyb.F5 or k == 162:
+        build_current()
+    elif k == keyb.F6 or k == 163:
+        run_current()
+    elif k == keyb.F7:
+        focus_panel = 1 - focus_panel
+        need_redraw = 1
+    elif k == keyb.F8:
+        autorun = 1 - autorun
+        if autorun == 1:
+            set_status_off(mem.addr("Auto-Run F5: ON"))
+        else:
+            set_status_off(mem.addr("Auto-Run F5: OFF"))
+        need_redraw = 1
+    elif focus_panel == 0:
+        if k == keyb.UP and sidebar_sel > 0:
+            sidebar_sel = sidebar_sel - 1
+            if sidebar_sel < sidebar_scroll:
+                sidebar_scroll = sidebar_sel
+            need_redraw = 1
+        elif k == keyb.DOWN and sidebar_sel + 1 < num_sidebar:
+            sidebar_sel = sidebar_sel + 1
+            if sidebar_sel >= sidebar_scroll + SIDEBAR_VIS:
+                sidebar_scroll = (sidebar_sel - SIDEBAR_VIS) + 1
+            need_redraw = 1
+        elif (k == keyb.ENTER or ka == 13) and num_sidebar > 0:
+            activate_sidebar_item(sidebar_sel)
+        elif k == keyb.BACKSPACE or ka == 8:
+            if cwd_is_root() == 0:
+                fs_chdir("..")
+                sidebar_sel = 0
+                sidebar_scroll = 0
+                refresh_files()
+                need_redraw = 1
+        elif k == keyb.TAB or ka == 9:
+            focus_panel = 1
+            need_redraw = 1
+    else:
+        moved = 1
+        if k == keyb.UP:
+            gb_move_up()
+        elif k == keyb.DOWN:
+            gb_move_down()
+        elif k == keyb.LEFT:
+            gb_move_left()
+        elif k == keyb.RIGHT:
+            gb_move_right()
+        elif k == keyb.HOME:
+            gb_move_home()
+        elif k == keyb.END:
+            gb_move_end()
+        elif k == keyb.PAGE_UP or k == 160:
+            target_y = 0
+            if buf_cy > VIS_ROWS - 1:
+                target_y = buf_cy - (VIS_ROWS - 1)
+            gb_goto_line_col(target_y, buf_cx)
+        elif k == keyb.PAGE_DOWN or k == 161:
+            target_y = buf_cy + (VIS_ROWS - 1)
+            if target_y >= buf_num_lines:
+                target_y = buf_num_lines - 1
+            gb_goto_line_col(target_y, buf_cx)
+        elif k == keyb.BACKSPACE or ka == 8:
+            moved = gb_backspace(tab_size)
+        elif k == keyb.DELETE:
+            moved = gb_delete_forward()
+        elif k == keyb.ENTER or ka == 13:
+            moved = gb_insert_newline(tab_size)
+        elif k == keyb.TAB or ka == 9:
+            sp = 0
+            while sp < tab_size:
+                gb_insert_char(32)
+                sp = sp + 1
+        elif ka == 3:
+            gb_copy_line()
+            need_redraw = 1
+            moved = 0
+        elif ka == 24 or ka == 4:
+            moved = gb_cut_line()
+        elif ka == 22:
+            moved = gb_paste()
+        else:
+            ka = key_translate_cp866(k)
+            if (ka >= 32 and ka <= 126) or (ka >= 128 and ka <= 254):
+                moved = gb_insert_char(ka)
+            else:
+                moved = 0
+        if moved != 0:
+            gb_scroll_ensure_visible(VIS_ROWS, VIS_COLS)
+            need_redraw = 1
+
+
+def main():
+    global buf_scroll_y, sidebar_scroll, need_redraw, last_kb_lang
+    global ide_mx, ide_my, ide_old_mx, ide_old_my, ide_old_click
+    if gb_init() == 0:
+        return
+
+    ds_s = cpu.ds()
+    mem.copy_str(ds_s, orig_cwd_buf, ds_s, mem.addr(fs_getcwd()), 76)
+
+    alen = copy_trim_upper(arg_tmp_buf, mem.addr(sys_get_arg()), 72)
+    if alen > 0:
+        qualify_into_join(arg_tmp_buf)
+        if extract_parent_into_dir(join_tmp_buf) > 0:
+            fs_chdir(mem.read_str(ds_s, dir_tmp_buf, 76))
+    else:
+        if fs_exists("MAIN.TNS") == 1:
+            qualify_into_join(mem.addr("MAIN.TNS"))
+        else:
+            qualify_into_join(mem.addr("MAIN.ASM"))
+
+    set_open_file_off(0, join_tmp_buf)
+    reset_tab_state(0)
+    refresh_files()
+    gb_load_from_off(join_tmp_buf)
+
+    set_diag_off(0, mem.addr("[IDE] LamaOS Studio v5.0 Ready"), color.LIGHT_CYAN)
+    set_diag_offs(1, mem.addr("[MCB] Far Gap-Buffer KB: "), num_off(gb_cap_kb()), color.LIGHT_GREEN)
+    set_diag_off(2, mem.addr("F5:Build F6:Run ^S:Save F12:EN/RU"), color.WHITE)
+
+    last_kb_lang = key_poll_layout()
+    vga.init(0x13)
+    vga.use_buffer()
+    sync_mouse_after_modal()
+
+    while ide_running == 1:
+        cur_lang = key_poll_layout()
+        if cur_lang != last_kb_lang:
+            last_kb_lang = cur_lang
+            if cur_lang == 1:
+                set_status_off(mem.addr("Layout: RU (CP866)"))
+            else:
+                set_status_off(mem.addr("Layout: EN (ASCII)"))
+            need_redraw = 1
+
+        ide_old_mx = ide_mx
+        ide_old_my = ide_my
+        mouse.update()
+        ide_mx = mouse.x()
+        ide_my = mouse.y()
+        click = mouse.click()
+        wheel = mouse.scroll()
+
+        if wheel != 0:
+            if ide_mx < 74:
+                if wheel < 0 and sidebar_scroll > 0:
+                    sidebar_scroll = sidebar_scroll - 1
+                    need_redraw = 1
+                elif wheel > 0 and sidebar_scroll + SIDEBAR_VIS < num_sidebar:
+                    sidebar_scroll = sidebar_scroll + 1
+                    need_redraw = 1
+            else:
+                if wheel < 0 and buf_scroll_y > 0:
+                    buf_scroll_y = buf_scroll_y - 2
+                    if buf_scroll_y < 0:
+                        buf_scroll_y = 0
+                    need_redraw = 1
+                elif wheel > 0 and buf_scroll_y + 1 < buf_num_lines:
+                    buf_scroll_y = buf_scroll_y + 2
+                    if buf_scroll_y >= buf_num_lines:
+                        buf_scroll_y = buf_num_lines - 1
+                    need_redraw = 1
+
+        if click == 1 and ide_old_click == 0:
+            handle_mouse_click()
+        ide_old_click = click
+
+        k = keyb.check_key()
+        if k != 0:
+            handle_keyboard(k)
+
+        if need_redraw == 1:
+            render_ui()
+            need_redraw = 0
+        elif ide_mx != ide_old_mx or ide_my != ide_old_my:
+            mouse.erase(ide_old_mx, ide_old_my)
+            mouse.draw(ide_mx, ide_my)
+            vga.flip()
+
+        cpu.idle()
+
+    if mem.read8(ds_s, orig_cwd_buf) != 0:
+        fs_chdir(mem.read_str(ds_s, orig_cwd_buf, 76))
+    mouse.shutdown()
+    gb_free()
+    vga.reset()
+    color.reset()
+    color.set(color.WHITE)
+    os.clear()
+
+
+main()

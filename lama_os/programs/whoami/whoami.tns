@@ -1,0 +1,70 @@
+# ==============================================================================
+# LamaOS v5.0 - User Identity, Process & Privilege Inspector (whoami.tns)
+# ==============================================================================
+import color
+import cpu
+import mem
+from api.sys_api import env_get, sys_get_cwd, sys_get_arg, sys_proc_enum, sys_uptime_sec
+
+def hex4(val: int) -> str:
+    digits = "0123456789ABCDEF"
+    d3 = digits[cpu.shr(val, 12) & 0x0F]
+    d2 = digits[cpu.shr(val, 8) & 0x0F]
+    d1 = digits[cpu.shr(val, 4) & 0x0F]
+    d0 = digits[val & 0x0F]
+    return d3 + d2 + d1 + d0
+
+def main():
+    color.set(color.WHITE)
+    mem.write8(0x0000, 0x04F0, 0x0F)
+    mem.write8(0x0000, 0x04F1, 1)
+    arg = sys_get_arg().strip()
+    user = env_get("USER")
+    if len(user) == 0:
+        user = "root"
+
+    host = env_get("HOSTNAME")
+    if len(host) == 0:
+        host = env_get("HOST")
+    if len(host) == 0:
+        host = "lama-pc"
+
+    if arg == "-s" or arg == "--short":
+        print(f"{user}@{host}")
+        return
+
+    cwd = sys_get_cwd()
+    active_pid = mem.read16(0x0800, 0x001A)
+    pbuf = mem.buffer(32)
+
+    proc_name = "WHOAMI.BIN"
+    ppid = 0
+    cseg = cpu.cs()
+    sz_kb = 0
+    slot = 0
+    while slot < 8:
+        st = sys_proc_enum(slot, pbuf)
+        if st != 0:
+            p = mem.read16(cpu.ds(), pbuf)
+            if p == active_pid or st == 1:
+                active_pid = p
+                ppid = mem.read16(cpu.ds(), pbuf + 4)
+                cseg = mem.read16(cpu.ds(), pbuf + 6)
+                sz_kb = cpu.shr(mem.read16(cpu.ds(), pbuf + 8), 6)
+                nm = mem.read_str(cpu.ds(), pbuf + 20, 12)
+                if len(nm) > 0:
+                    proc_name = nm
+                if st == 1:
+                    break
+        slot = slot + 1
+
+    up_s = sys_uptime_sec()
+    print(f"{color.LIGHT_CYAN}=== LamaOS v5.0 Session Identity ==={color.WHITE}")
+    print(f"  User      : {color.YELLOW}{user}{color.WHITE}@{color.LIGHT_GREEN}{host}{color.WHITE}")
+    print(f"  Process   : {proc_name} (PID {active_pid}, Parent PID {ppid})")
+    print(f"  Segments  : CS=0x{hex4(cseg)} DS=0x{hex4(cpu.ds())} ({sz_kb} KB MCB)")
+    print(f"  Privilege : Ring 0 (x86 16-bit Real Mode)")
+    print(f"  Work Dir  : {color.LIGHT_CYAN}{cwd}{color.WHITE}")
+    print(f"  Uptime    : {up_s}s")
+
+main()

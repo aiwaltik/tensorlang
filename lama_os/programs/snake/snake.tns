@@ -1,0 +1,434 @@
+# ==============================================================================
+# LamaOS v5.0 - LamaSnake (Ring-Buffer Engine, 18.2 Hz PIT Paced, HiScore Save)
+# ==============================================================================
+import vga
+import keyb
+import cpu
+import mem
+import irq
+from api.sys_api import kticks
+
+GRID_W = 26
+GRID_H = 18
+GRID_CELLS = 468
+CELL_PX = 8
+ARENA_X = 10
+ARENA_Y = 26
+RING_MASK = 511
+
+# Zero-disk-size .bss buffers
+ring_x = mem.buffer(512)
+ring_y = mem.buffer(512)
+occ_buf = mem.buffer(468)
+q_dx = mem.buffer(2)
+q_dy = mem.buffer(2)
+hi_buf = mem.buffer(4)
+
+HI_PATH = "/HOME/SNAKE.HI"
+
+ring_head = 0
+ring_tail = 0
+snake_len = 4
+dir_x = 1
+dir_y = 0
+q_count = 0
+
+food_x = 18
+food_y = 9
+bonus_x = -1
+bonus_y = -1
+bonus_ticks = 0
+
+score = 0
+high_score = 0
+speed_lvl = 1
+paused = 0
+game_over = 0
+rng_seed = 0x2B91
+
+
+def beep(freq: int, dur: int):
+    irq.syscall(27, freq, dur, 0)
+
+
+def silence_speaker():
+    cpu.outb(0x61, cpu.inb(0x61) & 0xFC)
+
+
+def gtext(x: int, y: int, s: str, c: int):
+    vga.draw_text(x, y, s, c)
+
+
+def draw_bevel(x: int, y: int, w: int, h: int, bg: int, sunken: int):
+    hi = 15
+    lo = 8
+    if sunken == 1:
+        hi = 8
+        lo = 15
+    vga.fill_rect(x, y, w, h, bg)
+    vga.hline(x, y, w, hi)
+    vga.vline(x, y, h, hi)
+    vga.hline(x, y + h - 1, w, lo)
+    vga.vline(x + w - 1, y, h, lo)
+
+
+def next_rand(mod_v: int) -> int:
+    global rng_seed
+    rng_seed = (rng_seed * 25173 + 13849 + kticks()) & 0x7FFF
+    return rng_seed % mod_v
+
+
+def load_high_score():
+    global high_score
+    if irq.syscall(10, mem.addr(HI_PATH), 0, 0) == 1:
+        n = irq.syscall(12, mem.addr(HI_PATH), hi_buf, 2)
+        if n >= 2 and n <= 4:
+            v = mem.read16(cpu.ds(), hi_buf)
+            if v > 0 and v < 30000:
+                high_score = v
+
+
+def save_high_score():
+    mem.write16(cpu.ds(), hi_buf, high_score)
+    irq.syscall(13, mem.addr(HI_PATH), hi_buf, 2)
+
+
+def ring_set(slot: int, x: int, y: int):
+    ds = cpu.ds()
+    mem.write8(ds, ring_x + slot, x)
+    mem.write8(ds, ring_y + slot, y)
+    mem.write8(ds, occ_buf + y * GRID_W + x, 1)
+
+
+def spawn_food():
+    global food_x, food_y
+    ds = cpu.ds()
+    start = next_rand(GRID_CELLS)
+    i = 0
+    while i < GRID_CELLS:
+        idx = (start + i) % GRID_CELLS
+        if mem.read8(ds, occ_buf + idx) == 0:
+            fx = idx % GRID_W
+            fy = idx // GRID_W
+            if fx != bonus_x or fy != bonus_y:
+                food_x = fx
+                food_y = fy
+                return
+        i = i + 1
+
+
+def spawn_bonus():
+    global bonus_x, bonus_y, bonus_ticks
+    ds = cpu.ds()
+    start = next_rand(GRID_CELLS)
+    i = 0
+    while i < 64:
+        idx = (start + i) % GRID_CELLS
+        if mem.read8(ds, occ_buf + idx) == 0:
+            bx = idx % GRID_W
+            by = idx // GRID_W
+            if bx != food_x or by != food_y:
+                bonus_x = bx
+                bonus_y = by
+                bonus_ticks = 90
+                return
+        i = i + 1
+
+
+def reset_game():
+    global ring_head, ring_tail, snake_len, dir_x, dir_y, q_count
+    global bonus_x, bonus_y, bonus_ticks, score, speed_lvl, paused, game_over
+    mem.fill(cpu.ds(), occ_buf, 0, GRID_CELLS)
+    ring_tail = 0
+    ring_head = 3
+    snake_len = 4
+    ring_set(0, 7, 9)
+    ring_set(1, 8, 9)
+    ring_set(2, 9, 9)
+    ring_set(3, 10, 9)
+    dir_x = 1
+    dir_y = 0
+    q_count = 0
+    score = 0
+    speed_lvl = 1
+    paused = 0
+    game_over = 0
+    bonus_x = -1
+    bonus_y = -1
+    bonus_ticks = 0
+    spawn_food()
+
+
+def queue_turn(ndx: int, ndy: int):
+    global q_count
+    ds = cpu.ds()
+    if q_count >= 2:
+        return
+    ref_dx = dir_x
+    ref_dy = dir_y
+    if q_count == 1:
+        ref_dx = mem.read8(ds, q_dx) - 2
+        ref_dy = mem.read8(ds, q_dy) - 2
+    # Prevent 180-degree reversal and duplicate same-direction pushes
+    if (ndx == -ref_dx and ndy == -ref_dy) or (ndx == ref_dx and ndy == ref_dy):
+        return
+    mem.write8(ds, q_dx + q_count, ndx + 2)
+    mem.write8(ds, q_dy + q_count, ndy + 2)
+    q_count = q_count + 1
+
+
+def step_period_ticks() -> int:
+    if speed_lvl >= 4:
+        return 1
+    if speed_lvl == 3:
+        return 2
+    if speed_lvl == 2:
+        return 3
+    return 4
+
+
+def update_speed():
+    global speed_lvl
+    if score >= 160:
+        speed_lvl = 4
+    elif score >= 90:
+        speed_lvl = 3
+    elif score >= 40:
+        speed_lvl = 2
+    else:
+        speed_lvl = 1
+
+
+def step_snake():
+    global ring_head, ring_tail, snake_len, dir_x, dir_y, q_count
+    global bonus_x, bonus_y, bonus_ticks, score, high_score, game_over
+
+    if paused == 1 or game_over == 1:
+        return
+
+    ds = cpu.ds()
+    if q_count > 0:
+        dir_x = mem.read8(ds, q_dx) - 2
+        dir_y = mem.read8(ds, q_dy) - 2
+        if q_count == 2:
+            mem.write8(ds, q_dx, mem.read8(ds, q_dx + 1))
+            mem.write8(ds, q_dy, mem.read8(ds, q_dy + 1))
+        q_count = q_count - 1
+
+    hx = mem.read8(ds, ring_x + ring_head) + dir_x
+    hy = mem.read8(ds, ring_y + ring_head) + dir_y
+
+    if hx < 0 or hx >= GRID_W or hy < 0 or hy >= GRID_H:
+        game_over = 1
+        beep(220, 2)
+        if score >= high_score and score > 0:
+            save_high_score()
+        return
+
+    grow = 0
+    if hx == food_x and hy == food_y:
+        grow = 1
+    elif bonus_ticks > 0 and hx == bonus_x and hy == bonus_y:
+        grow = 2
+
+    if grow == 0:
+        tx = mem.read8(ds, ring_x + ring_tail)
+        ty = mem.read8(ds, ring_y + ring_tail)
+        mem.write8(ds, occ_buf + ty * GRID_W + tx, 0)
+        ring_tail = (ring_tail + 1) & RING_MASK
+
+    if mem.read8(ds, occ_buf + hy * GRID_W + hx) != 0:
+        game_over = 1
+        beep(220, 2)
+        if score >= high_score and score > 0:
+            save_high_score()
+        return
+
+    ring_head = (ring_head + 1) & RING_MASK
+    ring_set(ring_head, hx, hy)
+    if grow > 0 and snake_len < GRID_CELLS - 1:
+        snake_len = snake_len + 1
+
+    if grow == 1:
+        score = score + 10
+        update_speed()
+        if score > high_score:
+            high_score = score
+        beep(660, 1)
+        spawn_food()
+        if bonus_ticks == 0 and (score % 50) == 0:
+            spawn_bonus()
+    elif grow == 2:
+        score = score + 25
+        bonus_ticks = 0
+        bonus_x = -1
+        bonus_y = -1
+        update_speed()
+        if score > high_score:
+            high_score = score
+        beep(880, 1)
+
+    if bonus_ticks > 0:
+        bonus_ticks = bonus_ticks - 1
+        if bonus_ticks == 0:
+            bonus_x = -1
+            bonus_y = -1
+
+
+def render_frame():
+    ds = cpu.ds()
+    vga.fill_rect(0, 0, 320, 200, 3)
+    draw_bevel(4, 4, 312, 192, 7, 0)
+    vga.fill_rect(6, 6, 308, 13, 1)
+    gtext(10, 9, "LamaSnake v5.0 - Ring-Buffer Arcade", 15)
+
+    # Arena box (208x144 inner + 2px border)
+    draw_bevel(ARENA_X - 2, ARENA_Y - 2, GRID_W * CELL_PX + 4, GRID_H * CELL_PX + 4, 0, 1)
+    vga.rect(ARENA_X - 1, ARENA_Y - 1, GRID_W * CELL_PX + 2, GRID_H * CELL_PX + 2, 8)
+
+    # Subtle grid dots
+    gy = 0
+    while gy < GRID_H:
+        gx = 0
+        while gx < GRID_W:
+            if ((gx + gy) & 1) == 0:
+                vga.pixel(ARENA_X + gx * 8 + 3, ARENA_Y + gy * 8 + 3, 8)
+            gx = gx + 1
+        gy = gy + 1
+
+    # Red apple
+    ax = ARENA_X + food_x * 8
+    ay = ARENA_Y + food_y * 8
+    vga.fill_rect(ax + 1, ay + 2, 6, 5, 12)
+    vga.fill_rect(ax + 2, ay + 1, 4, 6, 12)
+    vga.fill_rect(ax + 3, ay, 2, 2, 10)
+
+    # Bonus golden fruit
+    if bonus_ticks > 0 and bonus_x >= 0:
+        bx = ARENA_X + bonus_x * 8
+        by = ARENA_Y + bonus_y * 8
+        vga.fill_rect(bx + 1, by + 1, 6, 6, 14)
+        vga.rect(bx + 1, by + 1, 6, 6, 15)
+
+    # Draw snake segments from tail to head via ring buffer
+    idx = ring_tail
+    cnt = 0
+    while cnt < snake_len:
+        sx = ARENA_X + mem.read8(ds, ring_x + idx) * 8
+        sy = ARENA_Y + mem.read8(ds, ring_y + idx) * 8
+        if idx == ring_head:
+            vga.fill_rect(sx, sy, 8, 8, 10)
+            vga.rect(sx, sy, 8, 8, 15)
+            vga.fill_rect(sx + 2, sy + 2, 2, 2, 0)
+        else:
+            vga.fill_rect(sx + 1, sy + 1, 6, 6, 2)
+            vga.pixel(sx + 2, sy + 2, 10)
+        idx = (idx + 1) & RING_MASK
+        cnt = cnt + 1
+
+    # Sidebar stats panel (x=224..309, inner x=225..308)
+    draw_bevel(224, 24, 86, 148, 15, 1)
+    gtext(230, 30, "SCORE", 8)
+    vga.fill_rect(228, 39, 78, 11, 15)
+    gtext(230, 40, str(score), 1)
+    gtext(230, 56, "HIGH", 8)
+    vga.fill_rect(228, 65, 78, 11, 15)
+    gtext(230, 66, str(high_score), 4)
+    gtext(230, 82, "LENGTH", 8)
+    vga.fill_rect(228, 91, 78, 11, 15)
+    gtext(230, 92, str(snake_len), 2)
+    gtext(230, 108, "SPEED", 8)
+    vga.fill_rect(228, 117, 78, 11, 15)
+    gtext(230, 118, "Lv." + str(speed_lvl), 5)
+
+    gtext(230, 138, "P: Pause", 8)
+    gtext(230, 148, "R: Reset", 8)
+    gtext(230, 158, "ESC:Quit", 8)
+
+    # Footer bar (x=8..309, inner x=9..308)
+    draw_bevel(8, 175, 302, 15, 15, 1)
+    vga.fill_rect(10, 177, 298, 11, 15)
+    if game_over == 1:
+        gtext(14, 179, "CRASHED! [R] or [SPC] Play Again", 4)
+        draw_bevel(46, 76, 136, 40, 7, 0)
+        vga.fill_rect(48, 78, 132, 13, 4)
+        gtext(74, 81, "GAME OVER!", 15)
+        gtext(54, 99, "Press [R] Retry", 0)
+    elif paused == 1:
+        gtext(14, 179, "PAUSED - Press [P] to Resume", 1)
+        draw_bevel(64, 82, 100, 28, 7, 0)
+        vga.fill_rect(66, 84, 96, 12, 1)
+        gtext(90, 86, "PAUSED", 15)
+        gtext(82, 99, "[P] Play", 0)
+    else:
+        gtext(14, 179, "WASD/Arrows:Move | Red:+10 Gold:+25", 0)
+
+    vga.vsync()
+    vga.flip()
+
+
+def main():
+    global paused, rng_seed
+
+    rng_seed = (kticks() ^ 0x4E71) & 0x7FFF
+    load_high_score()
+    vga.init(0x13)
+    vga.use_buffer()
+    reset_game()
+    render_frame()
+
+    last_tick = kticks()
+    tick_acc = 0
+    need_redraw = 0
+    running = 1
+
+    while running == 1:
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            sc = (k >> 8) & 0xFF
+            if ka == 27 or sc == 1:
+                running = 0
+            elif ka == 112 or ka == 80:
+                if game_over == 0:
+                    paused = 1 - paused
+                    beep(600, 1)
+                    need_redraw = 1
+            elif ka == 114 or ka == 82 or ka == 110 or ka == 78 or (ka == 32 and game_over == 1):
+                reset_game()
+                tick_acc = 0
+                beep(523, 1)
+                need_redraw = 1
+            elif sc == 72 or ka == 119 or ka == 87:
+                queue_turn(0, -1)
+            elif sc == 80 or ka == 115 or ka == 83:
+                queue_turn(0, 1)
+            elif sc == 75 or ka == 97 or ka == 65:
+                queue_turn(-1, 0)
+            elif sc == 77 or ka == 100 or ka == 68:
+                queue_turn(1, 0)
+
+        now_tick = kticks()
+        if now_tick != last_tick:
+            last_tick = now_tick
+            if running == 1 and paused == 0 and game_over == 0:
+                tick_acc = tick_acc + 1
+                if tick_acc >= step_period_ticks():
+                    tick_acc = 0
+                    step_snake()
+                    need_redraw = 1
+
+        if running == 1:
+            if need_redraw == 1:
+                render_frame()
+                need_redraw = 0
+            else:
+                cpu.idle()
+
+    if score >= high_score and score > 0:
+        save_high_score()
+    silence_speaker()
+    vga.reset()
+
+
+main()

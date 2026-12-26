@@ -1,0 +1,508 @@
+# ==============================================================================
+# LamaOS Kernel v5.0 - 16-Slot Streaming VFS File Descriptor Engine (vfs_fd.tns)
+# Table at KDATA_SEG:KOFF_VFS_FDT (0x0800:0x2A00..0x2DFF, 16 slots * 64 bytes):
+#   +0 : in_use (u16)          +14: cur_cluster_idx (u16)
+#   +2 : mode (u16, 0..3)      +16: pos_lo (u16)
+#   +4 : owner_pid (u16)       +18: pos_hi (u16)
+#   +6 : dir_lba (u16)         +20: size_lo (u16)
+#   +8 : dir_entry_off (u16)   +22: size_hi (u16)
+#   +10: first_cluster (u16)   +24: dirty (u16)
+#   +12: cur_cluster (u16)     +26: parent_cl (u16)
+# Modes: 0=READ, 1=WRITE/TRUNC, 2=APPEND, 3=RDWR
+# Seek : 0=SEEK_SET, 1=SEEK_CUR, 2=SEEK_END
+# ==============================================================================
+
+import cpu
+import mem
+import drivers
+from .fat12_bpb import *
+from .fat12_dir import *
+from .vfs_path import *
+
+VFS_MAX_FDS = 16
+VFS_FD_SIZE = 64
+
+VFS_MODE_READ = 0
+VFS_MODE_WRITE = 1
+VFS_MODE_APPEND = 2
+VFS_MODE_RDWR = 3
+
+VFS_SEEK_SET = 0
+VFS_SEEK_CUR = 1
+VFS_SEEK_END = 2
+
+def _u32_lt(a_lo, a_hi, b_lo, b_hi):
+    if cpu.ult(a_hi, b_hi):
+        return 1
+    if a_hi != b_hi:
+        return 0
+    return cpu.ult(a_lo, b_lo)
+
+def _u32_clusters(sz_lo, sz_hi):
+    if sz_lo == 0 and sz_hi == 0:
+        return 0
+    m_lo = (sz_lo - 1) & 0xFFFF
+    m_hi = sz_hi
+    if sz_lo == 0:
+        m_hi = m_hi - 1
+    return (cpu.shr(m_lo, 9) | cpu.shl(m_hi, 7)) + 1
+
+def vfs_init():
+    mem.fill(KDATA_SEG, KOFF_VFS_FDT, 0, VFS_MAX_FDS * VFS_FD_SIZE)
+    return 0
+
+def _vfs_alloc_slot():
+    fd = 0
+    while fd < VFS_MAX_FDS:
+        base = KOFF_VFS_FDT + fd * VFS_FD_SIZE
+        if mem.read16(KDATA_SEG, base) == 0:
+            return fd
+        fd = fd + 1
+    return 0xFFFF
+
+def vfs_is_entry_open(dir_lba, rel_off):
+    fd = 0
+    while fd < VFS_MAX_FDS:
+        base = KOFF_VFS_FDT + fd * VFS_FD_SIZE
+        if mem.read16(KDATA_SEG, base) == 1:
+            if mem.read16(KDATA_SEG, base + 6) == dir_lba and mem.read16(KDATA_SEG, base + 8) == rel_off:
+                return 1
+        fd = fd + 1
+    return 0
+
+def vfs_invalidate_entry(dir_lba, rel_off):
+    fd = 0
+    while fd < VFS_MAX_FDS:
+        base = KOFF_VFS_FDT + fd * VFS_FD_SIZE
+        if mem.read16(KDATA_SEG, base) == 1:
+            if mem.read16(KDATA_SEG, base + 6) == dir_lba and mem.read16(KDATA_SEG, base + 8) == rel_off:
+                mem.fill(KDATA_SEG, base, 0, VFS_FD_SIZE)
+        fd = fd + 1
+
+def vfs_open(path_seg, path_off, mode, owner_pid):
+    if cpu.ugt(mode, 3):
+        return 0xFFFF
+    fd = _vfs_alloc_slot()
+    if fd == 0xFFFF:
+        return 0xFFFF
+
+    first_cl = 0
+    sz_lo = 0
+    sz_hi = 0
+    pos_lo = 0
+    pos_hi = 0
+    dir_lba = 0
+    rel_off = 0
+    parent_cl = 0
+    dirty = 0
+
+    if mode == VFS_MODE_READ:
+        if vfs_resolve_entry(path_seg, path_off) != 0:
+            return 0xFFFF
+        if (mem.read16(KDATA_SEG, SCR_FOUND_ATTR) & 0x10) != 0:
+            return 0xFFFF
+        dir_lba = mem.read16(KDATA_SEG, SCR_FOUND_LBA)
+        if dir_lba < ROOT_LBA:
+            return 0xFFFF
+        rel_off = mem.read16(KDATA_SEG, SCR_FOUND_EOFF) - KOFF_DMA_DIR
+        first_cl = mem.read16(KDATA_SEG, SCR_FOUND_CLUSTER)
+        sz_lo = mem.read16(KDATA_SEG, SCR_FOUND_SIZE_LO)
+        sz_hi = mem.read16(KDATA_SEG, SCR_FOUND_SIZE_HI)
+    else:
+        parent_cl = vfs_resolve_parent(path_seg, path_off, KDATA_SEG, SCR_LEAF_BUF)
+        if parent_cl == 0xFFFF:
+            return 0xFFFF
+        fat12_ensure_loaded()
+        pos = dir_find_in(parent_cl, KDATA_SEG, SCR_LEAF_BUF)
+        if pos != 0xFFFF:
+            if (mem.read16(KDATA_SEG, SCR_FOUND_ATTR) & 0x10) != 0:
+                return 0xFFFF
+            dir_lba = mem.read16(KDATA_SEG, SCR_FOUND_LBA)
+            rel_off = mem.read16(KDATA_SEG, SCR_FOUND_EOFF) - KOFF_DMA_DIR
+            if mode == VFS_MODE_WRITE:
+                if vfs_is_entry_open(dir_lba, rel_off) == 1:
+                    return 0xFFFF
+                old_cl = mem.read16(KDATA_SEG, SCR_FOUND_CLUSTER)
+                if dir_upsert_in(parent_cl, KDATA_SEG, SCR_LEAF_BUF, 0, 0, 0, 0x20) != 0:
+                    return 0xFFFF
+                if old_cl >= FAT12_MIN_CL:
+                    fat12_free_chain(old_cl)
+                    fat12_flush_fat()
+                first_cl = 0
+                sz_lo = 0
+                sz_hi = 0
+                dirty = 1
+            else:
+                first_cl = mem.read16(KDATA_SEG, SCR_FOUND_CLUSTER)
+                sz_lo = mem.read16(KDATA_SEG, SCR_FOUND_SIZE_LO)
+                sz_hi = mem.read16(KDATA_SEG, SCR_FOUND_SIZE_HI)
+                if mode == VFS_MODE_APPEND:
+                    pos_lo = sz_lo
+                    pos_hi = sz_hi
+        else:
+            if dir_upsert_in(parent_cl, KDATA_SEG, SCR_LEAF_BUF, 0, 0, 0, 0x20) != 0:
+                return 0xFFFF
+            dir_lba = mem.read16(KDATA_SEG, SCR_FOUND_LBA)
+            rel_off = mem.read16(KDATA_SEG, SCR_FOUND_EOFF) - KOFF_DMA_DIR
+            first_cl = 0
+            sz_lo = 0
+            sz_hi = 0
+            dirty = 1
+
+    base = KOFF_VFS_FDT + fd * VFS_FD_SIZE
+    mem.fill(KDATA_SEG, base, 0, VFS_FD_SIZE)
+    mem.write16(KDATA_SEG, base, 1)
+    mem.write16(KDATA_SEG, base + 2, mode)
+    mem.write16(KDATA_SEG, base + 4, owner_pid)
+    mem.write16(KDATA_SEG, base + 6, dir_lba)
+    mem.write16(KDATA_SEG, base + 8, rel_off)
+    mem.write16(KDATA_SEG, base + 10, first_cl)
+    mem.write16(KDATA_SEG, base + 12, first_cl)
+    mem.write16(KDATA_SEG, base + 14, 0)
+    mem.write16(KDATA_SEG, base + 16, pos_lo)
+    mem.write16(KDATA_SEG, base + 18, pos_hi)
+    mem.write16(KDATA_SEG, base + 20, sz_lo)
+    mem.write16(KDATA_SEG, base + 22, sz_hi)
+    mem.write16(KDATA_SEG, base + 24, dirty)
+    mem.write16(KDATA_SEG, base + 26, parent_cl)
+    return fd
+
+def _vfs_get_cluster_for_read(base, target_idx):
+    first_cl = mem.read16(KDATA_SEG, base + 10)
+    if first_cl < FAT12_MIN_CL or first_cl > FAT12_MAX_CL:
+        return 0
+    cl = mem.read16(KDATA_SEG, base + 12)
+    idx = mem.read16(KDATA_SEG, base + 14)
+    if cl < FAT12_MIN_CL or cl > FAT12_MAX_CL or cpu.ugt(idx, target_idx):
+        cl = first_cl
+        idx = 0
+    guard = 0
+    while cpu.ult(idx, target_idx) and guard < 2880:
+        nxt = fat12_get_next(cl)
+        if nxt < FAT12_MIN_CL or nxt > FAT12_MAX_CL:
+            return 0
+        cl = nxt
+        idx = idx + 1
+        guard = guard + 1
+    mem.write16(KDATA_SEG, base + 12, cl)
+    mem.write16(KDATA_SEG, base + 14, idx)
+    return cl
+
+def _vfs_ensure_cluster_for_write(base, target_idx):
+    first_cl = mem.read16(KDATA_SEG, base + 10)
+    if first_cl < FAT12_MIN_CL or first_cl > FAT12_MAX_CL:
+        new_cl = fat12_alloc_cluster()
+        if new_cl == 0xFFFF:
+            return 0
+        mem.fill(KDATA_SEG, KOFF_DMA_SEC0, 0, 512)
+        if drivers.disk_write_lba(DATA_LBA + (new_cl - 2), 1, KDATA_SEG, KOFF_DMA_SEC0) != 0:
+            fat12_set_next(new_cl, 0)
+            return 0
+        first_cl = new_cl
+        mem.write16(KDATA_SEG, base + 10, first_cl)
+        mem.write16(KDATA_SEG, base + 12, first_cl)
+        mem.write16(KDATA_SEG, base + 14, 0)
+        mem.write16(KDATA_SEG, base + 24, 1)
+
+    cl = mem.read16(KDATA_SEG, base + 12)
+    idx = mem.read16(KDATA_SEG, base + 14)
+    if cl < FAT12_MIN_CL or cl > FAT12_MAX_CL or cpu.ugt(idx, target_idx):
+        cl = first_cl
+        idx = 0
+
+    guard = 0
+    while cpu.ult(idx, target_idx) and guard < 2880:
+        nxt = fat12_get_next(cl)
+        if nxt >= FAT12_MIN_CL and nxt <= FAT12_MAX_CL:
+            cl = nxt
+            idx = idx + 1
+        else:
+            new_cl = fat12_alloc_cluster()
+            if new_cl == 0xFFFF:
+                mem.write16(KDATA_SEG, base + 12, cl)
+                mem.write16(KDATA_SEG, base + 14, idx)
+                return 0
+            mem.fill(KDATA_SEG, KOFF_DMA_SEC0, 0, 512)
+            if drivers.disk_write_lba(DATA_LBA + (new_cl - 2), 1, KDATA_SEG, KOFF_DMA_SEC0) != 0:
+                fat12_set_next(new_cl, 0)
+                return 0
+            fat12_set_next(cl, new_cl)
+            fat12_set_next(new_cl, FAT12_EOF)
+            mem.write16(KDATA_SEG, base + 24, 1)
+            cl = new_cl
+            idx = idx + 1
+        guard = guard + 1
+
+    mem.write16(KDATA_SEG, base + 12, cl)
+    mem.write16(KDATA_SEG, base + 14, idx)
+    return cl
+
+def vfs_read(fd, dst_seg, dst_off, count):
+    if cpu.uge(fd, VFS_MAX_FDS):
+        return 0xFFFF
+    base = KOFF_VFS_FDT + fd * VFS_FD_SIZE
+    if mem.read16(KDATA_SEG, base) == 0:
+        return 0xFFFF
+    mode = mem.read16(KDATA_SEG, base + 2)
+    if mode == VFS_MODE_WRITE or mode == VFS_MODE_APPEND:
+        return 0xFFFF
+    if count == 0:
+        return 0
+
+    req = count
+    if req == 0xFFFF:
+        req = 0xFFFE
+
+    pos_lo = mem.read16(KDATA_SEG, base + 16)
+    pos_hi = mem.read16(KDATA_SEG, base + 18)
+    sz_lo = mem.read16(KDATA_SEG, base + 20)
+    sz_hi = mem.read16(KDATA_SEG, base + 22)
+
+    if _u32_lt(pos_lo, pos_hi, sz_lo, sz_hi) == 0:
+        return 0
+
+    diff_lo = (sz_lo - pos_lo) & 0xFFFF
+    diff_hi = sz_hi - pos_hi
+    if cpu.ult(sz_lo, pos_lo):
+        diff_hi = diff_hi - 1
+
+    to_read = req
+    if diff_hi == 0 and cpu.ult(diff_lo, to_read):
+        to_read = diff_lo
+
+    fat12_ensure_loaded()
+    cur_seg = dst_seg
+    cur_off = dst_off
+    total_read = 0
+    guard = 0
+
+    while cpu.ult(total_read, to_read) and guard < 2880:
+        if cpu.uge(cur_off, 0xFE00):
+            cur_seg = cur_seg + cpu.shr(cur_off, 4)
+            cur_off = cur_off & 0x000F
+
+        cl_idx = cpu.shr(pos_lo, 9) | cpu.shl(pos_hi, 7)
+        sec_off = pos_lo & 511
+        cl = _vfs_get_cluster_for_read(base, cl_idx)
+        if cl < FAT12_MIN_CL:
+            break
+
+        lba = DATA_LBA + (cl - 2)
+        rem = to_read - total_read
+        chunk = 512 - sec_off
+        if cpu.ugt(chunk, rem):
+            chunk = rem
+
+        if sec_off == 0 and chunk == 512:
+            if drivers.disk_read_lba(lba, 1, cur_seg, cur_off) != 0:
+                break
+        else:
+            if drivers.disk_read_lba(lba, 1, KDATA_SEG, KOFF_DMA_SEC0) != 0:
+                break
+            mem.copy(cur_seg, cur_off, KDATA_SEG, KOFF_DMA_SEC0 + sec_off, chunk)
+
+        cur_off = cur_off + chunk
+        total_read = total_read + chunk
+        new_lo = (pos_lo + chunk) & 0xFFFF
+        if cpu.ult(new_lo, pos_lo):
+            pos_hi = pos_hi + 1
+        pos_lo = new_lo
+        guard = guard + 1
+
+    mem.write16(KDATA_SEG, base + 16, pos_lo)
+    mem.write16(KDATA_SEG, base + 18, pos_hi)
+    return total_read
+
+def vfs_write(fd, src_seg, src_off, count):
+    if cpu.uge(fd, VFS_MAX_FDS):
+        return 0xFFFF
+    base = KOFF_VFS_FDT + fd * VFS_FD_SIZE
+    if mem.read16(KDATA_SEG, base) == 0:
+        return 0xFFFF
+    mode = mem.read16(KDATA_SEG, base + 2)
+    if mode == VFS_MODE_READ:
+        return 0xFFFF
+    if count == 0xFFFF:
+        return 0xFFFF
+
+    sz_lo = mem.read16(KDATA_SEG, base + 20)
+    sz_hi = mem.read16(KDATA_SEG, base + 22)
+    pos_lo = mem.read16(KDATA_SEG, base + 16)
+    pos_hi = mem.read16(KDATA_SEG, base + 18)
+
+    if mode == VFS_MODE_APPEND:
+        pos_lo = sz_lo
+        pos_hi = sz_hi
+
+    if count == 0:
+        mem.write16(KDATA_SEG, base + 16, pos_lo)
+        mem.write16(KDATA_SEG, base + 18, pos_hi)
+        return 0
+
+    fat12_ensure_loaded()
+
+    end_lo = (pos_lo + count) & 0xFFFF
+    end_hi = pos_hi
+    if cpu.ult(end_lo, pos_lo):
+        end_hi = end_hi + 1
+
+    # Max 1.44MB floppy data capacity: 2847 clusters = 1,457,664 bytes (hi=22, lo=0x3E00)
+    if cpu.ugt(end_hi, 22):
+        return 0xFFFF
+    if end_hi == 22 and cpu.ugt(end_lo, 0x3E00):
+        return 0xFFFF
+
+    cur_clusters = _u32_clusters(sz_lo, sz_hi)
+    req_clusters = _u32_clusters(end_lo, end_hi)
+    if cpu.ugt(req_clusters, cur_clusters):
+        need_new = req_clusters - cur_clusters
+        if cpu.ugt(need_new, fat12_free_clusters_count()):
+            return 0xFFFF
+
+    cur_seg = src_seg
+    cur_off = src_off
+    total_written = 0
+    guard = 0
+
+    while cpu.ult(total_written, count) and guard < 2880:
+        if cpu.uge(cur_off, 0xFE00):
+            cur_seg = cur_seg + cpu.shr(cur_off, 4)
+            cur_off = cur_off & 0x000F
+
+        cl_idx = cpu.shr(pos_lo, 9) | cpu.shl(pos_hi, 7)
+        sec_off = pos_lo & 511
+        cl = _vfs_ensure_cluster_for_write(base, cl_idx)
+        if cl < FAT12_MIN_CL:
+            return 0xFFFF
+
+        lba = DATA_LBA + (cl - 2)
+        rem = count - total_written
+        chunk = 512 - sec_off
+        if cpu.ugt(chunk, rem):
+            chunk = rem
+
+        if sec_off == 0 and chunk == 512:
+            if drivers.disk_write_lba(lba, 1, cur_seg, cur_off) != 0:
+                return 0xFFFF
+        else:
+            if drivers.disk_read_lba(lba, 1, KDATA_SEG, KOFF_DMA_SEC0) != 0:
+                return 0xFFFF
+            mem.copy(KDATA_SEG, KOFF_DMA_SEC0 + sec_off, cur_seg, cur_off, chunk)
+            if drivers.disk_write_lba(lba, 1, KDATA_SEG, KOFF_DMA_SEC0) != 0:
+                return 0xFFFF
+
+        cur_off = cur_off + chunk
+        total_written = total_written + chunk
+        new_lo = (pos_lo + chunk) & 0xFFFF
+        if cpu.ult(new_lo, pos_lo):
+            pos_hi = pos_hi + 1
+        pos_lo = new_lo
+
+        if _u32_lt(sz_lo, sz_hi, pos_lo, pos_hi) == 1:
+            sz_lo = pos_lo
+            sz_hi = pos_hi
+
+        guard = guard + 1
+
+    mem.write16(KDATA_SEG, base + 16, pos_lo)
+    mem.write16(KDATA_SEG, base + 18, pos_hi)
+    mem.write16(KDATA_SEG, base + 20, sz_lo)
+    mem.write16(KDATA_SEG, base + 22, sz_hi)
+    mem.write16(KDATA_SEG, base + 24, 1)
+    return total_written
+
+def _vfs_apply_offset(base_lo, base_hi, off_lo, off_hi):
+    if cpu.uge(off_hi, 0x0FF0):
+        mag = (0 - off_lo) & 0xFFFF
+        if base_hi == 0 and cpu.ult(base_lo, mag):
+            mem.write16(KDATA_SEG, SCR_FOUND_SIZE_LO, 0)
+            mem.write16(KDATA_SEG, SCR_FOUND_SIZE_HI, 0)
+            return 0
+        res_lo = (base_lo - mag) & 0xFFFF
+        res_hi = base_hi
+        if cpu.ult(base_lo, mag):
+            res_hi = res_hi - 1
+        mem.write16(KDATA_SEG, SCR_FOUND_SIZE_LO, res_lo)
+        mem.write16(KDATA_SEG, SCR_FOUND_SIZE_HI, res_hi)
+        return res_lo
+
+    res_lo = (base_lo + off_lo) & 0xFFFF
+    res_hi = base_hi + off_hi
+    if cpu.ult(res_lo, base_lo):
+        res_hi = res_hi + 1
+    mem.write16(KDATA_SEG, SCR_FOUND_SIZE_LO, res_lo)
+    mem.write16(KDATA_SEG, SCR_FOUND_SIZE_HI, res_hi)
+    return res_lo
+
+def vfs_seek(fd, pos_lo, pos_hi, whence):
+    if cpu.uge(fd, VFS_MAX_FDS):
+        return 0xFFFF
+    base = KOFF_VFS_FDT + fd * VFS_FD_SIZE
+    if mem.read16(KDATA_SEG, base) == 0:
+        return 0xFFFF
+
+    if whence == VFS_SEEK_SET:
+        mem.write16(KDATA_SEG, base + 16, pos_lo)
+        mem.write16(KDATA_SEG, base + 18, pos_hi)
+        return pos_lo
+    elif whence == VFS_SEEK_CUR:
+        cur_lo = mem.read16(KDATA_SEG, base + 16)
+        cur_hi = mem.read16(KDATA_SEG, base + 18)
+        _vfs_apply_offset(cur_lo, cur_hi, pos_lo, pos_hi)
+        new_lo = mem.read16(KDATA_SEG, SCR_FOUND_SIZE_LO)
+        new_hi = mem.read16(KDATA_SEG, SCR_FOUND_SIZE_HI)
+        mem.write16(KDATA_SEG, base + 16, new_lo)
+        mem.write16(KDATA_SEG, base + 18, new_hi)
+        return new_lo
+    elif whence == VFS_SEEK_END:
+        sz_lo = mem.read16(KDATA_SEG, base + 20)
+        sz_hi = mem.read16(KDATA_SEG, base + 22)
+        _vfs_apply_offset(sz_lo, sz_hi, pos_lo, pos_hi)
+        new_lo = mem.read16(KDATA_SEG, SCR_FOUND_SIZE_LO)
+        new_hi = mem.read16(KDATA_SEG, SCR_FOUND_SIZE_HI)
+        mem.write16(KDATA_SEG, base + 16, new_lo)
+        mem.write16(KDATA_SEG, base + 18, new_hi)
+        return new_lo
+    return 0xFFFF
+
+def vfs_close(fd):
+    if cpu.uge(fd, VFS_MAX_FDS):
+        return 0xFFFF
+    base = KOFF_VFS_FDT + fd * VFS_FD_SIZE
+    if mem.read16(KDATA_SEG, base) == 0:
+        return 0xFFFF
+
+    dirty = mem.read16(KDATA_SEG, base + 24)
+    if dirty != 0:
+        dir_lba = mem.read16(KDATA_SEG, base + 6)
+        rel_off = mem.read16(KDATA_SEG, base + 8)
+        first_cl = mem.read16(KDATA_SEG, base + 10)
+        sz_lo = mem.read16(KDATA_SEG, base + 20)
+        sz_hi = mem.read16(KDATA_SEG, base + 22)
+        if sz_lo == 0 and sz_hi == 0 and first_cl >= FAT12_MIN_CL:
+            fat12_free_chain(first_cl)
+            first_cl = 0
+        if dir_lba >= ROOT_LBA and cpu.ule(rel_off, 480):
+            if drivers.disk_read_lba(dir_lba, 1, KDATA_SEG, KOFF_DMA_DIR) == 0:
+                e_off = KOFF_DMA_DIR + rel_off
+                mem.write16(KDATA_SEG, e_off + 26, first_cl)
+                mem.write16(KDATA_SEG, e_off + 28, sz_lo)
+                mem.write16(KDATA_SEG, e_off + 30, sz_hi)
+                drivers.disk_write_lba(dir_lba, 1, KDATA_SEG, KOFF_DMA_DIR)
+        fat12_flush_fat()
+
+    mem.fill(KDATA_SEG, base, 0, VFS_FD_SIZE)
+    return 0
+
+def vfs_close_by_pid(owner_pid):
+    if owner_pid == 0xFFFF:
+        return 0
+    closed = 0
+    fd = 0
+    while fd < VFS_MAX_FDS:
+        base = KOFF_VFS_FDT + fd * VFS_FD_SIZE
+        if mem.read16(KDATA_SEG, base) == 1 and mem.read16(KDATA_SEG, base + 4) == owner_pid:
+            vfs_close(fd)
+            closed = closed + 1
+        fd = fd + 1
+    return closed

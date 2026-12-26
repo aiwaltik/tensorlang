@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tensorlang"
+version = "0.1.0"
+description = "TensorLang 16-bit x86 Real Mode Systems Compiler"
+readme = "README.md"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+norecursedirs = [".git", "__pycache__", "node_modules", "venv", ".venv", "build"]
+markers = [
+    "unit: fast compiler, parser, codegen, and X86SegVM unit tests",
+    "segvm: segmented 16-bit x86 VM execution tests",
+    "qemu: headless QEMU integration and OS boot tests",
+    "web_ide: Flask backend security, FAT12 sync, and v86 debugger tests",
+    "docs: documentation code-snippet compilation tests",
+    "slow: extended stress or multi-program compilation tests",
+]

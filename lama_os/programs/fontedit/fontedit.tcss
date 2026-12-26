@@ -1,0 +1,40 @@
+/* LamaFont v4.0 - 8x8 Bitmap Font Studio TCSS Stylesheet */
+:root {
+    --bg: CYAN;
+    --win-bg: LIGHT_GRAY;
+    --accent: BLUE;
+    --pad: 4px;
+    --gap: 4px;
+}
+
+window, window#font_win {
+    x: 6px;
+    y: 7px;
+    width: 308px;
+    height: 186px;
+    background-color: var(--win-bg);
+    accent-color: var(--accent);
+    padding: var(--pad);
+}
+
+grid, grid#pixel_grid {
+    display: grid;
+    grid-template-columns: repeat(8, 1fr);
+    padding: 4px;
+    gap: 1px;
+}
+
+panel, panel#preview_panel {
+    display: flex;
+    flex-direction: column;
+    padding: 4px;
+    gap: 4px;
+    background-color: var(--win-bg);
+}
+
+button {
+    background-color: var(--win-bg);
+    color: BLACK;
+    padding: 4px;
+    height: 15px;
+}

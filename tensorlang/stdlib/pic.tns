@@ -1,0 +1,124 @@
+# ==============================================================================
+# TensorLang Standard Library - 8259A Programmable Interrupt Controller (pic.tns)
+# Pure TensorLang hardware driver for master/slave 8259A PIC management
+# ==============================================================================
+
+import cpu
+
+PIC1_CMD = 0x20
+PIC1_DATA = 0x21
+PIC2_CMD = 0xA0
+PIC2_DATA = 0xA1
+PIC_EOI = 0x20
+
+# Отправляет сигнал подтверждения окончания прерывания (EOI, 0x20) ведущему контроллеру Master PIC (порт 0x20).
+# Пример:
+#   pic.eoi_master()
+def eoi_master():
+    cpu.outb(0x20, 0x20)
+
+# Отправляет сигнал EOI (0x20) ведомому (порт 0xA0) и ведущему (порт 0x20) контроллерам 8259A PIC (для IRQ 8..15).
+# Пример:
+#   pic.eoi_slave()
+def eoi_slave():
+    cpu.outb(0xA0, 0x20)
+    cpu.outb(0x20, 0x20)
+
+# Отправляет сигнал End-Of-Interrupt (EOI) для указанной аппаратной линии IRQ (0..15).
+# Параметры:
+#   - irq_line: int: Номер аппаратной линии прерывания (0 — таймер, 1 — клавиатура, 12 — мышь PS/2 и т.д.).
+# Пример:
+#   pic.eoi(1)
+def eoi(irq_line):
+    if irq_line >= 8:
+        eoi_slave()
+    else:
+        eoi_master()
+
+# Маскирует (запрещает) указанную аппаратную линию IRQ (0..15) в регистре IMR контроллера 8259A PIC.
+# Параметры:
+#   - irq_line: int: Номер линии IRQ (0..15) для отключения.
+# Пример:
+#   pic.mask_irq(0)
+def mask_irq(irq_line):
+    if irq_line < 8:
+        val = cpu.inb(0x21) | cpu.shl(1, irq_line)
+        cpu.outb(0x21, val)
+    else:
+        line = irq_line - 8
+        val = cpu.inb(0xA1) | cpu.shl(1, line)
+        cpu.outb(0xA1, val)
+
+# Размаскирует (разрешает) указанную аппаратную линию IRQ (0..15) в регистре IMR контроллера 8259A PIC.
+# Параметры:
+#   - irq_line: int: Номер линии IRQ (0..15) для включения.
+# Пример:
+#   pic.unmask_irq(1)
+def unmask_irq(irq_line):
+    if irq_line < 8:
+        mask = 0xFF ^ cpu.shl(1, irq_line)
+        val = cpu.inb(0x21) & mask
+        cpu.outb(0x21, val)
+    else:
+        line = irq_line - 8
+        mask = 0xFF ^ cpu.shl(1, line)
+        val = cpu.inb(0xA1) & mask
+        cpu.outb(0xA1, val)
+
+# Читает 8-битный регистр маски прерываний (IMR) ведущего контроллера Master PIC (порт 0x21).
+# Возвращает: int — текущая битовая маска IRQ 0..7.
+# Пример:
+#   m = pic.get_mask_master()
+def get_mask_master():
+    return cpu.inb(0x21)
+
+# Читает 8-битный регистр маски прерываний (IMR) ведомого контроллера Slave PIC (порт 0xA1).
+# Возвращает: int — текущая битовая маска IRQ 8..15.
+# Пример:
+#   s = pic.get_mask_slave()
+def get_mask_slave():
+    return cpu.inb(0xA1)
+
+# Записывает 8-битную маску прерываний в регистр IMR ведущего контроллера Master PIC (порт 0x21).
+# Параметры:
+#   - mask: int: Битовая маска IRQ 0..7 (1 — линия запрещена, 0 — разрешена).
+# Пример:
+#   pic.set_mask_master(0xFC)
+def set_mask_master(mask):
+    cpu.outb(0x21, mask & 0xFF)
+
+# Записывает 8-битную маску прерываний в регистр IMR ведомого контроллера Slave PIC (порт 0xA1).
+# Параметры:
+#   - mask: int: Битовая маска IRQ 8..15 (1 — линия запрещена, 0 — разрешена).
+# Пример:
+#   pic.set_mask_slave(0xFF)
+def set_mask_slave(mask):
+    cpu.outb(0xA1, mask & 0xFF)
+
+# Переназначает базовые векторы прерываний ведущего (IRQ 0..7) и ведомого (IRQ 8..15) контроллеров 8259A PIC (ICW1..ICW4).
+# Параметры:
+#   - offset1: int = 0x20: Базовый вектор для Master PIC (IRQ 0..7).
+#   - offset2: int = 0x28: Базовый вектор для Slave PIC (IRQ 8..15).
+# Пример:
+#   pic.remap(0x20, 0x28)
+def remap(offset1=0x20, offset2=0x28):
+    m1 = cpu.inb(0x21)
+    m2 = cpu.inb(0xA1)
+    cpu.outb(0x20, 0x11)
+    cpu.io_wait()
+    cpu.outb(0xA0, 0x11)
+    cpu.io_wait()
+    cpu.outb(0x21, offset1)
+    cpu.io_wait()
+    cpu.outb(0xA1, offset2)
+    cpu.io_wait()
+    cpu.outb(0x21, 0x04)
+    cpu.io_wait()
+    cpu.outb(0xA1, 0x02)
+    cpu.io_wait()
+    cpu.outb(0x21, 0x01)
+    cpu.io_wait()
+    cpu.outb(0xA1, 0x01)
+    cpu.io_wait()
+    cpu.outb(0x21, m1)
+    cpu.outb(0xA1, m2)

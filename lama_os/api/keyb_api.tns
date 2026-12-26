@@ -1,0 +1,168 @@
+import cpu
+import keyb
+import mem
+
+_RU_NORM = "  1234567890-=  йцукенгшщзхъ  фывапролджэё \\ячсмитьбю.          "
+_RU_SHFT = "  !\"№;%:?*()_+  ЙЦУКЕНГШЩЗХЪ  ФЫВАПРОЛДЖЭЁ /ЯЧСМИТЬБЮ,          "
+
+def _is_ru_letter_sc(sc: int) -> int:
+    if sc == 0x29:
+        return 1
+    if 0x10 <= sc <= 0x1B:
+        return 1
+    if 0x1E <= sc <= 0x28:
+        return 1
+    if 0x2C <= sc <= 0x34:
+        return 1
+    return 0
+
+def key_get_layout() -> int:
+    return mem.read8(0x0000, 0x04F4) & 1
+
+def key_set_layout(lang_id: int) -> int:
+    v = lang_id & 1
+    mem.write8(0x0000, 0x04F4, v)
+    return v
+
+def key_toggle_layout() -> int:
+    v = (mem.read8(0x0000, 0x04F4) ^ 1) & 1
+    mem.write8(0x0000, 0x04F4, v)
+    return v
+
+def key_poll_layout() -> int:
+    b417 = mem.read8(0x0000, 0x0417)
+    b4f5 = mem.read8(0x0000, 0x04F5)
+    has_sh = b417 & 0x03
+    if (b417 & 0x08) != 0 and has_sh != 0:
+        if (b4f5 & 0x01) == 0:
+            mem.write8(0x0000, 0x04F4, (mem.read8(0x0000, 0x04F4) ^ 1) & 1)
+            mem.write8(0x0000, 0x04F5, b4f5 | 0x01)
+    elif (b417 & 0x04) != 0 and has_sh != 0:
+        if (b4f5 & 0x02) == 0:
+            mem.write8(0x0000, 0x04F4, (mem.read8(0x0000, 0x04F4) ^ 1) & 1)
+            mem.write8(0x0000, 0x04F5, b4f5 | 0x02)
+    else:
+        if (b4f5 & 0x03) != 0:
+            mem.write8(0x0000, 0x04F5, b4f5 & 0xFC)
+    return mem.read8(0x0000, 0x04F4) & 1
+
+def key_is_f12(k: int) -> int:
+    sc = cpu.shr(k, 8) & 0xFF
+    if sc == 0x58 or sc == 0x86:
+        return 1
+    return 0
+
+def key_translate_cp866(k: int) -> int:
+    ka = k & 0xFF
+    if ka >= 128:
+        return ka
+    if (mem.read8(0x0000, 0x04F4) & 1) == 0:
+        return ka
+    b417 = mem.read8(0x0000, 0x0417)
+    if (b417 & 0x0C) != 0:
+        return ka
+    sc = cpu.shr(k, 8) & 0xFF
+    if sc == 0 or sc > 0x3F:
+        return ka
+    sh = 0
+    if (b417 & 0x03) != 0:
+        sh = 1
+    if _is_ru_letter_sc(sc) == 1 and (b417 & 0x40) != 0:
+        sh = sh ^ 1
+    tbl_off = mem.addr(_RU_NORM)
+    if sh == 1:
+        tbl_off = mem.addr(_RU_SHFT)
+    mapped = mem.read8(cpu.ds(), tbl_off + sc)
+    if mapped != 32:
+        return mapped
+    return ka
+
+def key_poll():
+    key_poll_layout()
+    k = keyb.check_key()
+    if k != 0 and key_is_f12(k) == 1:
+        key_toggle_layout()
+        k = 0
+    ka = 0
+    sc = 0
+    if k != 0:
+        sc = (k >> 8) & 0xFF
+        ka = key_translate_cp866(k)
+        k = (sc << 8) | (ka & 0xFF)
+    mem.write16(0x1000, 0xF620, k)
+    mem.write16(0x1000, 0xF622, ka)
+    mem.write16(0x1000, 0xF624, sc)
+    return k
+
+def key_last():
+    return mem.read16(0x1000, 0xF620)
+
+def key_ascii():
+    return mem.read16(0x1000, 0xF622)
+
+def key_scancode():
+    return mem.read16(0x1000, 0xF624)
+
+def key_is_pressed(code):
+    k = mem.read16(0x1000, 0xF620)
+    if k == code or (k & 0xFF) == code:
+        return 1
+    return 0
+
+def key_hotkey(ch_str):
+    if len(ch_str) == 0:
+        return 0
+    c = ord(ch_str[0])
+    a = mem.read16(0x1000, 0xF622)
+    if a == c:
+        return 1
+    if 65 <= c <= 90 and a == c + 32:
+        return 1
+    if 97 <= c <= 122 and a == c - 32:
+        return 1
+    return 0
+
+def key_is_enter():
+    if mem.read16(0x1000, 0xF620) == keyb.ENTER or mem.read16(0x1000, 0xF622) == 13:
+        return 1
+    return 0
+
+def key_is_esc():
+    if mem.read16(0x1000, 0xF620) == keyb.ESC or mem.read16(0x1000, 0xF622) == 27:
+        return 1
+    return 0
+
+def key_is_space():
+    if mem.read16(0x1000, 0xF620) == keyb.SPACE or mem.read16(0x1000, 0xF622) == 32:
+        return 1
+    return 0
+
+def key_is_tab():
+    if mem.read16(0x1000, 0xF620) == keyb.TAB or mem.read16(0x1000, 0xF622) == 9:
+        return 1
+    return 0
+
+def key_is_backspace():
+    if mem.read16(0x1000, 0xF620) == keyb.BACKSPACE or mem.read16(0x1000, 0xF622) == 8:
+        return 1
+    return 0
+
+def key_is_up():
+    if mem.read16(0x1000, 0xF620) == keyb.UP:
+        return 1
+    return 0
+
+def key_is_down():
+    if mem.read16(0x1000, 0xF620) == keyb.DOWN:
+        return 1
+    return 0
+
+def key_is_left():
+    if mem.read16(0x1000, 0xF620) == keyb.LEFT:
+        return 1
+    return 0
+
+def key_is_right():
+    if mem.read16(0x1000, 0xF620) == keyb.RIGHT:
+        return 1
+    return 0

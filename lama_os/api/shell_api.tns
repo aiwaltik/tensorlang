@@ -1,0 +1,180 @@
+import os
+import vga
+import color
+import mouse
+from .ui_api import ui_invalidate_theme_cache, load_theme
+
+def app_exec_from_gui(bin_name, arg_str=""):
+    exec_err = 0
+    mouse.shutdown()
+    vga.reset()
+    color.reset()
+    color.set(color.WHITE)
+    os.clear()
+    try:
+        os.set_arg(arg_str)
+        os.exec(bin_name)
+    except Exception:
+        exec_err = 1
+    vga.init(0x13)
+    vga.use_buffer()
+    ui_invalidate_theme_cache()
+    load_theme()
+    mouse.init()
+    if exec_err == 1:
+        return 0
+    return 1
+
+def classify_file_type(fname):
+    up = fname.upper()
+    if up == "KERNEL.BIN":
+        return "System Core"
+    if up == "GUI.BIN":
+        return "System GUI"
+    if up.endswith(".BIN"):
+        return "Executable"
+    if up.endswith(".LPK"):
+        return "App Package"
+    if up.endswith(".OVL"):
+        return "Code Overlay"
+    if up.endswith(".ASM"):
+        return "ASM Source"
+    if up.endswith(".CFG"):
+        return "System Config"
+    if up.endswith(".TXT"):
+        return "Text Document"
+    if up.endswith(".DIR"):
+        return "Directory"
+    if up.endswith(".SH"):
+        return "Shell Script"
+    if up.endswith(".PIC"):
+        return "Raster Image"
+    if up.endswith(".TCSS"):
+        return "TCSS Style"
+    if up.endswith(".TNS"):
+        return "TensorLang"
+    if up.endswith(".LAR"):
+        return "LamaArchive"
+    if up.endswith(".MML"):
+        return "Music Score"
+    if up.endswith(".CSV"):
+        return "Spreadsheet"
+    if up.endswith(".TML"):
+        return "Web Markup"
+    if up.endswith(".SLD"):
+        return "Slide Deck"
+    return "Data File"
+
+def classify_file_desc(fname):
+    if fname == "KERNEL.BIN":
+        return "LamaOS Kernel"
+    if fname == "SHELL.BIN":
+        return "Command CLI"
+    if fname == "GUI.BIN":
+        return "LamaOS Desktop"
+    if fname == "IDE.BIN":
+        return "Studio IDE"
+    if fname == "EDITOR.BIN":
+        return "Text Notepad"
+    if fname == "LASM.BIN":
+        return "LASM Assembler"
+    if fname == "SYSMON.BIN":
+        return "System Monitor"
+    if fname == "CLOCK.BIN":
+        return "Vector Clock"
+    if fname == "PONG.BIN":
+        return "LamaPong Game"
+    if fname == "HEXVIEW.BIN":
+        return "Hex Inspector"
+    if fname == "TOP.BIN":
+        return "Task Monitor"
+    if fname == "SYSBENCH.BIN":
+        return "Benchmark"
+    if fname == "TREE.BIN":
+        return "Dir Tree"
+    if fname == "STAT.BIN":
+        return "Inode Stat"
+    if fname == "TLCC.BIN":
+        return "Native Compiler"
+    if fname == "NOTES.BIN":
+        return "Sticky Notes"
+    if fname == "SHEET.BIN":
+        return "LamaSheet Calc"
+    if fname == "CALENDAR.BIN":
+        return "LamaCalendar"
+    if fname == "SLIDES.BIN":
+        return "LamaSlides"
+    if fname == "SYNTH.BIN":
+        return "Synth Studio"
+    if fname == "FONTEDIT.BIN":
+        return "Font Studio"
+    if fname == "PALETTE.BIN":
+        return "Palette Mixer"
+    if fname == "BROWSER.BIN":
+        return "LamaBrowser"
+    if fname == "NETSTAT.BIN":
+        return "Net Analyzer"
+    if fname == "IPCCHAT.BIN":
+        return "IPC Messenger"
+    if fname == "DEBUG.BIN":
+        return "Mem Debugger"
+    if fname == "ARCHIVE.BIN":
+        return "LamaZip Tool"
+    if fname == "FILEDIFF.BIN":
+        return "File Diff"
+    if fname == "REGEDIT.BIN":
+        return "Reg Editor"
+    if fname == "TETRIS.BIN":
+        return "LamaTetris"
+    if fname == "SNAKE.BIN":
+        return "LamaSnake"
+    if fname == "ARKANOID.BIN":
+        return "LamaArkanoid"
+    if fname == "CHESS.BIN":
+        return "LamaChess"
+    if fname == "MEMORY.BIN":
+        return "Memory Match"
+    if fname == "PKG.BIN":
+        return "App Store"
+    if fname.endswith(".LPK"):
+        return "Install in Pkg"
+    if fname.endswith(".OVL"):
+        return "Overlay Module"
+    if fname.endswith(".TNS"):
+        return "Compile TLCC"
+    if fname.endswith(".LAR"):
+        return "Open LamaZip"
+    if fname.endswith(".MML"):
+        return "Play in Synth"
+    if fname.endswith(".CSV"):
+        return "Open LamaSheet"
+    if fname.endswith(".TML"):
+        return "Open Browser"
+    if fname.endswith(".PIC"):
+        return "Open in Paint"
+    if fname.endswith(".SH"):
+        return "Run in LamaSH"
+    if fname.endswith(".TCSS"):
+        return "TCSS Style"
+    if fname.endswith(".ASM"):
+        return "Open in Editor"
+    if fname.endswith(".CFG"):
+        return "Config Settings"
+    if fname.endswith(".TXT"):
+        return "Open in Editor"
+    if fname.endswith(".DIR"):
+        return "FAT12 Folder"
+    return "FAT12 File"
+
+def shell_file_type_label(fname):
+    if fname.endswith(".LPK") or fname.endswith(".OVL") or fname.endswith(".PIC") or fname.endswith(".SH") or fname.endswith(".TCSS") or fname.endswith(".TNS") or fname.endswith(".LAR") or fname.endswith(".MML") or fname.endswith(".CSV") or fname.endswith(".TML"):
+        return classify_file_type(fname)
+    if fname.endswith(".BIN"):
+        if fname != "KERNEL.BIN" and fname != "GUI.BIN" and fname != "SHELL.BIN" and fname != "IDE.BIN" and fname != "EDITOR.BIN":
+            desc = classify_file_desc(fname)
+            if desc != "FAT12 File":
+                return desc
+    return classify_file_type(fname)
+
+def shell_file_action_hint(fname):
+    return classify_file_desc(fname)

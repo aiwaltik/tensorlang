@@ -1,0 +1,73 @@
+# ==============================================================================
+# render/font.tns - Shared 5x7 Russian (CP866) + ASCII Bitmap Font Renderer
+# Reads /ASHES/FONT.DAT into spr_seg @ FONT_FAR_OFF (0 bytes .bss!)
+# ==============================================================================
+import vga
+import mem
+from api.fs_api import fs_exists, fs_open, fs_read_far, fs_close
+from core.cfg import SHADOW_SEG
+from render.spr import spr_seg_get
+
+FONT_FAR_OFF = 26880
+font_loaded = 0
+
+
+def font_load() -> int:
+    global font_loaded
+    fseg = spr_seg_get()
+    if fseg == 0 or fs_exists("/ASHES/FONT.DAT") == 0:
+        font_loaded = 0
+        return 0
+    fd = fs_open("/ASHES/FONT.DAT", 0)
+    if fd == 0xFFFF:
+        font_loaded = 0
+        return 0
+    got = fs_read_far(fd, fseg, FONT_FAR_OFF, 1200)
+    fs_close(fd)
+    if got < 1142 or mem.read16(fseg, FONT_FAR_OFF) != 0x4E46 or mem.read16(fseg, FONT_FAR_OFF + 2) != 0x3154:
+        font_loaded = 0
+        return 0
+    font_loaded = 1
+    return 1
+
+
+def draw_mini_text(x: int, y: int, s: str, col: int):
+    if font_loaded == 0:
+        vga.draw_text(x, y, s, col)
+        return
+    fseg = spr_seg_get()
+    n = len(s)
+    cx = x
+    i = 0
+    while i < n and cx + 5 <= 316:
+        b = ord(s[i]) & 0xFF
+        gi = 0
+        if b >= 32 and b < 128:
+            gi = b - 32
+        elif b >= 0x80 and b < 0xA0:
+            gi = 96 + (b - 0x80)
+        elif b >= 0xA0 and b < 0xB0:
+            gi = 128 + (b - 0xA0)
+        elif b >= 0xE0 and b < 0xF0:
+            gi = 144 + (b - 0xE0)
+        elif b == 0xF0 or b == 0xF1:
+            gi = 160
+        goff = FONT_FAR_OFF + 8 + gi * 7
+        ry = 0
+        while ry < 7:
+            bits = mem.read8(fseg, goff + ry)
+            if bits != 0:
+                drow = (y + ry) * 320 + cx
+                if (bits & 16) != 0:
+                    mem.write8(SHADOW_SEG, drow, col)
+                if (bits & 8) != 0:
+                    mem.write8(SHADOW_SEG, drow + 1, col)
+                if (bits & 4) != 0:
+                    mem.write8(SHADOW_SEG, drow + 2, col)
+                if (bits & 2) != 0:
+                    mem.write8(SHADOW_SEG, drow + 3, col)
+                if (bits & 1) != 0:
+                    mem.write8(SHADOW_SEG, drow + 4, col)
+            ry = ry + 1
+        cx = cx + 6
+        i = i + 1

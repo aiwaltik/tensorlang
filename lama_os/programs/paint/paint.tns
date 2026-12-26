@@ -1,0 +1,920 @@
+# ==============================================================================
+# LamaPaint v5.0 - MCB Far-Canvas Pixel Studio & RLE .PIC Codec
+# Dedicated 64 KB MCB canvas (sys_mcb_alloc(4000)) keeps artwork 100% separate
+# from UI chrome, clipped rubber-band previews, and optional pixel grid overlay.
+# Tools: Pen, Line, Rect, Box, Circle, Eraser, Picker, Ring-Buffer BFS Fill,
+# Variable Brush Size (1px/3px/5px), 16x16=256 Swatch Banks, Live (X,Y) Coords.
+# Format: "PIC1" + width(u16) + height(u16) + RLE [run_len, color] pairs
+# ==============================================================================
+
+import vga
+import color
+import mouse
+import keyb
+import cpu
+import mem
+import irq
+from api.sys_api import sys_get_arg, sys_mcb_alloc, sys_mcb_free
+from api.fs_api import fs_exists, fs_open, fs_read_fd, fs_write_fd, fs_close, fs_mkdir
+
+CANVAS_W = 320
+CANVAS_H = 160
+CANVAS_Y = 20
+
+HEX_DIGITS = "0123456789ABCDEF"
+
+# Tool IDs
+T_PEN = 0
+T_LINE = 1
+T_RECT = 2
+T_BOX = 3
+T_CIRC = 4
+T_ERASE = 5
+T_PICK = 6
+T_FILL = 7
+
+# .bss zero-disk buffers: 4096-entry iterative ring-buffer BFS queue + RLE chunk buffer
+bfs_qx = mem.buffer(8192)
+bfs_qy = mem.buffer(4096)
+io_buf = mem.buffer(2048)
+disp_buf = mem.buffer(16)
+
+canvas_seg = 0
+bg_col = 3
+win_col = 7
+acc_col = 1
+
+cur_tool = 0
+fg_col = 1
+pal_bank = 0
+brush_sz = 1
+show_grid = 0
+dragging = 0
+drag_x0 = 0
+drag_y0 = 0
+last_rx = 0
+last_ry = 0
+active_path = "/HOME/ART.PIC"
+status_msg = "Ready"
+
+
+def load_sys_theme():
+    global bg_col, win_col, acc_col
+    if mem.read16(0x0800, 0x001E) == 1:
+        packed = irq.int86(0x81, 4, 0, 0, 0)
+        if packed != 0xFFFF:
+            bg_col = packed & 0xFF
+            win_col = cpu.shr(packed, 8) & 0xFF
+            acc_col = irq.bx() & 0xFF
+
+
+def ui_box(x: int, y: int, w: int, h: int, bg: int, sunken: int):
+    vga.fill_rect(x, y, w, h, bg)
+    tl = color.WHITE
+    br = color.DARK_GRAY
+    if sunken == 1:
+        tl = color.DARK_GRAY
+        br = color.WHITE
+    vga.hline(x, y, w, tl)
+    vga.vline(x, y, h, tl)
+    vga.hline(x, y + h - 1, w, br)
+    vga.vline(x + w - 1, y, h, br)
+
+
+def abs_i(v: int) -> int:
+    if v < 0:
+        return 0 - v
+    return v
+
+
+def clamp_cx(x: int) -> int:
+    if x < 0:
+        return 0
+    if x >= CANVAS_W:
+        return CANVAS_W - 1
+    return x
+
+
+def clamp_cy(y: int) -> int:
+    if y < 0:
+        return 0
+    if y >= CANVAS_H:
+        return CANVAS_H - 1
+    return y
+
+
+def isqrt16(n: int) -> int:
+    if n <= 0:
+        return 0
+    x = n
+    y = (x + 1) // 2
+    while y < x:
+        x = y
+        y = (x + (n // x)) // 2
+    return x
+
+
+def clamp_radius(dx: int, dy: int) -> int:
+    adx = abs_i(dx)
+    ady = abs_i(dy)
+    if adx > 120:
+        adx = 120
+    if ady > 120:
+        ady = 120
+    return isqrt16(adx * adx + ady * ady)
+
+
+# ==============================================================================
+# Clean Far-Segment Canvas Primitives (canvas_seg: 320 x 160 = 51,200 B)
+# Strictly clipped to [0..319] x [0..159] so strokes NEVER touch UI toolbars!
+# ==============================================================================
+
+def clear_canvas(col: int):
+    mem.fill(canvas_seg, 0, col, 51200)
+
+
+def c_pset(rx: int, ry: int, col: int):
+    if rx >= 0 and rx < CANVAS_W and ry >= 0 and ry < CANVAS_H:
+        mem.write8(canvas_seg, ry * CANVAS_W + rx, col)
+
+
+def c_pget(rx: int, ry: int) -> int:
+    if rx >= 0 and rx < CANVAS_W and ry >= 0 and ry < CANVAS_H:
+        return mem.read8(canvas_seg, ry * CANVAS_W + rx)
+    return 0
+
+
+def c_rect(x0: int, y0: int, x1: int, y1: int, col: int, filled: int):
+    lx = x0
+    rx = x1
+    if lx > rx:
+        lx = x1
+        rx = x0
+    ty = y0
+    by = y1
+    if ty > by:
+        ty = y1
+        by = y0
+    if filled == 0:
+        x = lx
+        while x <= rx:
+            c_pset(x, ty, col)
+            c_pset(x, by, col)
+            x = x + 1
+        y = ty
+        while y <= by:
+            c_pset(lx, y, col)
+            c_pset(rx, y, col)
+            y = y + 1
+    else:
+        if lx < 0:
+            lx = 0
+        if rx >= CANVAS_W:
+            rx = CANVAS_W - 1
+        if ty < 0:
+            ty = 0
+        if by >= CANVAS_H:
+            by = CANVAS_H - 1
+        y = ty
+        while y <= by:
+            x = lx
+            row_off = y * CANVAS_W
+            while x <= rx:
+                mem.write8(canvas_seg, row_off + x, col)
+                x = x + 1
+            y = y + 1
+
+
+def c_brush_stamp(cx: int, cy: int, col: int, rad: int):
+    if rad <= 0:
+        c_pset(cx, cy, col)
+    else:
+        c_rect(cx - rad, cy - rad, cx + rad, cy + rad, col, 1)
+
+
+def c_line_rad(x0: int, y0: int, x1: int, y1: int, col: int, rad: int):
+    dx = abs_i(x1 - x0)
+    sx = 1
+    if x0 >= x1:
+        sx = -1
+    dy = 0 - abs_i(y1 - y0)
+    sy = 1
+    if y0 >= y1:
+        sy = -1
+    err = dx + dy
+    cx = x0
+    cy = y0
+    while 1:
+        c_brush_stamp(cx, cy, col, rad)
+        if cx == x1 and cy == y1:
+            break
+        e2 = err * 2
+        if e2 >= dy:
+            err = err + dy
+            cx = cx + sx
+        if e2 <= dx:
+            err = err + dx
+            cy = cy + sy
+
+
+def c_line(x0: int, y0: int, x1: int, y1: int, col: int):
+    c_line_rad(x0, y0, x1, y1, col, brush_sz - 1)
+
+
+def c_circle(cx: int, cy: int, rad: int, col: int):
+    if rad <= 0:
+        c_pset(cx, cy, col)
+        return
+    x = rad
+    y = 0
+    err = 1 - x
+    while x >= y:
+        c_pset(cx + x, cy + y, col)
+        c_pset(cx + y, cy + x, col)
+        c_pset(cx - y, cy + x, col)
+        c_pset(cx - x, cy + y, col)
+        c_pset(cx - x, cy - y, col)
+        c_pset(cx - y, cy - x, col)
+        c_pset(cx + y, cy - x, col)
+        c_pset(cx + x, cy - y, col)
+        y = y + 1
+        if err < 0:
+            err = err + 2 * y + 1
+        else:
+            x = x - 1
+            err = err + 2 * (y - x) + 1
+
+
+def c_erase_stamp(cx: int, cy: int):
+    er = brush_sz
+    c_rect(cx - er, cy - er, cx + er, cy + er, color.WHITE, 1)
+
+
+def c_erase_stroke(x0: int, y0: int, x1: int, y1: int):
+    c_line_rad(x0, y0, x1, y1, color.WHITE, brush_sz)
+
+
+# ==============================================================================
+# Iterative Ring-Buffer BFS Flood Fill (4096 entries in .bss, ZERO Recursion!)
+# ==============================================================================
+
+def c_flood_fill_bfs(sx: int, sy: int, fill_col: int):
+    if sx < 0 or sx >= CANVAS_W or sy < 0 or sy >= CANVAS_H:
+        return
+    target = c_pget(sx, sy)
+    if target == fill_col:
+        return
+
+    ds = cpu.ds()
+    head = 0
+    tail = 0
+
+    c_pset(sx, sy, fill_col)
+    mem.write16(ds, bfs_qx, sx)
+    mem.write8(ds, bfs_qy, sy)
+    tail = 1
+
+    while head != tail:
+        px = mem.read16(ds, bfs_qx + head * 2)
+        py = mem.read8(ds, bfs_qy + head)
+        head = (head + 1) & 4095
+
+        if px > 0:
+            if c_pget(px - 1, py) == target:
+                nt = (tail + 1) & 4095
+                if nt != head:
+                    c_pset(px - 1, py, fill_col)
+                    mem.write16(ds, bfs_qx + tail * 2, px - 1)
+                    mem.write8(ds, bfs_qy + tail, py)
+                    tail = nt
+        if px + 1 < CANVAS_W:
+            if c_pget(px + 1, py) == target:
+                nt = (tail + 1) & 4095
+                if nt != head:
+                    c_pset(px + 1, py, fill_col)
+                    mem.write16(ds, bfs_qx + tail * 2, px + 1)
+                    mem.write8(ds, bfs_qy + tail, py)
+                    tail = nt
+        if py > 0:
+            if c_pget(px, py - 1) == target:
+                nt = (tail + 1) & 4095
+                if nt != head:
+                    c_pset(px, py - 1, fill_col)
+                    mem.write16(ds, bfs_qx + tail * 2, px)
+                    mem.write8(ds, bfs_qy + tail, py - 1)
+                    tail = nt
+        if py + 1 < CANVAS_H:
+            if c_pget(px, py + 1) == target:
+                nt = (tail + 1) & 4095
+                if nt != head:
+                    c_pset(px, py + 1, fill_col)
+                    mem.write16(ds, bfs_qx + tail * 2, px)
+                    mem.write8(ds, bfs_qy + tail, py + 1)
+                    tail = nt
+
+
+# ==============================================================================
+# Real RLE .PIC Codec ("PIC1" + u16 width + u16 height + [run_len, color] pairs)
+# ==============================================================================
+
+def save_pic_rle(path: str) -> int:
+    fd = fs_open(path, 1)
+    if fd == 0xFFFF:
+        fs_mkdir("/HOME")
+        fd = fs_open(path, 1)
+        if fd == 0xFFFF:
+            return 0
+
+    ds = cpu.ds()
+    mem.write8(ds, io_buf, 80)
+    mem.write8(ds, io_buf + 1, 73)
+    mem.write8(ds, io_buf + 2, 67)
+    mem.write8(ds, io_buf + 3, 49)
+    mem.write16(ds, io_buf + 4, CANVAS_W)
+    mem.write16(ds, io_buf + 6, CANVAS_H)
+    bpos = 8
+
+    run_col = c_pget(0, 0)
+    run_len = 0
+
+    ry = 0
+    while ry < CANVAS_H:
+        row_base = ry * CANVAS_W
+        rx = 0
+        while rx < CANVAS_W:
+            px_col = mem.read8(canvas_seg, row_base + rx)
+            if px_col == run_col and run_len < 255:
+                run_len = run_len + 1
+            else:
+                if run_len > 0:
+                    mem.write8(ds, io_buf + bpos, run_len)
+                    mem.write8(ds, io_buf + bpos + 1, run_col)
+                    bpos = bpos + 2
+                    if bpos >= 2040:
+                        if fs_write_fd(fd, io_buf, bpos) == 0xFFFF:
+                            fs_close(fd)
+                            return 0
+                        bpos = 0
+                run_col = px_col
+                run_len = 1
+            rx = rx + 1
+        ry = ry + 1
+
+    if run_len > 0:
+        mem.write8(ds, io_buf + bpos, run_len)
+        mem.write8(ds, io_buf + bpos + 1, run_col)
+        bpos = bpos + 2
+
+    if bpos > 0:
+        if fs_write_fd(fd, io_buf, bpos) == 0xFFFF:
+            fs_close(fd)
+            return 0
+
+    fs_close(fd)
+    return 1
+
+
+def load_pic_rle(path: str) -> int:
+    if fs_exists(path) == 0:
+        return 0
+    fd = fs_open(path, 0)
+    if fd == 0xFFFF:
+        return 0
+
+    ds = cpu.ds()
+    hn = fs_read_fd(fd, io_buf, 8)
+    if hn != 8:
+        fs_close(fd)
+        return 0
+    if mem.read8(ds, io_buf) != 80 or mem.read8(ds, io_buf + 1) != 73 or mem.read8(ds, io_buf + 2) != 67 or mem.read8(ds, io_buf + 3) != 49:
+        fs_close(fd)
+        return 0
+
+    pic_w = mem.read16(ds, io_buf + 4)
+    pic_h = mem.read16(ds, io_buf + 6)
+    if pic_w <= 0 or pic_w > 640 or pic_h <= 0 or pic_h > 400:
+        fs_close(fd)
+        return 0
+
+    clear_canvas(color.WHITE)
+    px = 0
+    py = 0
+    done = 0
+
+    while done == 0:
+        n = fs_read_fd(fd, io_buf, 2040)
+        if n == 0 or n == 0xFFFF:
+            break
+        i = 0
+        while i + 1 < n and py < pic_h:
+            rlen = mem.read8(ds, io_buf + i)
+            rcol = mem.read8(ds, io_buf + i + 1)
+            i = i + 2
+            k = 0
+            while k < rlen:
+                if px < CANVAS_W and py < CANVAS_H:
+                    mem.write8(canvas_seg, py * CANVAS_W + px, rcol)
+                px = px + 1
+                if px >= pic_w:
+                    px = 0
+                    py = py + 1
+                    if py >= pic_h:
+                        done = 1
+                        break
+                k = k + 1
+
+    fs_close(fd)
+    return 1
+
+
+def seed_starter_artwork():
+    global brush_sz
+    old_b = brush_sz
+    brush_sz = 1
+    clear_canvas(color.WHITE)
+    c_rect(20, 20, 120, 100, color.LIGHT_BLUE, 1)
+    c_rect(20, 20, 120, 100, color.BLUE, 0)
+    c_circle(200, 75, 42, color.RED)
+    c_flood_fill_bfs(200, 75, color.YELLOW)
+    c_circle(200, 75, 42, color.RED)
+    c_line(20, 135, 295, 135, color.GREEN)
+    brush_sz = old_b
+
+
+# ==============================================================================
+# Shadow Buffer Compositor (0x8000): Clipped Preview + Toolbar + Zero-Smear Bar
+# ==============================================================================
+
+def draw_preview_pixel(rx: int, ry: int, col: int):
+    if rx >= 0 and rx < CANVAS_W and ry >= 0 and ry < CANVAS_H:
+        vga.pixel(rx, CANVAS_Y + ry, col)
+
+
+def draw_preview_line(x0: int, y0: int, x1: int, y1: int, col: int):
+    dx = abs_i(x1 - x0)
+    sx = 1
+    if x0 >= x1:
+        sx = -1
+    dy = 0 - abs_i(y1 - y0)
+    sy = 1
+    if y0 >= y1:
+        sy = -1
+    err = dx + dy
+    cx = x0
+    cy = y0
+    while 1:
+        draw_preview_pixel(cx, cy, col)
+        if cx == x1 and cy == y1:
+            break
+        e2 = err * 2
+        if e2 >= dy:
+            err = err + dy
+            cx = cx + sx
+        if e2 <= dx:
+            err = err + dx
+            cy = cy + sy
+
+
+def draw_preview_circle(cx: int, cy: int, rad: int, col: int):
+    x = rad
+    y = 0
+    err = 1 - x
+    while x >= y:
+        draw_preview_pixel(cx + x, cy + y, col)
+        draw_preview_pixel(cx + y, cy + x, col)
+        draw_preview_pixel(cx - y, cy + x, col)
+        draw_preview_pixel(cx - x, cy + y, col)
+        draw_preview_pixel(cx - x, cy - y, col)
+        draw_preview_pixel(cx - y, cy - x, col)
+        draw_preview_pixel(cx + y, cy - x, col)
+        draw_preview_pixel(cx + x, cy - y, col)
+        y = y + 1
+        if err < 0:
+            err = err + 2 * y + 1
+        else:
+            x = x - 1
+            err = err + 2 * (y - x) + 1
+
+
+def write_dec3(off: int, val: int):
+    ds = cpu.ds()
+    mem.write8(ds, off, 48 + ((val // 100) % 10))
+    mem.write8(ds, off + 1, 48 + ((val // 10) % 10))
+    mem.write8(ds, off + 2, 48 + (val % 10))
+
+
+def draw_coord_box(mx: int, my: int):
+    ds = cpu.ds()
+    # Explicit fill_rect before draw_text so (X,Y) coordinates NEVER smear!
+    vga.fill_rect(203, 184, 58, 12, color.BLACK)
+    mem.fill(ds, disp_buf, 0, 10)
+    if my >= CANVAS_Y and my < CANVAS_Y + CANVAS_H:
+        cx = clamp_cx(mx)
+        cy = clamp_cy(my - CANVAS_Y)
+        write_dec3(disp_buf, cx)
+        mem.write8(ds, disp_buf + 3, 44)
+        write_dec3(disp_buf + 4, cy)
+        vga.draw_text(204, 186, mem.read_str(ds, disp_buf, 7), color.YELLOW)
+    else:
+        vga.draw_text(204, 186, "---,---", color.DARK_GRAY)
+
+
+def draw_status_box():
+    ds = cpu.ds()
+    # Explicit fill_rect + 6-char truncation so status text NEVER overflows/smears
+    vga.fill_rect(264, 184, 53, 12, color.BLACK)
+    mem.fill(ds, disp_buf, 0, 10)
+    mem.copy_str(ds, disp_buf, ds, mem.addr(status_msg), 6)
+    vga.draw_text(266, 186, mem.read_str(ds, disp_buf, 6), color.LIGHT_GREEN)
+
+
+def draw_tool_btn(idx: int, x: int, lbl: str):
+    bg = win_col
+    sunk = 0
+    fg = color.BLACK
+    if cur_tool == idx:
+        bg = acc_col
+        sunk = 1
+        fg = color.WHITE
+    ui_box(x, 3, 28, 14, bg, sunk)
+    vga.draw_text(x + 2, 6, lbl, fg)
+
+
+def render_paint(mx: int, my: int):
+    ds = cpu.ds()
+    # 1. Fast far-copy of clean artwork (canvas_seg -> 0x8000:6400, strictly y=20..179)
+    mem.copy_far(0x8000, 6400, canvas_seg, 0, 51200)
+
+    # 2. Optional non-destructive pixel grid overlay (on 0x8000 ONLY)
+    if show_grid == 1:
+        gy = 8
+        while gy < CANVAS_H:
+            gx = 8
+            sy = CANVAS_Y + gy
+            while gx < CANVAS_W:
+                vga.pixel(gx, sy, color.LIGHT_GRAY)
+                gx = gx + 8
+            gy = gy + 8
+
+    # 3. Clipped rubber-band shape preview during drag (strictly inside y=20..179!)
+    if dragging == 1:
+        prx = clamp_cx(mx)
+        pry = clamp_cy(my - CANVAS_Y)
+        if cur_tool == T_LINE:
+            draw_preview_line(drag_x0, drag_y0, prx, pry, fg_col)
+        elif cur_tool == T_RECT or cur_tool == T_BOX:
+            lx = drag_x0
+            rx = prx
+            if lx > rx:
+                lx = prx
+                rx = drag_x0
+            ty = drag_y0
+            by = pry
+            if ty > by:
+                ty = pry
+                by = drag_y0
+            if cur_tool == T_BOX:
+                vga.fill_rect(lx, CANVAS_Y + ty, rx - lx + 1, by - ty + 1, fg_col)
+            else:
+                vga.rect(lx, CANVAS_Y + ty, rx - lx + 1, by - ty + 1, fg_col)
+        elif cur_tool == T_CIRC:
+            draw_preview_circle(drag_x0, drag_y0, clamp_radius(prx - drag_x0, pry - drag_y0), fg_col)
+
+    # 4. Top Tool Ribbon (y = 0..19)
+    ui_box(0, 0, 320, 20, win_col, 0)
+    draw_tool_btn(0, 1, "Pen")
+    draw_tool_btn(1, 29, "Lin")
+    draw_tool_btn(2, 57, "Rec")
+    draw_tool_btn(3, 85, "Box")
+    draw_tool_btn(4, 113, "Cir")
+    draw_tool_btn(5, 141, "Era")
+    draw_tool_btn(6, 169, "Pik")
+    draw_tool_btn(7, 197, "Fil")
+
+    # Brush Size Indicator Button (x=226..248): visual dot + 1/3/5 px label
+    ui_box(226, 3, 23, 14, win_col, 0)
+    vga.fill_rect(228, 6, 8, 8, color.BLACK)
+    bdot_w = brush_sz * 2 - 1
+    bdot_x = 232 - brush_sz
+    bdot_y = 10 - brush_sz
+    bdot_c = fg_col
+    if bdot_c == 0:
+        bdot_c = color.WHITE
+    vga.fill_rect(bdot_x, bdot_y, bdot_w, bdot_w, bdot_c)
+    mem.write8(ds, disp_buf, 48 + bdot_w)
+    mem.write8(ds, disp_buf + 1, 0)
+    vga.draw_text(238, 6, mem.read_str(ds, disp_buf, 1), color.BLACK)
+
+    g_bg = win_col
+    if show_grid == 1:
+        g_bg = color.CYAN
+    ui_box(250, 3, 28, 14, g_bg, show_grid)
+    vga.draw_text(252, 6, "Grd", color.BLACK)
+
+    ui_box(279, 3, 28, 14, win_col, 0)
+    vga.draw_text(281, 6, "Clr", color.RED)
+
+    ui_box(307, 3, 12, 14, win_col, 0)
+    vga.draw_text(309, 6, "X", color.BLACK)
+
+    # 5. Bottom 16/256 Swatch Bar, Save/Load, Live (X,Y) Coords & Status (y = 180..199)
+    ui_box(0, 180, 320, 20, win_col, 0)
+    ui_box(2, 183, 12, 14, fg_col, 1)
+
+    bbase = pal_bank * 16
+    ci = 0
+    while ci < 16:
+        cidx = bbase + ci
+        sx = 15 + ci * 7
+        vga.fill_rect(sx, 184, 6, 12, cidx)
+        if cidx == fg_col:
+            vga.rect(sx - 1, 183, 8, 14, color.WHITE)
+        ci = ci + 1
+
+    ui_box(128, 183, 36, 14, win_col, 0)
+    vga.draw_text(130, 186, "Save", color.BLACK)
+    ui_box(165, 183, 36, 14, win_col, 0)
+    vga.draw_text(167, 186, "Load", color.BLACK)
+
+    ui_box(202, 183, 60, 14, color.BLACK, 1)
+    draw_coord_box(mx, my)
+
+    ui_box(263, 183, 55, 14, color.BLACK, 1)
+    draw_status_box()
+
+
+def set_bank_status():
+    global status_msg
+    if pal_bank == 0:
+        status_msg = "Bank 0"
+    elif pal_bank == 1:
+        status_msg = "Bank 1"
+    elif pal_bank == 2:
+        status_msg = "Bank 2"
+    elif pal_bank == 3:
+        status_msg = "Bank 3"
+    else:
+        status_msg = "256Pal"
+
+
+def set_brush_status():
+    global status_msg
+    if brush_sz == 1:
+        status_msg = "Sz:1px"
+    elif brush_sz == 2:
+        status_msg = "Sz:3px"
+    else:
+        status_msg = "Sz:5px"
+
+
+def do_save_pic():
+    global status_msg
+    if save_pic_rle("/HOME/ART.PIC") == 1:
+        if active_path != "/HOME/ART.PIC":
+            save_pic_rle(active_path)
+        status_msg = "Saved!"
+    else:
+        status_msg = "ErrSav"
+
+
+def main():
+    global canvas_seg, cur_tool, fg_col, pal_bank, brush_sz, show_grid
+    global dragging, drag_x0, drag_y0, last_rx, last_ry, active_path, status_msg
+
+    # Allocate dedicated 64 KB MCB far canvas (4000 paragraphs = 64,000 B)
+    canvas_seg = sys_mcb_alloc(4000)
+    if canvas_seg == 0:
+        return
+
+    load_sys_theme()
+    arg = sys_get_arg()
+    if arg != "":
+        active_path = arg
+
+    if load_pic_rle(active_path) == 1:
+        status_msg = "PIC OK"
+    elif active_path != "/HOME/ART.PIC" and load_pic_rle("/HOME/ART.PIC") == 1:
+        active_path = "/HOME/ART.PIC"
+        status_msg = "ART OK"
+    else:
+        seed_starter_artwork()
+        status_msg = "Ready"
+
+    vga.init(0x13)
+    vga.use_buffer()
+    mouse.init()
+
+    mx = mouse.x()
+    my = mouse.y()
+    prev_mx = mx
+    prev_my = my
+    prev_btn = mouse.click()
+
+    render_paint(mx, my)
+    mouse.draw(mx, my)
+
+    running = 1
+    while running == 1:
+        need_redraw = 0
+
+        mouse.update()
+        mx = mouse.x()
+        my = mouse.y()
+        btn = mouse.click()
+        rbtn = mouse.rclick()
+        just_pressed = 0
+        just_released = 0
+        if btn == 1 and prev_btn == 0:
+            just_pressed = 1
+        if btn == 0 and prev_btn == 1:
+            just_released = 1
+        prev_btn = btn
+
+        # Right-click quick eyedropper on canvas or reverse bank cycle on swatch
+        if rbtn == 1:
+            if my >= CANVAS_Y and my < CANVAS_Y + CANVAS_H:
+                fg_col = c_pget(mx, my - CANVAS_Y)
+                pal_bank = fg_col // 16
+                status_msg = "Picked"
+                need_redraw = 1
+
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            if k == keyb.ESC or ka == 27 or k == keyb.CTRL_Q:
+                dragging = 0
+                running = 0
+            elif k == keyb.CTRL_S or ka == 19 or k == keyb.F2:
+                do_save_pic()
+                need_redraw = 1
+            elif k == keyb.TAB or ka == 9:
+                pal_bank = (pal_bank + 1) & 15
+                set_bank_status()
+                need_redraw = 1
+            elif ka == 49:
+                brush_sz = 1
+                set_brush_status()
+                need_redraw = 1
+            elif ka == 50:
+                brush_sz = 2
+                set_brush_status()
+                need_redraw = 1
+            elif ka == 51:
+                brush_sz = 3
+                set_brush_status()
+                need_redraw = 1
+            elif ka == 91 and brush_sz > 1:
+                brush_sz = brush_sz - 1
+                set_brush_status()
+                need_redraw = 1
+            elif ka == 93 and brush_sz < 3:
+                brush_sz = brush_sz + 1
+                set_brush_status()
+                need_redraw = 1
+            elif ka == 103 or ka == 71:
+                show_grid = 1 - show_grid
+                need_redraw = 1
+            elif ka == 112 or ka == 80:
+                cur_tool = T_PEN
+                need_redraw = 1
+            elif ka == 108 or ka == 76:
+                cur_tool = T_LINE
+                need_redraw = 1
+            elif ka == 114 or ka == 82:
+                cur_tool = T_RECT
+                need_redraw = 1
+            elif ka == 98 or ka == 66:
+                cur_tool = T_BOX
+                need_redraw = 1
+            elif ka == 99 or ka == 67:
+                cur_tool = T_CIRC
+                need_redraw = 1
+            elif ka == 101 or ka == 69:
+                cur_tool = T_ERASE
+                need_redraw = 1
+            elif ka == 107 or ka == 75:
+                cur_tool = T_PICK
+                need_redraw = 1
+            elif ka == 102 or ka == 70:
+                cur_tool = T_FILL
+                need_redraw = 1
+
+        if just_pressed == 1:
+            # Top toolbar (y = 0..19)
+            if my < CANVAS_Y:
+                if mx >= 307 and mx <= 319:
+                    dragging = 0
+                    running = 0
+                elif mx >= 1 and mx < 225:
+                    ti = (mx - 1) // 28
+                    if ti >= 0 and ti <= 7:
+                        cur_tool = ti
+                        need_redraw = 1
+                elif mx >= 226 and mx <= 248:
+                    brush_sz = brush_sz + 1
+                    if brush_sz > 3:
+                        brush_sz = 1
+                    set_brush_status()
+                    need_redraw = 1
+                elif mx >= 250 and mx <= 277:
+                    show_grid = 1 - show_grid
+                    need_redraw = 1
+                elif mx >= 279 and mx <= 306:
+                    clear_canvas(color.WHITE)
+                    status_msg = "Clear!"
+                    need_redraw = 1
+            # Bottom palette & Save/Load bar (y >= 180)
+            elif my >= CANVAS_Y + CANVAS_H:
+                if mx >= 2 and mx <= 14 and my >= 183 and my <= 197:
+                    pal_bank = (pal_bank + 1) & 15
+                    set_bank_status()
+                    need_redraw = 1
+                elif mx >= 15 and mx < 127 and my >= 183 and my <= 197:
+                    fg_col = pal_bank * 16 + ((mx - 15) // 7)
+                    need_redraw = 1
+                elif mx >= 128 and mx <= 163 and my >= 183 and my <= 197:
+                    do_save_pic()
+                    need_redraw = 1
+                elif mx >= 165 and mx <= 200 and my >= 183 and my <= 197:
+                    if load_pic_rle(active_path) == 1:
+                        status_msg = "Loaded"
+                    else:
+                        status_msg = "No PIC"
+                    need_redraw = 1
+            # Canvas press (y = 20..179)
+            else:
+                rx = clamp_cx(mx)
+                ry = clamp_cy(my - CANVAS_Y)
+                if cur_tool == T_PEN:
+                    c_brush_stamp(rx, ry, fg_col, brush_sz - 1)
+                    last_rx = rx
+                    last_ry = ry
+                    dragging = 1
+                elif cur_tool == T_ERASE:
+                    c_erase_stamp(rx, ry)
+                    last_rx = rx
+                    last_ry = ry
+                    dragging = 1
+                elif cur_tool == T_PICK:
+                    fg_col = c_pget(rx, ry)
+                    pal_bank = fg_col // 16
+                    status_msg = "Picked"
+                elif cur_tool == T_FILL:
+                    c_flood_fill_bfs(rx, ry, fg_col)
+                    status_msg = "Filled"
+                else:
+                    drag_x0 = rx
+                    drag_y0 = ry
+                    last_rx = rx
+                    last_ry = ry
+                    dragging = 1
+                need_redraw = 1
+
+        elif btn == 1 and dragging == 1:
+            rx = clamp_cx(mx)
+            ry = clamp_cy(my - CANVAS_Y)
+            if rx != last_rx or ry != last_ry:
+                if cur_tool == T_PEN:
+                    c_line(last_rx, last_ry, rx, ry, fg_col)
+                elif cur_tool == T_ERASE:
+                    c_erase_stroke(last_rx, last_ry, rx, ry)
+                last_rx = rx
+                last_ry = ry
+                need_redraw = 1
+
+        elif just_released == 1 and dragging == 1:
+            rx = clamp_cx(mx)
+            ry = clamp_cy(my - CANVAS_Y)
+            if cur_tool == T_LINE:
+                c_line(drag_x0, drag_y0, rx, ry, fg_col)
+            elif cur_tool == T_RECT:
+                c_rect(drag_x0, drag_y0, rx, ry, fg_col, 0)
+            elif cur_tool == T_BOX:
+                c_rect(drag_x0, drag_y0, rx, ry, fg_col, 1)
+            elif cur_tool == T_CIRC:
+                c_circle(drag_x0, drag_y0, clamp_radius(rx - drag_x0, ry - drag_y0), fg_col)
+            dragging = 0
+            need_redraw = 1
+
+        if running == 1:
+            if need_redraw == 1:
+                render_paint(mx, my)
+                mouse.draw(mx, my)
+                prev_mx = mx
+                prev_my = my
+            elif mx != prev_mx or my != prev_my:
+                draw_coord_box(mx, my)
+                mouse.draw(mx, my)
+                prev_mx = mx
+                prev_my = my
+
+        cpu.idle()
+
+    while mouse.click() == 1:
+        mouse.update()
+    mouse.shutdown()
+    vga.reset()
+    sys_mcb_free(canvas_seg)
+
+
+main()

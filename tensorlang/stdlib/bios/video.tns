@@ -1,0 +1,172 @@
+# TensorLang Standard Library: BIOS Video Services (INT 10h)
+# Pure TensorLang implementation using cpu, irq, and mem intrinsics.
+
+import cpu
+import irq
+import mem
+
+# Standard Video Modes
+MODE_TEXT_80X25 = 0x03
+MODE_VGA_320X200 = 0x13
+
+# Переключает видеорежим BIOS (INT 10h, AH=00h).
+# Параметры:
+#   - mode: int: Номер видеорежима (0x03 — текст 80x25, 0x13 — графика VGA 320x200x256).
+# Пример:
+#   bios.set_mode(0x03)
+def set_mode(mode):
+    irq.int86(0x10, cpu.hl(0x00, mode), 0, 0, 0)
+
+# Псевдоним функции set_mode(mode) — переключает видеорежим BIOS (INT 10h, AH=00h).
+# Параметры:
+#   - mode: int: Номер видеорежима (0x03 или 0x13).
+# Пример:
+#   bios.set_video_mode(0x13)
+def set_video_mode(mode):
+    set_mode(mode)
+
+# Выводит один ASCII-символ на экран с заданным атрибутом цвета (Text Mode 0x03 и Graphics Mode 0x13).
+# В текстовом режиме сначала устанавливает цветовой атрибут ячейки через INT 10h AH=09h,
+# а затем продвигает курсор и обрабатывает управляющие символы (\r, \n) через INT 10h AH=0Eh.
+# Параметры:
+#   - ch: int: ASCII-код символа (например, 65 для 'A', 13 для CR, 10 для LF).
+#   - color: int = 7: Атрибут цвета VGA (0..15 цвет текста, старший полубайт — фон; по умолчанию 7 — светло-серый).
+# Пример:
+#   bios.putc(65, 14)  # Жёлтая буква 'A'
+def putc(ch, color=7):
+    if ch >= 32:
+        irq.int86(0x10, cpu.hl(0x09, ch), color, 1, 0)
+    irq.int86(0x10, cpu.hl(0x0E, ch), 0, 0, 0)
+
+# Псевдоним функции putc(ch, color) — выводит символ в режиме телетайпа с поддержкой цвета.
+# Параметры:
+#   - ch: int: ASCII-код символа.
+#   - color: int = 7: Атрибут цвета VGA (по умолчанию 7).
+# Пример:
+#   bios.teletype(65, 10)
+def teletype(ch, color=7):
+    putc(ch, color)
+
+# Выводит нуль-терминированную строку без перевода строки с указанным цветом текста/фона.
+# Параметры:
+#   - s: str: Строковый литерал или указатель на строку в сегменте DS.
+#   - color: int = 7: Атрибут цвета VGA (например, 7 — серый, 10 — зелёный, 14 — жёлтый, 15 — ярко-белый, 0x1F — белый на синем).
+# Пример:
+#   bios.prints("[OK] Kernel Ready", 10)
+def prints(s, color=7):
+    s = mem.addr(s)
+    while True:
+        b = mem.read8(cpu.ds(), s)
+        if b == 0:
+            break
+        putc(b, color)
+        s = s + 1
+
+# Выводит нуль-терминированную строку указанным цветом и переводит курсор на новую строку (CRLF: 13, 10).
+# Параметры:
+#   - s: str: Строка для вывода.
+#   - color: int = 7: Атрибут цвета VGA (0..255, по умолчанию 7).
+# Пример:
+#   bios.println("Welcome to TensorLang OS!", 14)
+def println(s, color=7):
+    prints(s, color)
+    irq.int86(0x10, 0x0E0D, 0, 0, 0)
+    irq.int86(0x10, 0x0E0A, 0, 0, 0)
+
+# Устанавливает позицию аппаратного текстового курсора BIOS (INT 10h, AH=02h).
+# Параметры:
+#   - row: int: Номер строки экрана (0..24).
+#   - col: int: Номер колонки экрана (0..79).
+#   - page: int = 0: Номер видеостраницы (по умолчанию 0).
+# Пример:
+#   bios.set_cursor(12, 30)
+def set_cursor(row, col, page=0):
+    irq.int86(0x10, cpu.hl(0x02, 0), cpu.hl(page, 0), 0, cpu.hl(row, col))
+
+# Возвращает текущую строку (0..24) аппаратного курсора BIOS (INT 10h, AH=03h).
+# Параметры:
+#   - page: int = 0: Номер видеостраницы (по умолчанию 0).
+# Возвращает: int — текущая строка курсора (DH).
+# Пример:
+#   r = bios.get_cursor_row()
+def get_cursor_row(page=0):
+    irq.int86(0x10, cpu.hl(0x03, 0), cpu.hl(page, 0), 0, 0)
+    return cpu.hi(irq.dx())
+
+# Возвращает текущую колонку (0..79) аппаратного курсора BIOS (INT 10h, AH=03h).
+# Параметры:
+#   - page: int = 0: Номер видеостраницы (по умолчанию 0).
+# Возвращает: int — текущая колонка курсора (DL).
+# Пример:
+#   c = bios.get_cursor_col()
+def get_cursor_col(page=0):
+    irq.int86(0x10, cpu.hl(0x03, 0), cpu.hl(page, 0), 0, 0)
+    return cpu.lo(irq.dx())
+
+# Прокручивает прямоугольное текстовое окно вверх на lines строк (INT 10h, AH=06h).
+# Параметры:
+#   - lines: int: Число строк прокрутки (0 — полная очистка окна).
+#   - attr: int: Атрибут цвета освобождаемых строк.
+#   - r1: int: Верхняя строка окна (0..24).
+#   - c1: int: Левая колонка окна (0..79).
+#   - r2: int: Нижняя строка окна (0..24).
+#   - c2: int: Правая колонка окна (0..79).
+# Пример:
+#   bios.scroll_up(1, 0x07, 0, 0, 24, 79)
+def scroll_up(lines, attr, r1, c1, r2, c2):
+    irq.int86(0x10, cpu.hl(0x06, lines), cpu.hl(attr, 0), cpu.hl(r1, c1), cpu.hl(r2, c2))
+
+# Прокручивает прямоугольное текстовое окно вниз на lines строк (INT 10h, AH=07h).
+# Параметры:
+#   - lines: int: Число строк прокрутки (0 — полная очистка окна).
+#   - attr: int: Атрибут цвета освобождаемых строк.
+#   - r1: int: Верхняя строка окна (0..24).
+#   - c1: int: Левая колонка окна (0..79).
+#   - r2: int: Нижняя строка окна (0..24).
+#   - c2: int: Правая колонка окна (0..79).
+# Пример:
+#   bios.scroll_down(1, 0x07, 0, 0, 24, 79)
+def scroll_down(lines, attr, r1, c1, r2, c2):
+    irq.int86(0x10, cpu.hl(0x07, lines), cpu.hl(attr, 0), cpu.hl(r1, c1), cpu.hl(r2, c2))
+
+# Очищает весь текстовый экран 80x25 заданным атрибутом цвета и возвращает курсор в (0, 0).
+# Параметры:
+#   - attr: int = 0x07: Байт атрибута цвета фона и текста (например, 0x07 — серый на чёрном, 0x1F — белый на синем).
+# Пример:
+#   bios.clear_screen(0x1F)
+def clear_screen(attr=0x07):
+    irq.int86(0x10, 0x0600, cpu.hl(attr, 0), 0x0000, 0x184F)
+    irq.int86(0x10, 0x0200, 0x0000, 0x0000, 0x0000)
+
+# Рисует пиксель по координатам (x, y) в графическом режиме через BIOS (INT 10h, AH=0Ch).
+# Параметры:
+#   - x: int: Координата X (0..319 в режиме 0x13).
+#   - y: int: Координата Y (0..199 в режиме 0x13).
+#   - color: int: Цвет пикселя (0..255).
+#   - page: int = 0: Номер видеостраницы.
+# Пример:
+#   bios.put_pixel(160, 100, 14)
+def put_pixel(x, y, color, page=0):
+    irq.int86(0x10, cpu.hl(0x0C, color), cpu.hl(page, 0), x, y)
+
+# Считывает цвет пикселя по координатам (x, y) через BIOS (INT 10h, AH=0Dh).
+# Параметры:
+#   - x: int: Координата X.
+#   - y: int: Координата Y.
+#   - page: int = 0: Номер видеостраницы.
+# Возвращает: int — индекс цвета пикселя (AL).
+# Пример:
+#   c = bios.get_pixel(160, 100)
+def get_pixel(x, y, page=0):
+    return cpu.lo(irq.int86(0x10, cpu.hl(0x0D, 0), cpu.hl(page, 0), x, y))
+
+# Записывает символ ch и атрибут цвета attr в текущей позиции курсора count раз без сдвига курсора (INT 10h, AH=09h).
+# Параметры:
+#   - ch: int: ASCII-код символа.
+#   - attr: int: Байт атрибута цвета (фон и текст).
+#   - count: int = 1: Количество повторений символа.
+#   - page: int = 0: Номер видеостраницы.
+# Пример:
+#   bios.write_char_attr(42, 0x0E, 10)
+def write_char_attr(ch, attr, count=1, page=0):
+    irq.int86(0x10, cpu.hl(0x09, ch), cpu.hl(page, attr), count, 0)

@@ -1,0 +1,483 @@
+# @tcss gui.tcss
+# ==============================================================================
+# LamaOS v5.0 - Graphical Desktop Shell & Application Launcher (gui.tns)
+# Zero bare-key 1/2/3 hijacking; live RTC + MCB RAM taskbar; clean CLI exit!
+# ==============================================================================
+import vga
+import color
+import cpu
+import irq
+import keyb
+import mem
+import mouse
+import os
+from api.gfx_primitives import clear_screen_color, draw_Beveled_Box, draw_Button, draw_Window, fill_rect, button_frame
+from api.gfx_api import gfx_desktop_icon, gfx_shadow_text
+from api.keyb_api import key_get_layout, key_poll_layout, key_toggle_layout, key_is_f12
+from api.ui_api import load_theme, ui_save_theme, ui_invalidate_theme_cache
+from api.sys_api import kver, kticks, kreboot, sys_mcb_free_kb
+from api.drv_api import rtc_packed_time
+from api.sound_api import sfx_click, sfx_open
+from lib.input_ctl import MouseController
+
+ICON_LABELS = ("Explorer", "Shell", "Editor", "Paint", "Chess", "Sheet", "Browser", "Settings", "Studio", "SysMon", "RegEdit", "AppStore")
+ICON_BINS = ("/BIN/EXPLORER.BIN", "/BIN/SHELL.BIN", "/BIN/EDITOR.BIN", "/BIN/PAINT.BIN", "/BIN/CHESS.BIN", "/BIN/SHEET.BIN", "/BIN/BROWSER.BIN", "/BIN/SETTINGS.BIN", "/BIN/IDE.BIN", "/BIN/SYSMON.BIN", "/BIN/REGEDIT.BIN", "/BIN/PKG.BIN")
+
+MENU_LABELS = ("Explorer", "Terminal", "Studio IDE", "Notepad", "Web Browser", "LamaPaint", "LamaSheet", "LamaChess", "SysMonitor", "RegEdit", "Settings", "App Store", "Exit to CLI", "Reboot PC")
+MENU_BINS = ("/BIN/EXPLORER.BIN", "/BIN/SHELL.BIN", "/BIN/IDE.BIN", "/BIN/EDITOR.BIN", "/BIN/BROWSER.BIN", "/BIN/PAINT.BIN", "/BIN/SHEET.BIN", "/BIN/CHESS.BIN", "/BIN/SYSMON.BIN", "/BIN/REGEDIT.BIN", "/BIN/SETTINGS.BIN", "/BIN/PKG.BIN", "", "")
+
+CTX_ITEMS = ("1. Terminal", "2. Explorer", "3. Next Theme", "4. Settings")
+
+def pad2(n: int) -> str:
+    if n < 10:
+        return "0" + str(n)
+    return str(n)
+
+def rtc_clock_str() -> str:
+    pt = rtc_packed_time()
+    hh = cpu.shr(pt, 8) & 0xFF
+    mm = pt & 0xFF
+    return pad2(hh) + ":" + pad2(mm)
+
+def get_active_desktop() -> int:
+    return irq.syscall(29, 0, 0, 0) & 3
+
+def set_active_desktop(slot: int):
+    irq.syscall(29, slot & 3, 0, 1)
+
+def draw_taskbar(win_col: int, acc_col: int, menu_open: int, desk_sw_open: int, kbd_lang: int):
+    ver = kver()
+    maj = cpu.shr(ver, 8) & 0xFF
+    min_v = cpu.shr(ver, 4) & 0x0F
+    free_kb = sys_mcb_free_kb()
+    dslot = get_active_desktop() + 1
+    clk = rtc_clock_str()
+
+    fill_rect(0, 182, 320, 18, win_col)
+    vga.hline(0, 182, 320, color.WHITE)
+    draw_Button(2, 184, 56, 14, win_col, "LamaOS", menu_open)
+
+    # Virtual desktop switcher button [D1..D4]
+    draw_Button(60, 184, 26, 14, win_col, f"D{dslot}", desk_sw_open)
+
+    # Live MCB Free RAM + Version status tray
+    draw_Beveled_Box(88, 184, 150, 14, win_col, 1)
+    st_txt = f"v{maj}.{min_v} | Free:{free_kb}KB"
+    if len(st_txt) > 18:
+        st_txt = st_txt[:18]
+    vga.draw_text(92, 187, st_txt, color.BLACK)
+
+    # EN / RU CP866 keyboard layout indicator & toggle button
+    l_lbl = "EN"
+    if kbd_lang == 1:
+        l_lbl = "RU"
+    draw_Button(240, 184, 26, 14, win_col, l_lbl, kbd_lang)
+
+    # Live RTC HH:MM clock box
+    draw_Beveled_Box(268, 184, 50, 14, win_col, 1)
+    vga.draw_text(273, 187, clk[:5], color.BLACK)
+
+def draw_desktop_icons(bg_col: int, icon_sel: int):
+    ver = kver()
+    maj = cpu.shr(ver, 8) & 0xFF
+    min_v = cpu.shr(ver, 4) & 0x0F
+    dslot = get_active_desktop() + 1
+
+    clear_screen_color(bg_col)
+    cols = (18, 92, 166, 240)
+    rows = (12, 66, 120)
+    idx = 0
+    while idx < 12:
+        r = idx // 4
+        c = idx % 4
+        ix = cols[c]
+        iy = rows[r]
+        if idx == icon_sel:
+            button_frame(ix - 2, iy - 2, 36, 26, color.YELLOW, color.YELLOW)
+        gfx_desktop_icon(ix, iy, idx, ICON_LABELS[idx])
+        idx = idx + 1
+
+    wm_txt = f"LamaOS v{maj}.{min_v} [Desk {dslot}]"
+    wx = (320 - len(wm_txt) * 8) // 2
+    if wx < 4:
+        wx = 4
+    gfx_shadow_text(wx, 169, wm_txt, color.WHITE, color.BLACK)
+
+def draw_start_menu(sel: int, win_col: int, acc_col: int):
+    draw_Window(2, 16, 140, 164, win_col, acc_col, "LamaOS v5.0", 0)
+    sel_fg = color.WHITE
+    if acc_col == 7 or acc_col == 10 or acc_col == 11 or acc_col == 14 or acc_col == 15:
+        sel_fg = color.BLACK
+    i = 0
+    while i < 14:
+        py = 31 + i * 10
+        if i == sel:
+            fill_rect(6, py, 132, 10, acc_col)
+            vga.draw_text(10, py + 1, MENU_LABELS[i], sel_fg)
+        else:
+            fill_rect(6, py, 132, 10, win_col)
+            fg = color.BLACK
+            if i == 12:
+                fg = color.BLUE
+            elif i == 13:
+                fg = color.RED
+            vga.draw_text(10, py + 1, MENU_LABELS[i], fg)
+        i = i + 1
+
+def draw_ctx_menu(ctx_sel: int, win_col: int, acc_col: int):
+    draw_Window(98, 58, 124, 74, win_col, acc_col, "Quick Actions", 0)
+    sel_fg = color.WHITE
+    if acc_col == 7 or acc_col == 10 or acc_col == 11 or acc_col == 14 or acc_col == 15:
+        sel_fg = color.BLACK
+    i = 0
+    while i < 4:
+        iy = 74 + i * 13
+        if i == ctx_sel:
+            fill_rect(102, iy, 116, 12, acc_col)
+            vga.draw_text(106, iy + 2, CTX_ITEMS[i], sel_fg)
+        else:
+            fill_rect(102, iy, 116, 12, win_col)
+            vga.draw_text(106, iy + 2, CTX_ITEMS[i], color.BLACK)
+        i = i + 1
+
+def draw_desk_switcher(win_col: int, acc_col: int):
+    cur_d = get_active_desktop()
+    draw_Window(70, 68, 180, 56, win_col, acc_col, "Switch Desktop [1-4]", 0)
+    i = 0
+    while i < 4:
+        bx = 78 + i * 42
+        draw_Button(bx, 90, 38, 22, win_col, f"D{i + 1}", i == cur_d)
+        i = i + 1
+
+def hit_test_icon(mx: int, my: int) -> int:
+    cols = (18, 92, 166, 240)
+    rows = (12, 66, 120)
+    idx = 0
+    while idx < 12:
+        r = idx // 4
+        c = idx % 4
+        ix = cols[c]
+        iy = rows[r]
+        if (ix - 12) <= mx <= (ix + 44) and (iy - 2) <= my <= (iy + 34):
+            return idx
+        idx = idx + 1
+    return -1
+
+def launch_child(bin_path: str, mc: MouseController):
+    sfx_open()
+    mouse.shutdown()
+    vga.reset()
+    color.reset()
+    color.set(color.WHITE)
+    os.clear()
+    os.set_arg("")
+    os.exec(bin_path)
+    vga.init(0x13)
+    vga.use_buffer()
+    ui_invalidate_theme_cache()
+    mc.init()
+
+def cycle_theme(cur_bg: int) -> int:
+    bgs = (color.CYAN, color.BLACK, color.GREEN, color.MAGENTA)
+    accs = (color.BLUE, color.RED, color.BLACK, color.MAGENTA)
+    nxt = 0
+    i = 0
+    while i < 4:
+        if bgs[i] == cur_bg:
+            nxt = (i + 1) & 3
+        i = i + 1
+    ui_save_theme(bgs[nxt], color.LIGHT_GRAY, accs[nxt])
+    return bgs[nxt]
+
+def main():
+    theme = load_theme()
+    bg_col = theme.bg_col
+    win_col = theme.win_col
+    acc_col = theme.acc_col
+
+    vga.init(0x13)
+    vga.use_buffer()
+    mc = MouseController()
+    mc.init()
+
+    icon_sel = 0
+    menu_open = 0
+    menu_sel = 0
+    ctx_open = 0
+    ctx_sel = 0
+    desk_sw_open = 0
+
+    last_pt = rtc_packed_time()
+    last_ram = sys_mcb_free_kb()
+    last_poll_t = kticks()
+    kbd_lang = key_get_layout()
+    need_draw = 1
+    running = 1
+
+    while running == 1:
+        cur_lang = key_poll_layout()
+        if cur_lang != kbd_lang:
+            kbd_lang = cur_lang
+            need_draw = 1
+
+        now_t = kticks()
+        if cpu.ugt(now_t - last_poll_t, 36):
+            last_poll_t = now_t
+            cur_pt = rtc_packed_time()
+            cur_ram = sys_mcb_free_kb()
+            if cur_pt != last_pt or cur_ram != last_ram:
+                last_pt = cur_pt
+                last_ram = cur_ram
+                need_draw = 1
+
+        if need_draw == 1:
+            theme = load_theme()
+            bg_col = theme.bg_col
+            win_col = theme.win_col
+            acc_col = theme.acc_col
+
+            mc.erase()
+            draw_desktop_icons(bg_col, icon_sel)
+            draw_taskbar(win_col, acc_col, menu_open, desk_sw_open, kbd_lang)
+            if menu_open == 1:
+                draw_start_menu(menu_sel, win_col, acc_col)
+            elif ctx_open == 1:
+                draw_ctx_menu(ctx_sel, win_col, acc_col)
+            elif desk_sw_open == 1:
+                draw_desk_switcher(win_col, acc_col)
+            mc.draw()
+            vga.flip()
+            need_draw = 0
+
+        k = check_key()
+        if k != 0:
+            ka = k & 0xFF
+            sc = cpu.shr(k, 8) & 0xFF
+            alt_held = 0
+            if (mem.read8(0x0000, 0x0417) & 0x08) != 0:
+                alt_held = 1
+
+            # F12 toggles EN/RU CP866 keyboard layout
+            if key_is_f12(k) == 1:
+                kbd_lang = key_toggle_layout()
+                sfx_click()
+                need_draw = 1
+            # Alt+1..4 (BIOS scancodes 0x78..0x7B or Alt modifier + '1'..'4') switches Virtual Desktop
+            elif (sc >= 0x78 and sc <= 0x7B) or (alt_held == 1 and ka >= ord("1") and ka <= ord("4")):
+                if sc >= 0x78 and sc <= 0x7B:
+                    set_active_desktop(sc - 0x78)
+                else:
+                    set_active_desktop(ka - ord("1"))
+                desk_sw_open = 0
+                sfx_click()
+                need_draw = 1
+            elif k == keyb.F2:
+                desk_sw_open = 1 - desk_sw_open
+                menu_open = 0
+                ctx_open = 0
+                sfx_click()
+                need_draw = 1
+            elif desk_sw_open == 1:
+                if k == keyb.ESC or ka == 27:
+                    desk_sw_open = 0
+                    need_draw = 1
+                elif ka >= ord("1") and ka <= ord("4"):
+                    set_active_desktop(ka - ord("1"))
+                    desk_sw_open = 0
+                    sfx_click()
+                    need_draw = 1
+                elif k == keyb.RIGHT:
+                    set_active_desktop((get_active_desktop() + 1) & 3)
+                    need_draw = 1
+                elif k == keyb.LEFT:
+                    set_active_desktop((get_active_desktop() + 3) & 3)
+                    need_draw = 1
+                elif k == keyb.ENTER or ka == 13:
+                    desk_sw_open = 0
+                    need_draw = 1
+            elif ctx_open == 1:
+                if k == keyb.ESC or ka == 27 or k == keyb.TAB or ka == 9:
+                    ctx_open = 0
+                    need_draw = 1
+                elif k == keyb.DOWN and ctx_sel < 3:
+                    ctx_sel = ctx_sel + 1
+                    need_draw = 1
+                elif k == keyb.UP and ctx_sel > 0:
+                    ctx_sel = ctx_sel - 1
+                    need_draw = 1
+                elif (ka >= ord("1") and ka <= ord("4")) or k == keyb.ENTER or ka == 13:
+                    choice = ctx_sel
+                    if ka >= ord("1") and ka <= ord("4"):
+                        choice = ka - ord("1")
+                    ctx_open = 0
+                    if choice == 0:
+                        launch_child("/BIN/SHELL.BIN", mc)
+                    elif choice == 1:
+                        launch_child("/BIN/EXPLORER.BIN", mc)
+                    elif choice == 2:
+                        cycle_theme(bg_col)
+                        sfx_click()
+                    else:
+                        launch_child("/BIN/SETTINGS.BIN", mc)
+                    need_draw = 1
+            elif menu_open == 1:
+                if k == keyb.ESC or ka == 27 or ka == 32:
+                    menu_open = 0
+                    need_draw = 1
+                elif k == keyb.DOWN:
+                    if menu_sel < 13:
+                        menu_sel = menu_sel + 1
+                    else:
+                        menu_sel = 0
+                    need_draw = 1
+                elif k == keyb.UP:
+                    if menu_sel > 0:
+                        menu_sel = menu_sel - 1
+                    else:
+                        menu_sel = 13
+                    need_draw = 1
+                elif k == keyb.ENTER or ka == 13:
+                    menu_open = 0
+                    if menu_sel == 12:
+                        running = 0
+                    elif menu_sel == 13:
+                        mouse.shutdown()
+                        vga.reset()
+                        color.reset()
+                        color.set(color.WHITE)
+                        os.clear()
+                        kreboot()
+                    else:
+                        launch_child(MENU_BINS[menu_sel], mc)
+                        kbd_lang = key_get_layout()
+                        need_draw = 1
+            else:
+                # Bare desktop: NO 1/2/3 hijacking!
+                if k == keyb.ESC or ka == 27:
+                    running = 0
+                elif ka == 32:
+                    menu_open = 1
+                    sfx_click()
+                    need_draw = 1
+                elif k == keyb.TAB or ka == 9:
+                    ctx_open = 1
+                    sfx_click()
+                    need_draw = 1
+                elif k == keyb.RIGHT and icon_sel < 11:
+                    icon_sel = icon_sel + 1
+                    need_draw = 1
+                elif k == keyb.LEFT and icon_sel > 0:
+                    icon_sel = icon_sel - 1
+                    need_draw = 1
+                elif k == keyb.DOWN and icon_sel + 4 <= 11:
+                    icon_sel = icon_sel + 4
+                    need_draw = 1
+                elif k == keyb.UP and icon_sel >= 4:
+                    icon_sel = icon_sel - 4
+                    need_draw = 1
+                elif k == keyb.ENTER or ka == 13:
+                    launch_child(ICON_BINS[icon_sel], mc)
+                    kbd_lang = key_get_layout()
+                    need_draw = 1
+
+        mc.poll()
+        mx = mc.x
+        my = mc.y
+
+        if mc.just_right_clicked:
+            ctx_open = 1 - ctx_open
+            menu_open = 0
+            desk_sw_open = 0
+            sfx_click()
+            need_draw = 1
+
+        if menu_open == 1 and 6 <= mx <= 138 and 31 <= my <= 170:
+            hov = (my - 31) // 10
+            if 0 <= hov <= 13 and hov != menu_sel:
+                menu_sel = hov
+                need_draw = 1
+        elif ctx_open == 1 and 102 <= mx <= 218 and 74 <= my <= 125:
+            hov_c = (my - 74) // 13
+            if 0 <= hov_c <= 3 and hov_c != ctx_sel:
+                ctx_sel = hov_c
+                need_draw = 1
+
+        if mc.just_clicked:
+            if 2 <= mx <= 58 and 184 <= my <= 198:
+                menu_open = 1 - menu_open
+                ctx_open = 0
+                desk_sw_open = 0
+                sfx_click()
+                need_draw = 1
+            elif 60 <= mx <= 86 and 184 <= my <= 198:
+                desk_sw_open = 1 - desk_sw_open
+                menu_open = 0
+                ctx_open = 0
+                sfx_click()
+                need_draw = 1
+            elif 240 <= mx <= 266 and 184 <= my <= 198:
+                kbd_lang = key_toggle_layout()
+                sfx_click()
+                need_draw = 1
+            elif desk_sw_open == 1:
+                if 90 <= my <= 112 and 78 <= mx <= 242:
+                    d_idx = (mx - 78) // 42
+                    bx = 78 + d_idx * 42
+                    if 0 <= d_idx <= 3 and bx <= mx <= bx + 38:
+                        set_active_desktop(d_idx)
+                        sfx_click()
+                desk_sw_open = 0
+                need_draw = 1
+            elif ctx_open == 1:
+                if 102 <= mx <= 218 and 74 <= my <= 125:
+                    choice = (my - 74) // 13
+                    ctx_open = 0
+                    if choice == 0:
+                        launch_child("/BIN/SHELL.BIN", mc)
+                    elif choice == 1:
+                        launch_child("/BIN/EXPLORER.BIN", mc)
+                    elif choice == 2:
+                        cycle_theme(bg_col)
+                        sfx_click()
+                    else:
+                        launch_child("/BIN/SETTINGS.BIN", mc)
+                    kbd_lang = key_get_layout()
+                else:
+                    ctx_open = 0
+                need_draw = 1
+            elif menu_open == 1:
+                if 6 <= mx <= 138 and 31 <= my <= 170:
+                    chosen = (my - 31) // 10
+                    menu_open = 0
+                    if chosen == 12:
+                        running = 0
+                    elif chosen == 13:
+                        mouse.shutdown()
+                        vga.reset()
+                        color.reset()
+                        color.set(color.WHITE)
+                        os.clear()
+                        kreboot()
+                    elif 0 <= chosen <= 11:
+                        launch_child(MENU_BINS[chosen], mc)
+                        kbd_lang = key_get_layout()
+                else:
+                    menu_open = 0
+                need_draw = 1
+            elif my < 182:
+                hit = hit_test_icon(mx, my)
+                if hit != -1:
+                    icon_sel = hit
+                    launch_child(ICON_BINS[hit], mc)
+                    kbd_lang = key_get_layout()
+                    need_draw = 1
+
+        cpu.idle()
+
+    mouse.shutdown()
+    vga.reset()
+    color.reset()
+    color.set(color.WHITE)
+    os.clear()
+
+main()

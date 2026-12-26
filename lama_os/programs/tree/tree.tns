@@ -1,0 +1,150 @@
+# ==============================================================================
+# LamaOS v5.0 - Hierarchical FAT12 Directory Tree Printer (tree.tns)
+# Iterative depth-stack traversal via chdir + syscall 15 (attr & name).
+# ==============================================================================
+import color
+import cpu
+import irq
+import mem
+from api.sys_api import sys_get_arg, sys_get_cwd
+from api.fs_api import fs_chdir, fs_count, fs_stat, fs_free_kb
+
+def u32_str(lo: int, hi: int) -> str:
+    if lo == 0 and hi == 0:
+        return "0"
+    b = mem.buffer(8)
+    out = mem.buffer(16)
+    ds = cpu.ds()
+    mem.write8(ds, b, cpu.shr(hi, 8) & 0xFF)
+    mem.write8(ds, b + 1, hi & 0xFF)
+    mem.write8(ds, b + 2, cpu.shr(lo, 8) & 0xFF)
+    mem.write8(ds, b + 3, lo & 0xFF)
+    pos = 0
+    while 1:
+        nz = mem.read8(ds, b) | mem.read8(ds, b + 1) | mem.read8(ds, b + 2) | mem.read8(ds, b + 3)
+        if nz == 0:
+            break
+        rem = 0
+        i = 0
+        while i < 4:
+            cur = rem * 256 + mem.read8(ds, b + i)
+            mem.write8(ds, b + i, cur // 10)
+            rem = cur % 10
+            i = i + 1
+        mem.write8(ds, out + pos, 48 + rem)
+        pos = pos + 1
+    l = 0
+    r = pos - 1
+    while l < r:
+        tl = mem.read8(ds, out + l)
+        tr = mem.read8(ds, out + r)
+        mem.write8(ds, out + l, tr)
+        mem.write8(ds, out + r, tl)
+        l = l + 1
+        r = r - 1
+    mem.write8(ds, out + pos, 0)
+    return mem.read_str(ds, out, 15)
+
+def build_prefix(depth: int, last_stk: int, is_last: int) -> str:
+    ds = cpu.ds()
+    pref = ""
+    d = 0
+    while d < depth:
+        if mem.read8(ds, last_stk + d) == 1:
+            pref = pref + "    "
+        else:
+            pref = pref + "|   "
+        d = d + 1
+    if is_last == 1:
+        pref = pref + "+-- "
+    else:
+        pref = pref + "|-- "
+    return pref
+
+def main():
+    color.set(color.WHITE)
+    mem.write8(0x0000, 0x04F0, 0x0F)
+    mem.write8(0x0000, 0x04F1, 1)
+    ds = cpu.ds()
+    orig_buf = mem.buffer(128)
+    nbuf = mem.buffer(20)
+    sbuf = mem.buffer(16)
+    idx_stk = mem.buffer(16)
+    cnt_stk = mem.buffer(16)
+    last_stk = mem.buffer(8)
+
+    # Save starting CWD so we always restore it before returning
+    mem.write8(ds, orig_buf, 0)
+    irq.syscall(43, orig_buf, 126, 0)
+
+    arg = sys_get_arg().strip()
+    if len(arg) > 0:
+        if fs_chdir(arg) != 0:
+            print(f"{color.LIGHT_RED}tree: cannot access '{arg}': Not a directory{color.WHITE}")
+            return
+
+    root_cwd = sys_get_cwd()
+    print(f"{color.LIGHT_CYAN}{root_cwd}{color.WHITE}")
+
+    depth = 0
+    mem.write16(ds, idx_stk, 0)
+    mem.write16(ds, cnt_stk, fs_count())
+
+    dir_total = 0
+    file_total = 0
+    guard = 0
+
+    while guard < 1024:
+        guard = guard + 1
+        cur_i = mem.read16(ds, idx_stk + depth * 2)
+        cur_cnt = mem.read16(ds, cnt_stk + depth * 2)
+
+        if cur_i >= cur_cnt:
+            if depth == 0:
+                break
+            fs_chdir("..")
+            depth = depth - 1
+        else:
+            mem.write16(ds, idx_stk + depth * 2, cur_i + 1)
+            mem.write8(ds, nbuf, 0)
+            attr = irq.syscall(15, cur_i, nbuf, 1)
+            ename = mem.read_str(ds, nbuf, 15)
+
+            if len(ename) > 0 and ename != "." and ename != "..":
+                is_last = 0
+                if cur_i + 1 >= cur_cnt:
+                    is_last = 1
+                mem.write8(ds, last_stk + depth, is_last)
+                pref = build_prefix(depth, last_stk, is_last)
+
+                if (attr & 0x10) != 0:
+                    dir_total = dir_total + 1
+                    print(f"{color.WHITE}{pref}{color.LIGHT_CYAN}{ename}/{color.WHITE}")
+                    if depth < 6:
+                        if fs_chdir(ename) == 0:
+                            depth = depth + 1
+                            mem.write16(ds, idx_stk + depth * 2, 0)
+                            mem.write16(ds, cnt_stk + depth * 2, fs_count())
+                else:
+                    file_total = file_total + 1
+                    sz_lo = 0
+                    sz_hi = 0
+                    if fs_stat(ename, sbuf) == 0:
+                        sz_lo = mem.read16(ds, sbuf)
+                        sz_hi = mem.read16(ds, sbuf + 2)
+                    sz_txt = u32_str(sz_lo, sz_hi)
+                    up_e = ename.upper()
+                    if up_e.endswith(".BIN"):
+                        print(f"{color.WHITE}{pref}{color.LIGHT_GREEN}{ename}{color.WHITE} ({sz_txt} B)")
+                    elif up_e.endswith(".SH"):
+                        print(f"{color.WHITE}{pref}{color.YELLOW}{ename}{color.WHITE} ({sz_txt} B)")
+                    else:
+                        print(f"{color.WHITE}{pref}{ename} ({sz_txt} B)")
+
+    if mem.read8(ds, orig_buf) != 0:
+        irq.syscall(42, orig_buf, 0, 0)
+
+    free_kb = fs_free_kb()
+    print(f"\n{color.YELLOW}{dir_total}{color.WHITE} directories, {color.YELLOW}{file_total}{color.WHITE} files | {free_kb} KB free")
+
+main()

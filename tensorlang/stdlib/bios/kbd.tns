@@ -1,0 +1,87 @@
+# TensorLang Standard Library: BIOS Keyboard Services (INT 16h)
+# Pure TensorLang implementation using cpu and irq intrinsics.
+
+import cpu
+import irq
+
+# Common ASCII Key Constants
+KEY_BACKSPACE = 8
+KEY_TAB = 9
+KEY_ENTER = 13
+KEY_ESC = 27
+KEY_SPACE = 32
+
+# Common BIOS Scancode Constants
+SCAN_UP = 0x48
+SCAN_DOWN = 0x50
+SCAN_LEFT = 0x4B
+SCAN_RIGHT = 0x4D
+SCAN_F1 = 0x3B
+SCAN_F2 = 0x3C
+SCAN_F3 = 0x3D
+SCAN_F4 = 0x3E
+
+# Блокирующее ожидание нажатия клавиши через BIOS (INT 16h, AH=00h).
+# Извлекает клавишу из буфера клавиатуры BIOS.
+# Возвращает: int — 16-битное слово AX (AH = аппаратный скан-код, AL = ASCII-код символа).
+# Пример:
+#   key = bios.wait_key()
+def wait_key():
+    return irq.int86(0x16, 0x0000, 0, 0, 0)
+
+# Ожидает нажатия клавиши и возвращает только её младший ASCII-код (0..255).
+# Возвращает: int — ASCII-код нажатой клавиши (регистр AL после INT 16h, AH=00h).
+# Пример:
+#   ch = bios.get_ascii()
+def get_ascii():
+    return cpu.lo(wait_key())
+
+# Ожидает нажатия клавиши и возвращает только её аппаратный скан-код BIOS (0..255).
+# Возвращает: int — скан-код клавиши (регистр AH после INT 16h, AH=00h, например 0x48 для стрелки вверх).
+# Пример:
+#   sc = bios.get_scancode()
+def get_scancode():
+    return cpu.hi(wait_key())
+
+# Неблокирующая проверка наличия нажатой клавиши в буфере BIOS (INT 16h, AH=01h).
+# Возвращает: int — 1, если клавиша ожидает в буфере (ZF == 0), иначе 0.
+# Пример:
+#   if bios.key_ready() != 0:
+#       ch = bios.get_ascii()
+def key_ready():
+    irq.int86(0x16, 0x0100, 0, 0, 0)
+    if irq.zf() == 0:
+        return 1
+    return 0
+
+# Возвращает битовую маску клавиш-модификаторов Shift/Ctrl/Alt через BIOS (INT 16h, AH=02h).
+# Возвращает: int — байт флагов состояния модификаторов (бит 0 — правый Shift, бит 1 — левый Shift, бит 2 — Ctrl, бит 3 — Alt).
+# Пример:
+#   flags = bios.shift_flags()
+def shift_flags():
+    return cpu.lo(irq.int86(0x16, 0x0200, 0, 0, 0))
+
+# Неблокирующее чтение ASCII-кода клавиши: если буфер пуст, немедленно возвращает 0.
+# Возвращает: int — ASCII-код нажатой клавиши или 0, если клавиша не нажата.
+# Пример:
+#   ch = bios.poll_ascii()
+def poll_ascii():
+    if key_ready() != 0:
+        return get_ascii()
+    return 0
+
+# Неблокирующее чтение скан-кода клавиши: если буфер пуст, немедленно возвращает 0.
+# Возвращает: int — скан-код нажатой клавиши или 0, если клавиша не нажата.
+# Пример:
+#   sc = bios.poll_scancode()
+def poll_scancode():
+    if key_ready() != 0:
+        return get_scancode()
+    return 0
+
+# Очищает кольцевой буфер клавиатуры BIOS, считывая все накопленные нажатия.
+# Пример:
+#   bios.flush_buffer()
+def flush_buffer():
+    while key_ready() != 0:
+        wait_key()

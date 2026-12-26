@@ -1,0 +1,185 @@
+import mouse
+import vga
+import color
+import mem
+
+CURSOR_ARROW = 0
+CURSOR_HAND = 1
+CURSOR_IBEAM = 2
+CURSOR_CROSS = 3
+CURSOR_MOVE = 4
+CURSOR_WAIT = 5
+CURSOR_FORBIDDEN = 6
+
+BTN_LEFT = 1
+BTN_RIGHT = 2
+BTN_MIDDLE = 4
+
+def mouse_init():
+    mouse.init()
+    mouse.update()
+    mx = mouse.x()
+    my = mouse.y()
+    mem.write16(0x1000, 0xF600, mx)
+    mem.write16(0x1000, 0xF602, my)
+    mem.write16(0x1000, 0xF604, mx)
+    mem.write16(0x1000, 0xF606, my)
+    mem.write16(0x1000, 0xF608, 0)
+    mem.write16(0x1000, 0xF60A, 0)
+    mem.write16(0x1000, 0xF60C, mx)
+    mem.write16(0x1000, 0xF60E, my)
+    mem.write16(0x1000, 0xF610, 0)
+    mem.write16(0x1000, 0xF612, 0)
+    mem.write16(0x1000, 0xF614, 0)
+    mem.write16(0x1000, 0x981E, 0)
+    return 1
+
+def mouse_poll():
+    old_x = mem.read16(0x1000, 0xF600)
+    old_y = mem.read16(0x1000, 0xF602)
+    old_b = mem.read16(0x1000, 0xF608)
+    mem.write16(0x1000, 0xF604, old_x)
+    mem.write16(0x1000, 0xF606, old_y)
+    mem.write16(0x1000, 0xF60A, old_b)
+
+    mouse.update()
+    cur_x = mouse.x()
+    cur_y = mouse.y()
+    b_left = mouse.click()
+    b_right = mouse.rclick()
+    cur_b = b_left | (b_right << 1)
+
+    mem.write16(0x1000, 0xF600, cur_x)
+    mem.write16(0x1000, 0xF602, cur_y)
+    mem.write16(0x1000, 0xF608, cur_b)
+    mem.write16(0x1000, 0xF614, 0)
+
+    if (cur_b & 1) != 0 and (old_b & 1) == 0:
+        mem.write16(0x1000, 0xF60C, cur_x)
+        mem.write16(0x1000, 0xF60E, cur_y)
+        now_t = mem.read16(0x1000, 0x9804)
+        last_t = mem.read16(0x1000, 0xF612)
+        if now_t - last_t <= 8:
+            mem.write16(0x1000, 0xF614, 1)
+        mem.write16(0x1000, 0xF612, now_t)
+
+    if (cur_b & 1) != 0:
+        if cur_x != mem.read16(0x1000, 0xF60C) or cur_y != mem.read16(0x1000, 0xF60E):
+            mem.write16(0x1000, 0xF610, 1)
+    else:
+        mem.write16(0x1000, 0xF610, 0)
+
+    return cur_b
+
+def mouse_x():
+    return mem.read16(0x1000, 0xF600)
+
+def mouse_y():
+    return mem.read16(0x1000, 0xF602)
+
+def mouse_dx():
+    return mem.read16(0x1000, 0xF600) - mem.read16(0x1000, 0xF604)
+
+def mouse_dy():
+    return mem.read16(0x1000, 0xF602) - mem.read16(0x1000, 0xF606)
+
+def mouse_moved():
+    if mem.read16(0x1000, 0xF600) != mem.read16(0x1000, 0xF604) or mem.read16(0x1000, 0xF602) != mem.read16(0x1000, 0xF606):
+        return 1
+    return 0
+
+def mouse_is_down(btn=1):
+    if (mem.read16(0x1000, 0xF608) & btn) != 0:
+        return 1
+    return 0
+
+def mouse_is_up(btn=1):
+    if (mem.read16(0x1000, 0xF608) & btn) == 0:
+        return 1
+    return 0
+
+def mouse_is_pressed(btn=1):
+    if (mem.read16(0x1000, 0xF608) & btn) != 0 and (mem.read16(0x1000, 0xF60A) & btn) == 0:
+        return 1
+    return 0
+
+def mouse_just_pressed(btn=1):
+    return mouse_is_pressed(btn)
+
+def mouse_is_released(btn=1):
+    if (mem.read16(0x1000, 0xF608) & btn) == 0 and (mem.read16(0x1000, 0xF60A) & btn) != 0:
+        return 1
+    return 0
+
+def mouse_just_released(btn=1):
+    return mouse_is_released(btn)
+
+def mouse_is_clicked(btn=1):
+    return mouse_is_pressed(btn)
+
+def mouse_is_right_clicked():
+    return mouse_is_pressed(2)
+
+def mouse_is_double_clicked():
+    return mem.read16(0x1000, 0xF614)
+
+def mouse_is_dragging(btn=1):
+    if (mem.read16(0x1000, 0xF608) & btn) != 0 and mem.read16(0x1000, 0xF610) == 1:
+        return 1
+    return 0
+
+def mouse_drag_start_x():
+    return mem.read16(0x1000, 0xF60C)
+
+def mouse_drag_start_y():
+    return mem.read16(0x1000, 0xF60E)
+
+def mouse_drag_delta_x():
+    return mem.read16(0x1000, 0xF600) - mem.read16(0x1000, 0xF60C)
+
+def mouse_drag_delta_y():
+    return mem.read16(0x1000, 0xF602) - mem.read16(0x1000, 0xF60E)
+
+def mouse_hit_box(x, y, w, h):
+    mx = mem.read16(0x1000, 0xF600)
+    my = mem.read16(0x1000, 0xF602)
+    if x <= mx <= x + w and y <= my <= y + h:
+        return 1
+    return 0
+
+def mouse_hovered_box(x, y, w, h):
+    return mouse_hit_box(x, y, w, h)
+
+def mouse_clicked_box(x, y, w, h):
+    if mouse_is_clicked(1) == 1 and mouse_hit_box(x, y, w, h) == 1:
+        return 1
+    return 0
+
+def mouse_set_cursor(shape_id):
+    mem.write16(0x1000, 0x981E, shape_id)
+    return shape_id
+
+def mouse_get_cursor():
+    return mem.read16(0x1000, 0x981E)
+
+def mouse_draw_cursor(x, y, shape_id=0):
+    mouse.draw(x, y)
+    if shape_id == CURSOR_HAND:
+        vga.hline(x + 2, y + 2, 4, color.YELLOW)
+    elif shape_id == CURSOR_IBEAM:
+        vga.hline(x, y, 5, color.BLACK)
+        vga.vline(x + 2, y, 8, color.BLACK)
+        vga.hline(x, y + 8, 5, color.BLACK)
+    elif shape_id == CURSOR_CROSS:
+        vga.hline(x - 3, y, 7, color.WHITE)
+        vga.vline(x, y - 3, 7, color.WHITE)
+    elif shape_id == CURSOR_MOVE:
+        vga.hline(x - 4, y, 9, color.LIGHT_CYAN)
+        vga.vline(x, y - 4, 9, color.LIGHT_CYAN)
+    elif shape_id == CURSOR_WAIT:
+        vga.hline(x, y, 6, color.YELLOW)
+        vga.hline(x, y + 6, 6, color.YELLOW)
+    elif shape_id == CURSOR_FORBIDDEN:
+        vga.hline(x, y, 6, color.LIGHT_RED)
+        vga.vline(x, y, 6, color.LIGHT_RED)
+    return 1

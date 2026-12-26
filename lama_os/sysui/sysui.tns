@@ -1,0 +1,211 @@
+# ==============================================================================
+# LamaOS v5.0 - Resident INT 0x81 Compositor, Save-Under & Mouse/Theme Server
+# Loaded by KERNEL.BIN at 0x2000:0x0000 (SYSUI_SEG = 0x2000, SP = 0x7FFE).
+# Returns via TSR-style far return while keeping INT 0x81 & 28 KB save-under
+# stack resident in segment 0x2000 (strictly below SYSNET_SEG = 0x2800).
+# ==============================================================================
+
+import cpu
+import mem
+import irq
+import mouse
+
+KDATA_SEG = 0x0800
+VGA_SHADOW_SEG = 0x8000
+
+KCB_SYSUI_READY = 0x001E
+KCB_MOUSE_X = 0x0022
+KCB_MOUSE_Y = 0x0024
+KCB_MOUSE_BTNS = 0x0026
+KCB_MOUSE_SEQ = 0x0028
+
+SYSUI_PING = 0
+SYSUI_SAVE_RECT = 1
+SYSUI_RESTORE_RECT = 2
+SYSUI_POLL_MOUSE = 3
+SYSUI_THEME = 4
+
+SAVE_STACK_MAX = 4
+SAVE_BUF_SIZE = 27000
+
+# 4-level modal save-under stack metadata (4 * 12 bytes = 48 bytes):
+#   +0 : used (u16)
+#   +2 : x (u16)
+#   +4 : y (u16)
+#   +6 : w (u16)
+#   +8 : h (u16)
+#   +10: buf_off (u16)
+slot_meta = mem.buffer(48)
+save_buf = mem.buffer(27000)
+
+save_sp = 0
+save_used_bytes = 0
+
+theme_loaded = 0
+theme_w1 = 0xFFFF
+theme_w2 = 1
+
+
+def _handle_save_rect(arg1, arg2, arg3):
+    global save_sp, save_used_bytes
+    if save_sp < 0 or save_sp >= SAVE_STACK_MAX:
+        return 0xFFFF
+
+    rx = arg1 & 0x1FF
+    ry = (cpu.shr(arg1, 9) & 0x7F) | cpu.shl(arg3 & 1, 7)
+    rw = arg2 & 0x1FF
+    rh = (cpu.shr(arg2, 9) & 0x7F) | cpu.shl(cpu.shr(arg3, 1) & 1, 7)
+
+    if rw <= 0 or rh <= 0:
+        return 0xFFFF
+    if rx >= 320 or ry >= 200:
+        return 0xFFFF
+    if rx + rw > 320:
+        rw = 320 - rx
+    if ry + rh > 200:
+        rh = 200 - ry
+
+    rem = SAVE_BUF_SIZE - save_used_bytes
+    if rem <= 0:
+        return 0xFFFF
+    max_rows = rem // rw
+    if rh > max_rows:
+        return 0xFFFF
+
+    slot = save_sp
+    ds_seg = cpu.ds()
+    m_off = slot_meta + slot * 12
+    mem.write16(ds_seg, m_off, 1)
+    mem.write16(ds_seg, m_off + 2, rx)
+    mem.write16(ds_seg, m_off + 4, ry)
+    mem.write16(ds_seg, m_off + 6, rw)
+    mem.write16(ds_seg, m_off + 8, rh)
+    mem.write16(ds_seg, m_off + 10, save_used_bytes)
+
+    src_off = ry * 320 + rx
+    dst_off = save_buf + save_used_bytes
+    r = 0
+    while r < rh:
+        mem.copy(ds_seg, dst_off, VGA_SHADOW_SEG, src_off, rw)
+        src_off = src_off + 320
+        dst_off = dst_off + rw
+        r = r + 1
+
+    save_used_bytes = save_used_bytes + (rw * rh)
+    save_sp = slot + 1
+    return slot
+
+
+def _handle_restore_rect(slot):
+    global save_sp, save_used_bytes
+    if slot < 0 or slot >= SAVE_STACK_MAX:
+        return 0
+    ds_seg = cpu.ds()
+    m_off = slot_meta + slot * 12
+    if mem.read16(ds_seg, m_off) != 1:
+        return 0
+
+    rx = mem.read16(ds_seg, m_off + 2)
+    ry = mem.read16(ds_seg, m_off + 4)
+    rw = mem.read16(ds_seg, m_off + 6)
+    rh = mem.read16(ds_seg, m_off + 8)
+    boff = mem.read16(ds_seg, m_off + 10)
+
+    src_off = save_buf + boff
+    dst_off = ry * 320 + rx
+    r = 0
+    while r < rh:
+        mem.copy(VGA_SHADOW_SEG, dst_off, ds_seg, src_off, rw)
+        src_off = src_off + rw
+        dst_off = dst_off + 320
+        r = r + 1
+
+    s = slot
+    while s < SAVE_STACK_MAX:
+        mem.write16(ds_seg, slot_meta + s * 12, 0)
+        s = s + 1
+
+    save_used_bytes = boff
+    save_sp = slot
+    return 1
+
+
+def _handle_poll_mouse(out_off):
+    mem.write16(KDATA_SEG, KCB_SYSUI_READY, 0)
+    mx = mouse.x()
+    my = mouse.y()
+    b_left = mouse.click() & 1
+    b_right = mouse.rclick() & 1
+    btns = b_left | cpu.shl(b_right, 1)
+    mem.write16(KDATA_SEG, KCB_SYSUI_READY, 1)
+
+    old_x = mem.read16(KDATA_SEG, KCB_MOUSE_X)
+    old_y = mem.read16(KDATA_SEG, KCB_MOUSE_Y)
+    old_b = mem.read16(KDATA_SEG, KCB_MOUSE_BTNS)
+
+    mem.write16(KDATA_SEG, KCB_MOUSE_X, mx)
+    mem.write16(KDATA_SEG, KCB_MOUSE_Y, my)
+    mem.write16(KDATA_SEG, KCB_MOUSE_BTNS, btns)
+
+    if mx != old_x or my != old_y or btns != old_b:
+        seq = mem.read16(KDATA_SEG, KCB_MOUSE_SEQ) + 1
+        mem.write16(KDATA_SEG, KCB_MOUSE_SEQ, seq)
+
+    if out_off != 0:
+        c_ds = irq.caller_ds()
+        mem.write16(c_ds, out_off, mx)
+        mem.write16(c_ds, out_off + 2, my)
+        mem.write16(c_ds, out_off + 4, btns)
+
+    return btns
+
+
+@irq.handler(0x81)
+def sysui_isr(op, arg1, arg2, arg3):
+    global theme_loaded, theme_w1, theme_w2
+    if op == SYSUI_PING:
+        irq.set_return_regs(0x5549)
+    elif op == SYSUI_SAVE_RECT:
+        irq.set_return_regs(_handle_save_rect(arg1, arg2, arg3))
+    elif op == SYSUI_RESTORE_RECT:
+        irq.set_return_regs(_handle_restore_rect(arg1))
+    elif op == SYSUI_POLL_MOUSE:
+        irq.set_return_regs(_handle_poll_mouse(arg1))
+    elif op == SYSUI_THEME:
+        if arg3 == 0:
+            if theme_loaded == 0:
+                irq.set_return_regs(0xFFFF, 0xFFFF, 0, 0)
+            else:
+                irq.set_return_regs(theme_w1, theme_w2, 1, 0)
+        else:
+            if arg3 == 2 or arg1 == 0xFFFF:
+                theme_loaded = 0
+                theme_w1 = 0xFFFF
+                irq.set_return_regs(0xFFFF, 0xFFFF, 0, 0)
+            else:
+                theme_w1 = arg1
+                theme_w2 = arg2 & 0xFF
+                theme_loaded = 1
+                irq.set_return_regs(theme_w1, theme_w2, 1, 0)
+    else:
+        irq.set_return_regs(0xFFFF)
+
+
+# ---- TSR Initialization at 0x2000:0x0000 ----
+mem.write16(KDATA_SEG, KCB_SYSUI_READY, 0)
+mouse.init()
+
+mem.write16(KDATA_SEG, KCB_MOUSE_X, 160)
+mem.write16(KDATA_SEG, KCB_MOUSE_Y, 100)
+mem.write16(KDATA_SEG, KCB_MOUSE_BTNS, 0)
+mem.write16(KDATA_SEG, KCB_MOUSE_SEQ, 0)
+
+mem.fill(cpu.ds(), slot_meta, 0, 48)
+save_sp = 0
+save_used_bytes = 0
+theme_loaded = 0
+theme_w1 = 0xFFFF
+theme_w2 = 1
+
+irq.install(0x81, sysui_isr)
+mem.write16(KDATA_SEG, KCB_SYSUI_READY, 1)

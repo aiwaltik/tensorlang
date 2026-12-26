@@ -1,0 +1,49 @@
+# ==============================================================================
+# LamaOS Kernel v5.0 - Coalescing Free-List Kernel Heap Subsystem (kmemory.tns)
+# Segment 0x0800 Layout:
+#   0x0010: kheap_lock (dedicated spinlock, disjoint from nic_status 0x0016!)
+#   0x43E0: alloc.tns free-list metadata header (8 bytes)
+#   0x4400..0x7FFF: Coalescing kernel heap arena (15,360 bytes)
+# ==============================================================================
+
+import cpu
+import mem
+import alloc
+import sync
+from kcb import KDATA_SEG, KCB_HEAP_LOCK, KOFF_KHEAP_HDR, KOFF_KHEAP_BASE, KOFF_KHEAP_LIMIT, kcb_init
+from kmcb import mcb_init
+
+def kmem_init():
+    kcb_init()
+    sync.spin_init(KDATA_SEG, KCB_HEAP_LOCK)
+    alloc.heap_init(KDATA_SEG, KOFF_KHEAP_HDR, KOFF_KHEAP_BASE, KOFF_KHEAP_LIMIT)
+    mcb_init()
+
+def kheap_alloc(size):
+    fl = sync.enter_critical()
+    sync.spin_lock(KDATA_SEG, KCB_HEAP_LOCK)
+    ptr = alloc.heap_alloc(KDATA_SEG, KOFF_KHEAP_HDR, size)
+    sync.spin_unlock(KDATA_SEG, KCB_HEAP_LOCK)
+    sync.exit_critical(fl)
+    return ptr
+
+def kheap_free_block(ptr):
+    if ptr == 0:
+        return 0
+    fl = sync.enter_critical()
+    sync.spin_lock(KDATA_SEG, KCB_HEAP_LOCK)
+    rc = alloc.heap_free(KDATA_SEG, KOFF_KHEAP_HDR, ptr)
+    sync.spin_unlock(KDATA_SEG, KCB_HEAP_LOCK)
+    sync.exit_critical(fl)
+    return rc
+
+def kheap_used():
+    return alloc.heap_used(KDATA_SEG, KOFF_KHEAP_HDR)
+
+def kheap_free():
+    return alloc.heap_free_bytes(KDATA_SEG, KOFF_KHEAP_HDR)
+
+def kheap_reset():
+    fl = sync.enter_critical()
+    alloc.heap_init(KDATA_SEG, KOFF_KHEAP_HDR, KOFF_KHEAP_BASE, KOFF_KHEAP_LIMIT)
+    sync.exit_critical(fl)

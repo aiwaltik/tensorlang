@@ -1,0 +1,379 @@
+# ==============================================================================
+# render/iso.tns - 2-pass isometric world renderer & full frame compositor
+# Includes: contact shadows, enemy HP bars, shooter gun-raise/recoil, tracers,
+#           distinct hurt FX, enemy death anim, floating numbers, idle tile FX
+# ==============================================================================
+import vga
+import cpu
+import mem
+from api.sys_api import kticks
+from core.cfg import (
+    SHADOW_SEG, VIEW_PX_H, T_CONCRETE, T_SAND, T_TERM, T_RAD,
+    C_BLACK, C_GRAY, C_WHITE, C_PHOS, C_AMBER, C_RED,
+    HOV_ENEMY, HOV_NPC, HOV_OBJ
+)
+from core.state import (
+    ptr_map_tiles, ptr_map_fog, ptr_npc_hostile, ptr_npc_prev_x, ptr_npc_prev_y,
+    ptr_npc_hp, ptr_npc_max_hp,
+    st_map_w, st_map_h, st_cur_loc, st_cam_ox, st_cam_oy, st_pan_ox, st_pan_oy,
+    st_px, st_py, st_p_dir, st_walk_t,
+    st_npc_walk_t,
+    st_shot_t, st_shot_x0, st_shot_y0, st_shot_x1, st_shot_y1, st_shot_col,
+    st_hurt_t, st_hurt_npc, st_hurt_kind,
+    st_ft_t, st_ft_x, st_ft_y, st_ft_col, st_ft_text,
+    st_die_t, st_die_x, st_die_y,
+    st_barter_open, st_player_dead, st_game_won,
+    st_hov_kind, st_hov_tx, st_hov_ty,
+    st_hp, st_hp_max
+)
+from gameplay.dlg import dlg_is_active
+from gameplay.rpg import rpg_is_open, rpg_get_speech
+from world.map import is_tall_tile, find_npc_at
+from render.spr import blit_floor_spr, blit_iso_spr, spr_seg_get
+from render.font import draw_mini_text
+from ui.cursor import draw_obj_brackets, save_cursor_bg, draw_cursor_to_seg, restore_shadow_cursor
+from ui.hud import render_hud
+from ui.overlays import dlg_draw, rpg_draw, draw_barter_box, draw_victory_box, draw_death_box
+
+
+def _draw_shadow(sx: int, sy: int):
+    """Subtle elliptical contact shadow under hero & NPC feet."""
+    cx = sx + 16
+    cy = sy + 27
+    if cx >= 6 and cx < 314 and cy >= 2 and cy < VIEW_PX_H - 2:
+        vga.draw_span(SHADOW_SEG, cy, cx - 5, cx + 5, C_BLACK)
+        vga.draw_span(SHADOW_SEG, cy - 1, cx - 3, cx + 3, C_BLACK)
+        vga.draw_span(SHADOW_SEG, cy + 1, cx - 3, cx + 3, C_BLACK)
+
+
+def _draw_npc_hp_bar(sx: int, sy: int, ni: int):
+    """Compact 14x3 health bar above hostile NPCs."""
+    ds = cpu.ds()
+    cur = mem.read8(ds, ptr_npc_hp() + ni)
+    mx = mem.read8(ds, ptr_npc_max_hp() + ni)
+    if mx <= 0:
+        return
+    bx = sx + 9
+    by = sy + 1
+    if bx < 0 or bx + 14 >= 320 or by < 0 or by + 3 >= VIEW_PX_H:
+        return
+    vga.fill_rect(bx, by, 14, 3, C_BLACK)
+    fw = (cur * 12) // mx
+    if fw < 1 and cur > 0:
+        fw = 1
+    if fw > 12:
+        fw = 12
+    fc = C_PHOS
+    if cur * 3 < mx:
+        fc = C_RED
+    elif cur * 3 < mx * 2:
+        fc = C_AMBER
+    vga.fill_rect(bx + 1, by + 1, fw, 1, fc)
+
+
+def _draw_aim_gun(x0: int, y0: int, x1: int, y1: int):
+    """Draws raised arm & gunmetal barrel pointing straight from shooter to target."""
+    dx = x1 - x0
+    dy = y1 - y0
+    k = 0
+    while k <= 6:
+        gx = x0 + (dx * k) // 24
+        gy = y0 + (dy * k) // 24
+        if gx >= 1 and gx < 319 and gy >= 1 and gy < VIEW_PX_H - 1:
+            mem.write8(SHADOW_SEG, gy * 320 + gx, C_GRAY)
+            mem.write8(SHADOW_SEG, (gy - 1) * 320 + gx, C_WHITE)
+        k = k + 1
+
+
+def _draw_shot_fx(cam_ox: int, cam_oy: int):
+    st_v = st_shot_t()
+    if st_v <= 2:
+        return
+    tx0 = st_shot_x0()
+    ty0 = st_shot_y0()
+    tx1 = st_shot_x1()
+    ty1 = st_shot_y1()
+    x0 = (tx0 - ty0) * 16 + cam_ox + 16
+    y0 = (tx0 + ty0) * 8 + cam_oy + 14
+    x1 = (tx1 - ty1) * 16 + cam_ox + 16
+    y1 = (tx1 + ty1) * 8 + cam_oy + 14
+    col = st_shot_col()
+
+    # Raised weapon barrel pointing at target
+    _draw_aim_gun(x0, y0, x1, y1)
+
+    # Tracer line (frames 5 and 4)
+    if st_v >= 4:
+        k = 2
+        while k <= 8:
+            lx = x0 + ((x1 - x0) * k) // 8
+            ly = y0 + ((y1 - y0) * k) // 8
+            if lx >= 0 and lx < 320 and ly >= 0 and ly < VIEW_PX_H:
+                mem.write8(SHADOW_SEG, ly * 320 + lx, col)
+            k = k + 1
+
+    # Muzzle flash at barrel tip (frame 5)
+    mx = x0 + ((x1 - x0) * 7) // 28
+    my = y0 + ((y1 - y0) * 7) // 28
+    if st_v == 5 and mx >= 2 and mx < 318 and my >= 2 and my < VIEW_PX_H - 2:
+        b0 = my * 320 + mx
+        mem.write8(SHADOW_SEG, b0, C_WHITE)
+        mem.write8(SHADOW_SEG, b0 - 1, C_AMBER)
+        mem.write8(SHADOW_SEG, b0 + 1, C_AMBER)
+        mem.write8(SHADOW_SEG, b0 - 320, C_AMBER)
+        mem.write8(SHADOW_SEG, b0 + 320, C_AMBER)
+
+    # Hit spark (frames 4 and 3)
+    if st_v <= 4 and x1 >= 2 and x1 < 318 and y1 >= 2 and y1 < VIEW_PX_H - 2:
+        b1 = y1 * 320 + x1
+        sc = C_WHITE
+        if st_v == 3:
+            sc = col
+        mem.write8(SHADOW_SEG, b1, sc)
+        mem.write8(SHADOW_SEG, b1 - 2, col)
+        mem.write8(SHADOW_SEG, b1 + 2, col)
+        mem.write8(SHADOW_SEG, b1 - 640, col)
+        mem.write8(SHADOW_SEG, b1 + 640, col)
+
+
+def _draw_hurt_border(col: int):
+    vga.draw_span(SHADOW_SEG, 0, 0, 319, col)
+    vga.draw_span(SHADOW_SEG, VIEW_PX_H - 1, 0, 319, col)
+    vga.draw_column(SHADOW_SEG, 0, 0, VIEW_PX_H - 1, col)
+    vga.draw_column(SHADOW_SEG, 319, 0, VIEW_PX_H - 1, col)
+
+
+def _draw_hurt_spark(cx: int, cy: int, col: int, big: int):
+    if cx >= 4 and cx < 316 and cy >= 4 and cy < VIEW_PX_H - 4:
+        b = cy * 320 + cx
+        mem.write8(SHADOW_SEG, b, C_WHITE)
+        mem.write8(SHADOW_SEG, b - 2, col)
+        mem.write8(SHADOW_SEG, b + 2, col)
+        mem.write8(SHADOW_SEG, b - 640, col)
+        mem.write8(SHADOW_SEG, b + 640, col)
+        if big == 1:
+            mem.write8(SHADOW_SEG, b - 321, C_AMBER)
+            mem.write8(SHADOW_SEG, b - 319, C_AMBER)
+            mem.write8(SHADOW_SEG, b + 319, C_AMBER)
+            mem.write8(SHADOW_SEG, b + 321, C_AMBER)
+
+
+def _draw_die_fx(cam_ox: int, cam_oy: int):
+    dt = st_die_t()
+    if dt <= 0:
+        return
+    dx = st_die_x()
+    dy = st_die_y()
+    sx = (dx - dy) * 16 + cam_ox
+    sy = (dx + dy) * 8 + cam_oy + (6 - dt) * 2
+    if (dt & 1) == 1:
+        blit_iso_spr(sx, sy, 15, 1)
+    _draw_hurt_spark(sx + 16, sy + 14, C_RED, 1)
+
+
+def _draw_float_text(cam_ox: int, cam_oy: int):
+    ft = st_ft_t()
+    if ft <= 0:
+        return
+    tx = st_ft_x()
+    ty = st_ft_y()
+    sx = (tx - ty) * 16 + cam_ox + 8
+    sy = (tx + ty) * 8 + cam_oy - (8 - ft) * 2
+    if sx >= 2 and sx < 280 and sy >= 2 and sy < VIEW_PX_H - 8:
+        draw_mini_text(sx, sy, st_ft_text(), st_ft_col())
+
+
+def render_frame(mx: int, my: int):
+    ds = cpu.ds()
+    mseg = spr_seg_get()
+    vga.fill_rect(0, 0, 320, VIEW_PX_H, C_BLACK)
+
+    mw = st_map_w()
+    mh = st_map_h()
+    cam_ox = st_cam_ox()
+    cam_oy = st_cam_oy()
+    tiles = ptr_map_tiles()
+    fog = ptr_map_fog()
+    px = st_px()
+    py = st_py()
+    wt = st_walk_t()
+    idle_p = cpu.shr(kticks(), 3) & 1
+
+    floor_base = T_CONCRETE
+    if st_cur_loc() == 1:
+        floor_base = T_SAND
+
+    # Pass 1: Isometric floor diamonds + subtle radiation shimmer
+    y = 0
+    while y < mh:
+        row_off = y * mw
+        sy = y * 8 + cam_oy
+        x = 0
+        while x < mw:
+            sx = (x - y) * 16 + cam_ox
+            tsy = sy + x * 8
+            if sx + 32 > 0 and sx < 320 and tsy + 32 > 0 and tsy < VIEW_PX_H:
+                fv = mem.read8(mseg, fog + row_off + x)
+                if fv != 0:
+                    t = mem.read8(mseg, tiles + row_off + x)
+                    dim = 0
+                    if fv == 1:
+                        dim = 1
+                    if is_tall_tile(t) == 1:
+                        blit_floor_spr(sx, tsy, floor_base, dim)
+                    else:
+                        blit_floor_spr(sx, tsy, t, dim)
+                        if t == T_RAD and fv == 3:
+                            rx = sx + 14 + idle_p * 3
+                            ry = tsy + 21 - idle_p * 2
+                            if rx >= 0 and rx < 320 and ry >= 0 and ry < VIEW_PX_H:
+                                mem.write8(SHADOW_SEG, ry * 320 + rx, C_PHOS)
+            x = x + 1
+        y = y + 1
+
+    # Pass 2: Tall objects, walls, NPCs & hero (with shadows, HP bars, gun recoil)
+    p_dir = st_p_dir()
+    hostile_p = ptr_npc_hostile()
+    pan_ox = st_pan_ox()
+    pan_oy = st_pan_oy()
+    ht = st_hurt_t()
+    hni = st_hurt_npc()
+    hkd = st_hurt_kind()
+    sh_t = st_shot_t()
+    sh_x0 = st_shot_x0()
+    sh_y0 = st_shot_y0()
+    sh_x1 = st_shot_x1()
+    sh_y1 = st_shot_y1()
+    y = 0
+    while y < mh:
+        row_off = y * mw
+        sy = y * 8 + cam_oy
+        x = 0
+        while x < mw:
+            sx = (x - y) * 16 + cam_ox
+            tsy = sy + x * 8
+            if sx + 32 > 0 and sx < 320 and tsy + 32 > 0 and tsy < VIEW_PX_H:
+                fv = mem.read8(mseg, fog + row_off + x)
+                if fv != 0:
+                    t = mem.read8(mseg, tiles + row_off + x)
+                    dim = 0
+                    if fv == 1:
+                        dim = 1
+                    if is_tall_tile(t) == 1:
+                        wdim = dim
+                        if (x == px and y == py + 1) or (x == px + 1 and y == py) or (x == px + 1 and y == py + 1):
+                            wdim = 1
+                        blit_iso_spr(sx, tsy, t, wdim)
+                        # Blinking terminal CRT cursor
+                        if t == T_TERM and fv == 3 and idle_p == 1:
+                            tx_s = sx + 14
+                            ty_s = tsy + 12
+                            if tx_s >= 0 and tx_s < 320 and ty_s >= 0 and ty_s < VIEW_PX_H:
+                                mem.write8(SHADOW_SEG, ty_s * 320 + tx_s, C_WHITE)
+                                mem.write8(SHADOW_SEG, ty_s * 320 + tx_s + 1, C_PHOS)
+                    elif fv == 3:
+                        ni = find_npc_at(x, y)
+                        if ni >= 0:
+                            is_h = mem.read8(ds, hostile_p + ni)
+                            espr = 14
+                            if is_h == 1:
+                                espr = 15
+                            dsx = sx
+                            dsy = tsy
+                            nwt = st_npc_walk_t()
+                            if nwt > 0 and nwt < 4:
+                                npx = mem.read8(ds, ptr_npc_prev_x() + ni)
+                                npy = mem.read8(ds, ptr_npc_prev_y() + ni)
+                                if npx != x or npy != y:
+                                    osx = (npx - npy) * 16 + cam_ox
+                                    osy = (npx + npy) * 8 + cam_oy
+                                    dsx = osx + ((sx - osx) * nwt) // 4
+                                    dsy = osy + ((tsy - osy) * nwt) // 4
+                                    if nwt == 1 or nwt == 2:
+                                        dsy = dsy - 2
+                            # Shooter recoil for firing raider
+                            if sh_t >= 4 and sh_x0 == x and sh_y0 == y:
+                                if sh_x1 > x:
+                                    dsx = dsx - 1
+                                else:
+                                    dsx = dsx + 1
+                            if ht > 0 and hni == ni:
+                                sgn = 1
+                                if (ht & 1) == 0:
+                                    sgn = -1
+                                dsx = dsx + sgn * (2 + hkd)
+                                dsy = dsy - (ht & 1) * (1 + hkd)
+                            _draw_shadow(dsx, dsy)
+                            blit_iso_spr(dsx, dsy, espr, 0)
+                            if is_h == 1:
+                                _draw_npc_hp_bar(dsx, dsy, ni)
+                            if ht > 0 and hni == ni:
+                                sc_h = C_RED
+                                if hkd == 1:
+                                    sc_h = C_WHITE
+                                _draw_hurt_spark(dsx + 16, dsy + 14, sc_h, hkd)
+                        if x == px and y == py:
+                            hspr = 10 + p_dir
+                            if wt == 1 or wt == 2:
+                                hspr = 16 + p_dir
+                            hx = sx
+                            hy = tsy
+                            if wt > 0 and wt < 4:
+                                hx = 144 + pan_ox
+                                hy = 62 + pan_oy
+                            # Shooter recoil for hero when firing
+                            if sh_t >= 4 and sh_x0 == px and sh_y0 == py:
+                                if sh_x1 > px:
+                                    hx = hx - 2
+                                else:
+                                    hx = hx + 2
+                            if ht > 0 and hni == -1:
+                                sgn = 1
+                                if (ht & 1) == 0:
+                                    sgn = -1
+                                if hkd == 2:
+                                    hy = hy + sgn
+                                else:
+                                    hx = hx + sgn * 2
+                            _draw_shadow(hx, hy)
+                            blit_iso_spr(hx, hy, hspr, 0)
+            x = x + 1
+        y = y + 1
+
+    # Combat & world FX overlays
+    _draw_die_fx(cam_ox, cam_oy)
+    _draw_shot_fx(cam_ox, cam_oy)
+    _draw_float_text(cam_ox, cam_oy)
+
+    if ht >= 2 and hni == -1:
+        bcol = C_RED
+        if hkd == 2:
+            bcol = C_PHOS
+        _draw_hurt_border(bcol)
+
+    if my < VIEW_PX_H and dlg_is_active() == 0 and rpg_is_open() == 0 and st_barter_open() == 0:
+        hk = st_hov_kind()
+        if hk == HOV_ENEMY:
+            draw_obj_brackets(st_hov_tx(), st_hov_ty(), C_RED, 2, 28)
+        elif hk == HOV_NPC:
+            draw_obj_brackets(st_hov_tx(), st_hov_ty(), C_PHOS, 2, 28)
+        elif hk == HOV_OBJ:
+            draw_obj_brackets(st_hov_tx(), st_hov_ty(), C_PHOS, 6, 30)
+
+    render_hud()
+
+    if dlg_is_active() == 1:
+        dlg_draw(rpg_get_speech(), mx, my)
+    elif st_barter_open() == 1:
+        draw_barter_box()
+    elif rpg_is_open() == 1:
+        rpg_draw(st_hp(), st_hp_max(), mx, my)
+    elif st_player_dead() == 1:
+        draw_death_box()
+    elif st_game_won() == 1:
+        draw_victory_box()
+
+    save_cursor_bg(SHADOW_SEG, mx, my)
+    draw_cursor_to_seg(SHADOW_SEG, mx, my)
+    vga.flip()
+    restore_shadow_cursor()

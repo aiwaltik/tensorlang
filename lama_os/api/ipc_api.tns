@@ -1,0 +1,32 @@
+import cpu
+import irq
+import mem
+
+SYS_IPC = 25
+
+def clip_set(text: str):
+    return irq.syscall(16, mem.addr(text), 0, 0)
+
+def clip_len():
+    return irq.syscall(17, 0, 0, 0)
+
+def clip_get() -> str:
+    cbuf = mem.buffer(244)
+    mem.write8(cpu.ds(), cbuf, 0)
+    irq.syscall(17, cbuf, 240, 0)
+    return mem.read_str(cpu.ds(), cbuf, 240)
+
+def ipc_send(ch: int, msg: str) -> int:
+    return irq.syscall(25, ch, mem.addr(msg), 0)
+
+def ipc_recv(ch: int) -> str:
+    ibuf = mem.buffer(68)
+    mem.write8(cpu.ds(), ibuf, 0)
+    irq.syscall(25, ch, ibuf, 1)
+    return mem.read_str(cpu.ds(), ibuf, 63)
+
+def ipc_stat(ch: int) -> int:
+    return irq.syscall(25, ch, 0, 2)
+
+def ipc_clear(ch: int) -> int:
+    return irq.syscall(25, ch, 0, 3)

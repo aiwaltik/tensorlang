@@ -1,0 +1,302 @@
+# ==============================================================================
+# LamaOS v5.0 - Graphical Real-Time MCB, Process & Task Monitor (sysmon.tns)
+# Mode 0x13 double-buffered telemetry using sys_mcb_enum & sys_proc_enum.
+# ==============================================================================
+import vga
+import color
+import cpu
+import keyb
+import mem
+import mouse
+from api.gfx_primitives import clear_screen_color, draw_Window, draw_Beveled_Box, draw_Button, fill_rect
+from api.ui_api import load_theme, ui_progress_bar, ui_scrollbar, ui_hit_close
+from api.sys_api import kver, kticks, ksyscalls, kheap_used, kheap_free, sys_mcb_used_kb, sys_mcb_free_kb, sys_mcb_enum, sys_proc_enum, ktask_state, ktask_runs, ktask_pause, ktask_resume, ktask_step
+from api.fs_api import fs_free_kb
+from lib.input_ctl import MouseController
+
+def hex4(val: int) -> str:
+    digits = "0123456789ABCDEF"
+    d3 = digits[cpu.shr(val, 12) & 0x0F]
+    d2 = digits[cpu.shr(val, 8) & 0x0F]
+    d1 = digits[cpu.shr(val, 4) & 0x0F]
+    d0 = digits[val & 0x0F]
+    return d3 + d2 + d1 + d0
+
+def pad_r(s: str, width: int) -> str:
+    out = s
+    while len(out) < width:
+        out = out + " "
+    if len(out) > width:
+        out = out[:width]
+    return out
+
+def count_mcb_blocks(mbuf: int) -> int:
+    cnt = 0
+    while cnt < 24:
+        if sys_mcb_enum(cnt, mbuf) == 0:
+            break
+        cnt = cnt + 1
+    return cnt
+
+def render_ui(tab: int, scroll_top: int, theme_bg: int, win_col: int, acc_col: int, mbuf: int, pbuf: int):
+    ds = cpu.ds()
+    ver = kver()
+    maj = cpu.shr(ver, 8) & 0xFF
+    min_v = cpu.shr(ver, 4) & 0x0F
+    ticks = kticks()
+    up_s = cpu.udiv(cpu.shr(ticks, 1), 9)
+    scalls = ksyscalls()
+
+    m_used = sys_mcb_used_kb()
+    m_free = sys_mcb_free_kb()
+    m_tot = m_used + m_free
+    if m_tot <= 0:
+        m_tot = 1
+
+    kh_u = kheap_used()
+    kh_f = kheap_free()
+    kh_tot = kh_u + kh_f
+    if kh_tot <= 0:
+        kh_tot = 1
+
+    dfree = fs_free_kb()
+
+    clear_screen_color(theme_bg)
+    draw_Window(4, 4, 312, 192, win_col, acc_col, f"LamaOS v{maj}.{min_v} System Monitor", 1)
+
+    # Top Telemetry Bar (x: 10..309, y: 20..53)
+    draw_Beveled_Box(10, 20, 300, 34, win_col, 1)
+    mcb_lbl = f"MCB:{ustr(m_used)}/{ustr(m_tot)}KB"
+    if len(mcb_lbl) > 17:
+        mcb_lbl = mcb_lbl[:17]
+    vga.draw_text(14, 24, mcb_lbl, color.BLACK)
+    ui_progress_bar(14, 35, 136, 12, m_used, m_tot, acc_col)
+
+    kh_lbl = f"KHeap:{ustr(kh_u)}/{ustr(kh_tot)}B"
+    if len(kh_lbl) > 18:
+        kh_lbl = kh_lbl[:18]
+    vga.draw_text(158, 24, kh_lbl, color.BLACK)
+    ui_progress_bar(158, 35, 146, 12, kh_u, kh_tot, color.GREEN)
+
+    # Tab Buttons (y: 58..71)
+    draw_Button(10, 58, 96, 14, win_col, "1:MCB Chain", tab == 0)
+    draw_Button(110, 58, 96, 14, win_col, "2:Processes", tab == 1)
+    draw_Button(210, 58, 100, 14, win_col, "Refresh [R]", 0)
+
+    # Main Content Box (x: 10..309, y: 75..172)
+    draw_Beveled_Box(10, 75, 300, 98, color.WHITE, 1)
+
+    if tab == 0:
+        fill_rect(12, 77, 286, 11, acc_col)
+        vga.draw_text(15, 79, "SEG  T STATE PID  SIZE    TAG", color.WHITE)
+
+        tot_mcb = count_mcb_blocks(mbuf)
+        row = 0
+        while row < 7:
+            idx = scroll_top + row
+            if idx < tot_mcb:
+                pseg = sys_mcb_enum(idx, mbuf)
+                if pseg != 0:
+                    spara = mem.read16(ds, mbuf + 2)
+                    opid = mem.read16(ds, mbuf + 4)
+                    in_use = mem.read8(ds, mbuf + 6)
+                    tag_b = mem.read8(ds, mbuf + 7)
+                    mname = mem.read_str(ds, mbuf + 8, 8)
+                    if len(mname) == 0:
+                        mname = "-"
+                    tc = "M"
+                    if tag_b == 0x5A:
+                        tc = "Z"
+                    st_s = "FREE"
+                    st_c = color.GREEN
+                    if in_use == 1:
+                        st_s = "USED"
+                        st_c = color.RED
+                    kb_v = cpu.shr(spara, 6)
+                    sz_s = ustr(kb_v) + "K"
+                    if kb_v == 0:
+                        sz_s = ustr(spara) + "p"
+                    py = 90 + row * 11
+                    line = hex4(pseg) + " " + tc + "       " + pad_r(ustr(opid), 4) + " " + pad_r(sz_s, 7) + " " + pad_r(mname, 8)
+                    vga.draw_text(15, py, line[:35], color.BLACK)
+                    vga.draw_text(71, py, st_s, st_c)
+            row = row + 1
+        ui_scrollbar(300, 76, 96, scroll_top, 7, tot_mcb, win_col, acc_col)
+    else:
+        fill_rect(12, 77, 296, 11, acc_col)
+        vga.draw_text(15, 79, "PID PPID STATE SEG   KB  PROCESS", color.WHITE)
+
+        py = 90
+        slot = 0
+        shown = 0
+        while slot < 8 and shown < 5:
+            st = sys_proc_enum(slot, pbuf)
+            if st != 0:
+                pid = mem.read16(ds, pbuf)
+                ppid = mem.read16(ds, pbuf + 4)
+                cseg = mem.read16(ds, pbuf + 6)
+                kb = cpu.shr(mem.read16(ds, pbuf + 8), 6)
+                nm = mem.read_str(ds, pbuf + 20, 12)
+                st_s = "SUSP"
+                if st == 1:
+                    st_s = "RUN "
+                line = pad_r(ustr(pid), 4) + pad_r(ustr(ppid), 5) + st_s + "  " + hex4(cseg) + "  " + pad_r(ustr(kb), 4) + pad_r(nm, 11)
+                vga.draw_text(15, py, line[:36], color.BLACK)
+                py = py + 11
+                shown = shown + 1
+            slot = slot + 1
+
+        # Kernel workers bar inside Processes tab
+        vga.hline(14, 146, 292, color.LIGHT_GRAY)
+        vga.draw_text(15, 149, "KTasks (Click or [0-3] toggle):", color.DARK_GRAY)
+        w = 0
+        while w < 4:
+            wst = ktask_state(w)
+            wr = ktask_runs(w)
+            wx = 14 + w * 73
+            st_ch = "P"
+            bcol = win_col
+            if wst == 1:
+                st_ch = "R"
+                bcol = color.LIGHT_GREEN
+            wr_s = ustr(wr)
+            if cpu.ugt(wr, 999):
+                wr_s = ustr(cpu.udiv(wr, 1000)) + "k"
+            draw_Button(wx, 159, 70, 12, bcol, f"T{w}:{st_ch}/{wr_s}", 0)
+            w = w + 1
+
+    # Status footer (fits strictly inside x=10..309, y=176..190)
+    draw_Beveled_Box(10, 176, 300, 14, color.BLACK, 1)
+    foot = f"Up:{ustr(up_s)}s Calls:{ustr(scalls)} Free:{ustr(dfree)}K [ESC]"
+    if len(foot) > 36:
+        foot = foot[:36]
+    vga.draw_text(14, 179, foot, color.LIGHT_GREEN)
+
+def _clamp_mcb_scroll(sc_in: int, mbuf: int) -> int:
+    tot = count_mcb_blocks(mbuf)
+    max_sc = 0
+    if tot > 7:
+        max_sc = tot - 7
+    out = sc_in
+    if out > max_sc:
+        out = max_sc
+    if out < 0:
+        out = 0
+    return out
+
+def main():
+    theme = load_theme()
+    mbuf = mem.buffer(16)
+    pbuf = mem.buffer(32)
+
+    vga.init(0x13)
+    vga.use_buffer()
+    mc = MouseController()
+    mc.init()
+
+    tab = 0
+    scroll_top = 0
+    need_draw = 1
+    last_t = kticks()
+    running = 1
+
+    while running == 1:
+        now_t = kticks()
+        if cpu.ugt(now_t - last_t, 18):
+            need_draw = 1
+            last_t = now_t
+
+        if need_draw == 1:
+            scroll_top = _clamp_mcb_scroll(scroll_top, mbuf)
+            mc.erase()
+            render_ui(tab, scroll_top, theme.bg_col, theme.win_col, theme.acc_col, mbuf, pbuf)
+            mc.draw()
+            need_draw = 0
+
+        k = check_key()
+        if k != 0:
+            ka = k & 0xFF
+            sc = cpu.shr(k, 8) & 0xFF
+            if k == keyb.ESC or sc == 1 or ka == 27 or ka == ord("q") or ka == ord("Q"):
+                running = 0
+            elif k == keyb.TAB or ka == 9:
+                tab = 1 - tab
+                need_draw = 1
+            elif ka == ord("1"):
+                tab = 0
+                need_draw = 1
+            elif ka == ord("2"):
+                tab = 1
+                need_draw = 1
+            elif ka == ord("r") or ka == ord("R") or ka == 32:
+                ktask_step(0)
+                ktask_step(1)
+                ktask_step(2)
+                ktask_step(3)
+                need_draw = 1
+            elif k == keyb.DOWN or sc == 80:
+                if tab == 0:
+                    scroll_top = _clamp_mcb_scroll(scroll_top + 1, mbuf)
+                    need_draw = 1
+            elif k == keyb.UP or sc == 72:
+                if tab == 0 and scroll_top > 0:
+                    scroll_top = scroll_top - 1
+                    need_draw = 1
+            elif tab == 1 and ka >= ord("0") and ka <= ord("3"):
+                wid = ka - ord("0")
+                if ktask_state(wid) == 1:
+                    ktask_pause(wid)
+                else:
+                    ktask_resume(wid)
+                need_draw = 1
+
+        mc.poll()
+        if mc.scroll_delta > 0 and tab == 0:
+            scroll_top = _clamp_mcb_scroll(scroll_top + 1, mbuf)
+            need_draw = 1
+        elif mc.scroll_delta < 0 and tab == 0 and scroll_top > 0:
+            scroll_top = scroll_top - 1
+            need_draw = 1
+
+        if mc.just_clicked:
+            mx = mc.x
+            my = mc.y
+            if ui_hit_close(mx, my, 4, 4, 312) == 1:
+                mc.wait_release()
+                running = 0
+            elif 10 <= mx <= 106 and 58 <= my <= 72:
+                tab = 0
+                need_draw = 1
+            elif 110 <= mx <= 206 and 58 <= my <= 72:
+                tab = 1
+                need_draw = 1
+            elif 210 <= mx <= 310 and 58 <= my <= 72:
+                ktask_step(0)
+                ktask_step(1)
+                ktask_step(2)
+                ktask_step(3)
+                need_draw = 1
+            elif tab == 0 and 300 <= mx <= 308 and 76 <= my <= 172:
+                if my < 124 and scroll_top > 0:
+                    scroll_top = scroll_top - 1
+                elif my >= 124:
+                    scroll_top = _clamp_mcb_scroll(scroll_top + 1, mbuf)
+                need_draw = 1
+            elif tab == 1 and 159 <= my <= 171:
+                w = 0
+                while w < 4:
+                    wx = 14 + w * 73
+                    if wx <= mx <= wx + 70:
+                        if ktask_state(w) == 1:
+                            ktask_pause(w)
+                        else:
+                            ktask_resume(w)
+                        need_draw = 1
+                    w = w + 1
+
+        cpu.idle()
+
+    mouse.shutdown()
+    vga.reset()
+
+main()

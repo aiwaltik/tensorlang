@@ -1,0 +1,1054 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "TensorLang",
+  "scopeName": "source.tensorlang",
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#decorators"
+    },
+    {
+      "include": "#fstrings"
+    },
+    {
+      "include": "#raw_strings"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "include": "#tnsx_embedded_block"
+    },
+    {
+      "include": "#tnsx_tags"
+    },
+    {
+      "include": "#function_definition"
+    },
+    {
+      "include": "#class_definition"
+    },
+    {
+      "include": "#enum_definition"
+    },
+    {
+      "include": "#keywords"
+    },
+    {
+      "include": "#primitive_types"
+    },
+    {
+      "include": "#tensorlang_special_builtins"
+    },
+    {
+      "include": "#python_builtins"
+    },
+    {
+      "include": "#tensorlang_modules"
+    },
+    {
+      "include": "#tensorlang_constants"
+    },
+    {
+      "include": "#member_calls"
+    },
+    {
+      "include": "#member_access"
+    },
+    {
+      "include": "#function_calls"
+    },
+    {
+      "include": "#type_annotations"
+    },
+    {
+      "include": "#variable_assignment"
+    },
+    {
+      "include": "#named_arguments"
+    },
+    {
+      "include": "#numbers"
+    },
+    {
+      "include": "#operators"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.number-sign.tensorlang",
+          "match": "#.*$"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.triple.double.tensorlang",
+          "begin": "\"\"\"",
+          "end": "\"\"\"",
+          "patterns": [
+            {
+              "include": "#string_escapes"
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.triple.single.tensorlang",
+          "begin": "'''",
+          "end": "'''",
+          "patterns": [
+            {
+              "include": "#string_escapes"
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.double.tensorlang",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "include": "#string_escapes"
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.single.tensorlang",
+          "begin": "'",
+          "end": "'",
+          "patterns": [
+            {
+              "include": "#string_escapes"
+            }
+          ]
+        }
+      ]
+    },
+    "tnsx_embedded_block": {
+      "patterns": [
+        {
+          "name": "meta.embedded.block.tnsx.tensorlang",
+          "begin": "(<)(tnsx)\\b([^>]*)(>)",
+          "beginCaptures": {
+            "1": {
+              "name": "punctuation.definition.tag.begin.tensorlang"
+            },
+            "2": {
+              "name": "entity.name.tag.tnsx.root.tensorlang support.class.component.tnsx.tensorlang"
+            },
+            "3": {
+              "patterns": [
+                {
+                  "include": "#tnsx_tag_attributes"
+                }
+              ]
+            },
+            "4": {
+              "name": "punctuation.definition.tag.end.tensorlang"
+            }
+          },
+          "end": "(</)(tnsx)\\s*(>)",
+          "endCaptures": {
+            "1": {
+              "name": "punctuation.definition.tag.begin.tensorlang"
+            },
+            "2": {
+              "name": "entity.name.tag.tnsx.root.tensorlang support.class.component.tnsx.tensorlang"
+            },
+            "3": {
+              "name": "punctuation.definition.tag.end.tensorlang"
+            }
+          },
+          "patterns": [
+            {
+              "name": "comment.block.html.tnsx.tensorlang",
+              "begin": "<!--",
+              "end": "-->"
+            },
+            {
+              "include": "#comments"
+            },
+            {
+              "name": "meta.embedded.block.tcss.tensorlang",
+              "begin": "(<)(Style|TCSS)\\b([^>]*)(>)",
+              "beginCaptures": {
+                "1": {
+                  "name": "punctuation.definition.tag.begin.tensorlang"
+                },
+                "2": {
+                  "name": "entity.name.tag.tnsx.tensorlang"
+                },
+                "3": {
+                  "patterns": [
+                    {
+                      "include": "#tnsx_tag_attributes"
+                    }
+                  ]
+                },
+                "4": {
+                  "name": "punctuation.definition.tag.end.tensorlang"
+                }
+              },
+              "end": "(</)(Style|TCSS)\\s*(>)",
+              "endCaptures": {
+                "1": {
+                  "name": "punctuation.definition.tag.begin.tensorlang"
+                },
+                "2": {
+                  "name": "entity.name.tag.tnsx.tensorlang"
+                },
+                "3": {
+                  "name": "punctuation.definition.tag.end.tensorlang"
+                }
+              },
+              "patterns": [
+                {
+                  "include": "source.tcss"
+                }
+              ]
+            },
+            {
+              "name": "meta.embedded.expression.tnsx.tensorlang",
+              "begin": "\\{",
+              "beginCaptures": {
+                "0": {
+                  "name": "punctuation.section.embedded.begin.tensorlang"
+                }
+              },
+              "end": "\\}",
+              "endCaptures": {
+                "0": {
+                  "name": "punctuation.section.embedded.end.tensorlang"
+                }
+              },
+              "patterns": [
+                {
+                  "include": "$self"
+                }
+              ]
+            },
+            {
+              "include": "#tnsx_tags"
+            },
+            {
+              "include": "#strings"
+            }
+          ]
+        }
+      ]
+    },
+    "tnsx_tag_attributes": {
+      "patterns": [
+        {
+          "name": "meta.tag.attribute.tnsx.tensorlang",
+          "match": "([a-zA-Z_\\-][a-zA-Z0-9_\\-:]*)\\s*(=)",
+          "captures": {
+            "1": {
+              "name": "entity.other.attribute-name.tnsx.tensorlang"
+            },
+            "2": {
+              "name": "punctuation.separator.key-value.tensorlang"
+            }
+          }
+        },
+        {
+          "name": "meta.embedded.expression.tnsx.tensorlang",
+          "begin": "\\{",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.section.embedded.begin.tensorlang"
+            }
+          },
+          "end": "\\}",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.section.embedded.end.tensorlang"
+            }
+          },
+          "patterns": [
+            {
+              "include": "$self"
+            }
+          ]
+        },
+        {
+          "include": "#fstrings"
+        },
+        {
+          "include": "#strings"
+        },
+        {
+          "include": "#numbers"
+        },
+        {
+          "include": "#tensorlang_constants"
+        },
+        {
+          "name": "variable.other.constant.attribute-val.tensorlang",
+          "match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "tnsx_tags": {
+      "patterns": [
+        {
+          "name": "meta.tag.tnsx.self-closing.tensorlang",
+          "match": "(<)(/?)(tnsx)\\s*(/?>)",
+          "captures": {
+            "1": {
+              "name": "punctuation.definition.tag.begin.tensorlang"
+            },
+            "2": {
+              "name": "punctuation.definition.tag.begin.tensorlang"
+            },
+            "3": {
+              "name": "entity.name.tag.tnsx.root.tensorlang support.class.component.tnsx.tensorlang"
+            },
+            "4": {
+              "name": "punctuation.definition.tag.end.tensorlang"
+            }
+          }
+        },
+        {
+          "name": "meta.tag.tnsx.tensorlang",
+          "begin": "(<)(/)?([A-Z][a-zA-Z0-9_]*|[a-z][a-zA-Z0-9_\\-]*)(?=[\\s/>])",
+          "beginCaptures": {
+            "1": {
+              "name": "punctuation.definition.tag.begin.tensorlang"
+            },
+            "2": {
+              "name": "punctuation.definition.tag.begin.tensorlang"
+            },
+            "3": {
+              "name": "entity.name.tag.tnsx.tensorlang"
+            }
+          },
+          "end": "(/?>)",
+          "endCaptures": {
+            "1": {
+              "name": "punctuation.definition.tag.end.tensorlang"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#tnsx_tag_attributes"
+            }
+          ]
+        }
+      ]
+    },
+    "primitive_types": {
+      "patterns": [
+        {
+          "name": "storage.type.primitive.tensorlang support.type.primitive.tensorlang",
+          "match": "\\b(u8|i8|u16|i16|u32|i32|far_ptr|byte|word|dword|void)\\b"
+        }
+      ]
+    },
+    "type_annotations": {
+      "patterns": [
+        {
+          "match": "(->)\\s*([a-zA-Z_][a-zA-Z0-9_.]*)?",
+          "captures": {
+            "1": {
+              "name": "punctuation.separator.annotation.result.tensorlang keyword.operator.return-type.tensorlang"
+            },
+            "2": {
+              "patterns": [
+                {
+                  "include": "#primitive_types"
+                },
+                {
+                  "include": "#python_builtins"
+                },
+                {
+                  "include": "#tensorlang_constants"
+                },
+                {
+                  "name": "entity.name.type.tensorlang",
+                  "match": "\\b[a-zA-Z_][a-zA-Z0-9_.]*\\b"
+                }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "tensorlang_special_builtins": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.intrinsic.tensorlang",
+          "match": "\\bmem\\.(read8|read16|read32|write8|write16|write32|copy_far|struct|sizeof|far_ptr|addr|copy|fill|fill16|fill32|read_str|write_str|buffer)\\b"
+        },
+        {
+          "name": "support.function.builtin.sdk.tensorlang",
+          "match": "\\b(sys_(?:get_arg|set_arg|get_cwd|set_cwd|uptime_sec|ticks|version|sleep|exit|exec|spawn|yield|getpid|heap_alloc|heap_free|heap_used|klog_read|klog_write|env_get|env_set|reboot|shutdown)|fs_(?:exists|size|read_into|read_str|write_str|write_buf|touch|delete|count|entry_name|entry_size|load_seg|rename|copy|mkdir|chdir|listdir)|ui_(?:init|load_theme|save_theme|window|button|label|input|bevel_box|progress_bar|scrollbar|dialog_box|hit_rect|hit_close|begin_frame|end_frame|set_tooltip|render_tnsx)|wm_(?:init_window|create_window|close_window|focus_window|draw_window_frame|hit_titlebar|hit_minimize|hit_maximize|hit_close|begin_drag|update_drag|toggle_minimize|toggle_maximize|bring_to_front|poll_event|compositor_flip)|net_(?:is_up|init_card|get_ip|get_mac|resolve_host|ping_host|send_udp|recv_udp|tcp_connect|tcp_send|tcp_recv|tcp_close|http_get))\\b"
+        },
+        {
+          "name": "support.function.builtin.special.tensorlang",
+          "match": "\\b(getch|check_key|pop_char|cpu_idle|ctrl_pressed|input_num|ustr|button_frame|fill_rect|syscall|syscall[0-3]|inb|outb|inw|outw|asm|peek|poke|peek16|poke16|peek32|poke32|malloc|free|realloc|memcpy|memset|memcmp)\\b"
+        }
+      ]
+    },
+    "python_builtins": {
+      "patterns": [
+        {
+          "name": "support.type.python.tensorlang entity.name.type.class.tensorlang",
+          "match": "\\b(int|str|float|bool|list|dict|set|frozenset|tuple|object|type|super|ABC|Enum|IntEnum|Decimal|Any|BaseException|Exception|ArithmeticError|ZeroDivisionError|OverflowError|FloatingPointError|LookupError|IndexError|KeyError|ValueError|TypeError|NameError|AttributeError|RuntimeError|OSError|FileNotFoundError)\\b"
+        },
+        {
+          "name": "support.function.builtin.tensorlang",
+          "match": "\\b(print|len|range|chr|ord|input|round|isinstance|property|state|staticmethod|abstractmethod|dataclass|sizeof|filter|map|zip|enumerate|min|max|sum|sorted|reversed|any|all|abs)\\b"
+        }
+      ]
+    },
+    "tensorlang_modules": {
+      "patterns": [
+        {
+          "name": "support.class.module.tensorlang",
+          "match": "(?<=\\b(?:import|from)\\s+)[a-zA-Z_.][a-zA-Z0-9_.]*"
+        },
+        {
+          "name": "support.class.module.system.tensorlang support.class.module.tensorlang",
+          "match": "\\b(cpu|mem|irq|bios|pci|serial|speaker|vga|mouse|color|os|api|sysui|sysnet|keyb|net|video|kbd|disk|system|cmos|pic|pit|sync|alloc|vram|sys_api|fs_api|ui_api|wm_api|net_api|gfx_api|ipc_api|keyb_api|mouse_api|sound_api|timer_api|dialog_api|layout_api|shell_api|drv_api|anim_api|media_api)\\b"
+        },
+        {
+          "name": "support.class.module.tensorlang",
+          "match": "\\b(time|random|math|re|abc|decimal|dataclasses|locale|secrets|string|timeit|sched|py_compile|sys|typing|functools|itertools|collections|json|csv|datetime|calendar|copy|pathlib|shutil|glob|io|pickle|sqlite3|hashlib|hmac|uuid|operator|statistics|fractions|cmath|bisect)\\b"
+        },
+        {
+          "name": "support.class.module.tensorlang",
+          "match": "\\benum(?=\\.)"
+        }
+      ]
+    },
+    "tensorlang_constants": {
+      "patterns": [
+        {
+          "name": "support.constant.color.tensorlang",
+          "match": "\\b(BLACK|BLUE|GREEN|CYAN|RED|MAGENTA|BROWN|LIGHT_GRAY|DARK_GRAY|LIGHT_BLUE|LIGHT_GREEN|LIGHT_CYAN|LIGHT_RED|LIGHT_MAGENTA|YELLOW|WHITE|RESET)\\b"
+        },
+        {
+          "name": "support.constant.key.tensorlang",
+          "match": "\\b(ENTER|ESC|SPACE|BACKSPACE|TAB|CTRL_BACKSPACE|UP|DOWN|LEFT|RIGHT|CTRL_LEFT|CTRL_RIGHT|F[1-9]|F10|F11|F12|HOME|END|PAGE_UP|PAGE_DOWN|DELETE|DEL|INSERT|CTRL_S|CTRL_R|CTRL_Q)\\b"
+        },
+        {
+          "name": "constant.language.tensorlang",
+          "match": "\\b(True|False|None)\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "variable.language.special.self.tensorlang storage.type.tensorlang",
+          "match": "\\b(self|cls)\\b"
+        },
+        {
+          "match": "^\\s*(case)\\s+(_)(?=\\s*:|\\s+if\\b)",
+          "captures": {
+            "1": {
+              "name": "keyword.control.flow.match.tensorlang keyword.control.flow.tensorlang"
+            },
+            "2": {
+              "name": "constant.language.wildcard.tensorlang"
+            }
+          }
+        },
+        {
+          "name": "keyword.control.flow.match.tensorlang keyword.control.flow.tensorlang",
+          "match": "\\b(match|case)\\b"
+        },
+        {
+          "name": "keyword.control.flow.tensorlang",
+          "match": "\\b(if|elif|else|while|for|in|return|yield|pass|break|continue|del|assert|with|raise|try|except|finally)\\b"
+        },
+        {
+          "name": "keyword.control.import.tensorlang",
+          "match": "\\b(import|from|as)\\b"
+        },
+        {
+          "name": "keyword.operator.logical.tensorlang storage.type.tensorlang",
+          "match": "\\b(and|or|not|is)\\b"
+        },
+        {
+          "name": "storage.type.function.tensorlang",
+          "match": "\\b(def|lambda|global|nonlocal|async|await)\\b"
+        },
+        {
+          "name": "storage.type.class.tensorlang",
+          "match": "\\bclass\\b"
+        },
+        {
+          "name": "storage.type.enum.tensorlang",
+          "match": "(?<!\\b(?:import|from)\\s+)\\benum\\b"
+        }
+      ]
+    },
+    "function_definition": {
+      "patterns": [
+        {
+          "begin": "\\b(def)\\s+([a-zA-Z_][a-zA-Z0-9_]*)\\s*(\\()",
+          "beginCaptures": {
+            "1": {
+              "name": "storage.type.function.tensorlang"
+            },
+            "2": {
+              "name": "entity.name.function.tensorlang"
+            },
+            "3": {
+              "name": "punctuation.definition.parameters.begin.tensorlang"
+            }
+          },
+          "end": "(\\))(?:\\s*(->)\\s*([^:#]+?))?(?=\\s*:|\\s*$)",
+          "endCaptures": {
+            "1": {
+              "name": "punctuation.definition.parameters.end.tensorlang"
+            },
+            "2": {
+              "name": "punctuation.separator.annotation.result.tensorlang keyword.operator.return-type.tensorlang"
+            },
+            "3": {
+              "patterns": [
+                {
+                  "include": "#primitive_types"
+                },
+                {
+                  "include": "#python_builtins"
+                },
+                {
+                  "include": "#tensorlang_constants"
+                },
+                {
+                  "name": "entity.name.type.tensorlang",
+                  "match": "\\b[a-zA-Z_][a-zA-Z0-9_.]*\\b"
+                }
+              ]
+            }
+          },
+          "patterns": [
+            {
+              "include": "#comments"
+            },
+            {
+              "name": "variable.language.special.self.tensorlang storage.type.tensorlang",
+              "match": "\\b(self|cls)\\b"
+            },
+            {
+              "match": "(:)\\s*([a-zA-Z_][a-zA-Z0-9_.\\[\\], |]*)",
+              "captures": {
+                "1": {
+                  "name": "punctuation.separator.annotation.parameter.tensorlang"
+                },
+                "2": {
+                  "patterns": [
+                    {
+                      "include": "#primitive_types"
+                    },
+                    {
+                      "include": "#python_builtins"
+                    },
+                    {
+                      "include": "#numbers"
+                    },
+                    {
+                      "name": "entity.name.type.tensorlang",
+                      "match": "\\b[a-zA-Z_][a-zA-Z0-9_.]*\\b"
+                    }
+                  ]
+                }
+              }
+            },
+            {
+              "include": "#fstrings"
+            },
+            {
+              "include": "#strings"
+            },
+            {
+              "include": "#numbers"
+            },
+            {
+              "include": "#tensorlang_constants"
+            },
+            {
+              "name": "variable.parameter.function.tensorlang",
+              "match": "\\b[a-zA-Z_][a-zA-Z0-9_]*\\b"
+            },
+            {
+              "name": "punctuation.separator.parameters.tensorlang",
+              "match": ","
+            },
+            {
+              "name": "keyword.operator.assignment.tensorlang",
+              "match": "="
+            }
+          ]
+        }
+      ]
+    },
+    "class_definition": {
+      "patterns": [
+        {
+          "match": "\\b(class)\\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.class.tensorlang"
+            },
+            "2": {
+              "name": "entity.name.type.class.tensorlang"
+            }
+          }
+        }
+      ]
+    },
+    "enum_definition": {
+      "patterns": [
+        {
+          "match": "\\b(enum)\\s+([a-zA-Z_][a-zA-Z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.type.enum.tensorlang"
+            },
+            "2": {
+              "name": "entity.name.type.enum.tensorlang"
+            }
+          }
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.typed.tensorlang",
+          "match": "\\b(0[xX][0-9a-fA-F][0-9a-fA-F_]*)(u8|i8|u16|i16|u32|i32)\\b",
+          "captures": {
+            "1": {
+              "name": "constant.numeric.hex.tensorlang"
+            },
+            "2": {
+              "name": "storage.type.numeric.suffix.tensorlang constant.numeric.suffix.tensorlang"
+            }
+          }
+        },
+        {
+          "name": "constant.numeric.hex.tensorlang",
+          "match": "\\b0[xX][0-9a-fA-F][0-9a-fA-F_]*\\b"
+        },
+        {
+          "name": "constant.numeric.octal.typed.tensorlang",
+          "match": "\\b(0[oO][0-7][0-7_]*)(u8|i8|u16|i16|u32|i32)\\b",
+          "captures": {
+            "1": {
+              "name": "constant.numeric.octal.tensorlang"
+            },
+            "2": {
+              "name": "storage.type.numeric.suffix.tensorlang constant.numeric.suffix.tensorlang"
+            }
+          }
+        },
+        {
+          "name": "constant.numeric.octal.tensorlang",
+          "match": "\\b0[oO][0-7][0-7_]*\\b"
+        },
+        {
+          "name": "constant.numeric.binary.typed.tensorlang",
+          "match": "\\b(0[bB][01][01_]*)(u8|i8|u16|i16|u32|i32)\\b",
+          "captures": {
+            "1": {
+              "name": "constant.numeric.binary.tensorlang"
+            },
+            "2": {
+              "name": "storage.type.numeric.suffix.tensorlang constant.numeric.suffix.tensorlang"
+            }
+          }
+        },
+        {
+          "name": "constant.numeric.binary.tensorlang",
+          "match": "\\b0[bB][01][01_]*\\b"
+        },
+        {
+          "name": "constant.numeric.integer.typed.tensorlang",
+          "match": "\\b([0-9][0-9_]*)(u8|i8|u16|i16|u32|i32)\\b",
+          "captures": {
+            "1": {
+              "name": "constant.numeric.integer.tensorlang"
+            },
+            "2": {
+              "name": "storage.type.numeric.suffix.tensorlang constant.numeric.suffix.tensorlang"
+            }
+          }
+        },
+        {
+          "name": "constant.numeric.complex.tensorlang",
+          "match": "(?:\\b[0-9]+(?:\\.[0-9]*)?(?:[eE][+-]?[0-9]+)?|\\.[0-9]+(?:[eE][+-]?[0-9]+)?)[jJ]\\b"
+        },
+        {
+          "name": "constant.numeric.float.tensorlang",
+          "match": "\\b[0-9]+(?:\\.[0-9]*)?[eE][+-]?[0-9]+\\b|\\b\\.[0-9]+[eE][+-]?[0-9]+\\b|\\b[0-9]+\\.[0-9]*(?![0-9a-zA-Z_])|(?<![0-9a-zA-Z_.])\\.[0-9]+\\b"
+        },
+        {
+          "name": "constant.numeric.integer.tensorlang",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "function_calls": {
+      "patterns": [
+        {
+          "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(?=\\()",
+          "captures": {
+            "1": {
+              "name": "support.function.tensorlang entity.name.function.call.tensorlang entity.name.function.tensorlang"
+            }
+          }
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "punctuation.separator.annotation.result.tensorlang keyword.operator.return-type.tensorlang",
+          "match": "->"
+        },
+        {
+          "name": "keyword.operator.tensorlang",
+          "match": "(\\*\\*|\\/\\/|<<|>>|==|!=|<=|>=|:=)"
+        },
+        {
+          "name": "keyword.operator.tensorlang",
+          "match": "(\\+=|\\-=|\\*=|\\/=|\\/\\/=|\\%=|&=|\\|=|\\^=|<<=|>>=)"
+        },
+        {
+          "name": "keyword.operator.tensorlang",
+          "match": "(\\+|\\-|\\*|\\/|\\%|<|>|=|&|\\||\\^|~)"
+        }
+      ]
+    },
+    "member_calls": {
+      "patterns": [
+        {
+          "match": "\\.([a-zA-Z_][a-zA-Z0-9_]*)\\s*(?=\\()",
+          "captures": {
+            "1": {
+              "name": "entity.name.function.member.tensorlang"
+            }
+          }
+        }
+      ]
+    },
+    "member_access": {
+      "patterns": [
+        {
+          "match": "\\.(BLACK|BLUE|GREEN|CYAN|RED|MAGENTA|BROWN|LIGHT_GRAY|DARK_GRAY|LIGHT_BLUE|LIGHT_GREEN|LIGHT_CYAN|LIGHT_RED|LIGHT_MAGENTA|YELLOW|WHITE|RESET)\\b",
+          "captures": {
+            "1": {
+              "name": "support.constant.color.tensorlang"
+            }
+          }
+        },
+        {
+          "match": "\\.(ENTER|ESC|SPACE|BACKSPACE|TAB|CTRL_BACKSPACE|UP|DOWN|LEFT|RIGHT|CTRL_LEFT|CTRL_RIGHT|F[1-9]|F10|F11|F12|HOME|END|PAGE_UP|PAGE_DOWN|DELETE|DEL|INSERT|CTRL_S|CTRL_R|CTRL_Q|CTRL_C|CTRL_V)\\b",
+          "captures": {
+            "1": {
+              "name": "support.constant.key.tensorlang"
+            }
+          }
+        },
+        {
+          "match": "\\.([a-zA-Z_][a-zA-Z0-9_]*)\\b",
+          "captures": {
+            "1": {
+              "name": "variable.other.property.tensorlang"
+            }
+          }
+        }
+      ]
+    },
+    "variable_assignment": {
+      "patterns": [
+        {
+          "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(:)\\s*([a-zA-Z_][a-zA-Z0-9_.\\[\\], |;]*)",
+          "captures": {
+            "1": {
+              "name": "variable.other.readwrite.tensorlang"
+            },
+            "2": {
+              "name": "punctuation.separator.annotation.tensorlang"
+            },
+            "3": {
+              "patterns": [
+                {
+                  "include": "#primitive_types"
+                },
+                {
+                  "include": "#python_builtins"
+                },
+                {
+                  "include": "#numbers"
+                },
+                {
+                  "name": "entity.name.type.tensorlang",
+                  "match": "\\b[a-zA-Z_][a-zA-Z0-9_.]*\\b"
+                }
+              ]
+            }
+          }
+        },
+        {
+          "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(?=[+\\-*/%&|^]?=(?!=))",
+          "captures": {
+            "1": {
+              "name": "variable.other.readwrite.tensorlang"
+            }
+          }
+        }
+      ]
+    },
+    "named_arguments": {
+      "patterns": [
+        {
+          "match": "\\b([a-zA-Z_]\\w*)\\s*(?==(?!=))",
+          "captures": {
+            "1": {
+              "name": "variable.parameter.tensorlang"
+            }
+          }
+        }
+      ]
+    },
+    "fstrings": {
+      "patterns": [
+        {
+          "name": "string.interpolated.double.tensorlang",
+          "begin": "([fF])(\"\"\")",
+          "beginCaptures": {
+            "1": {
+              "name": "storage.type.string.tensorlang"
+            },
+            "2": {
+              "name": "punctuation.definition.string.begin.tensorlang"
+            }
+          },
+          "end": "\"\"\"",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.tensorlang"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#fstring_interpolation"
+            },
+            {
+              "include": "#string_escapes"
+            }
+          ]
+        },
+        {
+          "name": "string.interpolated.single.tensorlang",
+          "begin": "([fF])(''')",
+          "beginCaptures": {
+            "1": {
+              "name": "storage.type.string.tensorlang"
+            },
+            "2": {
+              "name": "punctuation.definition.string.begin.tensorlang"
+            }
+          },
+          "end": "'''",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.tensorlang"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#fstring_interpolation"
+            },
+            {
+              "include": "#string_escapes"
+            }
+          ]
+        },
+        {
+          "name": "string.interpolated.double.tensorlang",
+          "begin": "([fF])(\")",
+          "beginCaptures": {
+            "1": {
+              "name": "storage.type.string.tensorlang"
+            },
+            "2": {
+              "name": "punctuation.definition.string.begin.tensorlang"
+            }
+          },
+          "end": "\"",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.tensorlang"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#fstring_interpolation"
+            },
+            {
+              "include": "#string_escapes"
+            }
+          ]
+        },
+        {
+          "name": "string.interpolated.single.tensorlang",
+          "begin": "([fF])(')",
+          "beginCaptures": {
+            "1": {
+              "name": "storage.type.string.tensorlang"
+            },
+            "2": {
+              "name": "punctuation.definition.string.begin.tensorlang"
+            }
+          },
+          "end": "'",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.tensorlang"
+            }
+          },
+          "patterns": [
+            {
+              "include": "#fstring_interpolation"
+            },
+            {
+              "include": "#string_escapes"
+            }
+          ]
+        }
+      ]
+    },
+    "fstring_interpolation": {
+      "patterns": [
+        {
+          "name": "meta.embedded.expression.fstring.tensorlang",
+          "begin": "\\{",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.section.embedded.begin.tensorlang"
+            }
+          },
+          "end": "\\}",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.section.embedded.end.tensorlang"
+            }
+          },
+          "patterns": [
+            {
+              "include": "$self"
+            }
+          ]
+        }
+      ]
+    },
+    "raw_strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.raw.double.tensorlang",
+          "begin": "([rRbB]{1,2})(\")",
+          "beginCaptures": {
+            "1": {
+              "name": "storage.type.string.tensorlang"
+            },
+            "2": {
+              "name": "punctuation.definition.string.begin.tensorlang"
+            }
+          },
+          "end": "\"",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.tensorlang"
+            }
+          }
+        },
+        {
+          "name": "string.quoted.raw.single.tensorlang",
+          "begin": "([rRbB]{1,2})(')",
+          "beginCaptures": {
+            "1": {
+              "name": "storage.type.string.tensorlang"
+            },
+            "2": {
+              "name": "punctuation.definition.string.begin.tensorlang"
+            }
+          },
+          "end": "'",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.tensorlang"
+            }
+          }
+        }
+      ]
+    },
+    "string_escapes": {
+      "patterns": [
+        {
+          "name": "constant.character.escape.tensorlang",
+          "match": "\\\\."
+        }
+      ]
+    },
+    "decorators": {
+      "patterns": [
+        {
+          "name": "meta.decorator.special.tensorlang",
+          "match": "^\\s*(@(?:mem\\.struct|irq\\.handler|dataclass|dataclasses\\.dataclass|property|state|staticmethod|abstractmethod|abc\\.abstractmethod|[a-zA-Z_][a-zA-Z0-9_]*\\.setter))\\b(?:\\s*(\\()([^)]*)(\\)))?",
+          "captures": {
+            "1": {
+              "name": "storage.type.annotation.tensorlang entity.name.function.decorator.tensorlang"
+            },
+            "2": {
+              "name": "punctuation.definition.arguments.begin.tensorlang"
+            },
+            "3": {
+              "patterns": [
+                {
+                  "include": "$self"
+                }
+              ]
+            },
+            "4": {
+              "name": "punctuation.definition.arguments.end.tensorlang"
+            }
+          }
+        },
+        {
+          "name": "meta.decorator.tensorlang",
+          "match": "^\\s*(@[a-zA-Z_][a-zA-Z0-9_.]*)(?:\\s*(\\()([^)]*)(\\)))?",
+          "captures": {
+            "1": {
+              "name": "entity.name.function.decorator.tensorlang"
+            },
+            "2": {
+              "name": "punctuation.definition.arguments.begin.tensorlang"
+            },
+            "3": {
+              "patterns": [
+                {
+                  "include": "$self"
+                }
+              ]
+            },
+            "4": {
+              "name": "punctuation.definition.arguments.end.tensorlang"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

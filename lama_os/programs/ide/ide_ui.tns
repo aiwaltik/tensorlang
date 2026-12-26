@@ -1,0 +1,81 @@
+# ==============================================================================
+# LamaOS Studio IDE v5.0 - Graphical UI Chrome & Diagnostics Panel
+# (lama_os/programs/ide/ide_ui.tns)
+# ==============================================================================
+
+import cpu
+import mem
+import vga
+import color
+from library import fill_rect, button_frame
+
+
+def draw_buf_str(x: int, y: int, buf_off: int, max_n: int, col: int):
+    vga.draw_text(x, y, mem.read_str(cpu.ds(), buf_off, max_n), col)
+
+
+def draw_tbtn(x: int, w: int, lbl_off: int, lbl_len: int):
+    button_frame(x, 1, w, 14, color.WHITE, color.DARK_GRAY)
+    fill_rect(x + 1, 2, w - 2, 12, color.LIGHT_GRAY)
+    tx = x + ((w - (lbl_len * 8)) // 2)
+    if tx < x + 1:
+        tx = x + 1
+    draw_buf_str(tx, 4, lbl_off, 10, color.BLACK)
+
+
+def draw_ui_base(theme: int, status_off: int, is_dirty_flag: int, stat_r_off: int, stat_r_len: int):
+    bg = color.LIGHT_GRAY
+    if theme != 0:
+        bg = color.DARK_GRAY
+    fill_rect(0, 0, 320, 200, bg)
+    fill_rect(0, 188, 320, 12, color.BLUE)
+    if is_dirty_flag == 1:
+        draw_buf_str(3, 190, mem.addr("*"), 1, color.YELLOW)
+        draw_buf_str(15, 190, status_off, 34, color.YELLOW)
+    else:
+        draw_buf_str(3, 190, status_off, 36, color.WHITE)
+
+    rx = 294 - (stat_r_len * 8)
+    if rx < 124:
+        rx = 124
+    fill_rect(rx - 2, 188, 296 - (rx - 2), 12, color.BLUE)
+    draw_buf_str(rx, 190, stat_r_off, 24, color.LIGHT_CYAN)
+
+    l_bg = color.DARK_GRAY
+    l_lbl = mem.addr("EN")
+    if (mem.read8(0, 0x04F4) & 1) == 1:
+        l_bg = color.GREEN
+        l_lbl = mem.addr("RU")
+    fill_rect(297, 189, 21, 10, l_bg)
+    draw_buf_str(300, 190, l_lbl, 2, color.WHITE)
+
+
+def draw_ui_workspace():
+    fill_rect(0, 0, 320, 16, color.LIGHT_GRAY)
+    button_frame(0, 0, 320, 16, color.WHITE, color.DARK_GRAY)
+
+    draw_tbtn(2, 29, mem.addr("New"), 3)
+    draw_tbtn(32, 37, mem.addr("Open"), 4)
+    draw_tbtn(70, 37, mem.addr("Save"), 4)
+    draw_tbtn(108, 46, mem.addr("Build"), 5)
+    draw_tbtn(155, 31, mem.addr("Run"), 3)
+    draw_tbtn(187, 37, mem.addr("Find"), 4)
+    draw_tbtn(225, 45, mem.addr("Theme"), 5)
+    draw_tbtn(271, 29, mem.addr("Clr"), 3)
+    draw_tbtn(301, 17, mem.addr("X"), 1)
+
+
+def draw_output_panel(diag_base_off: int, diag_cols_off: int):
+    ds_s = cpu.ds()
+    fill_rect(2, 155, 316, 32, color.BLACK)
+    button_frame(2, 155, 316, 32, color.DARK_GRAY, color.WHITE)
+    i = 0
+    while i < 3:
+        draw_buf_str(
+            6,
+            157 + (i * 9),
+            diag_base_off + (i * 44),
+            38,
+            mem.read16(ds_s, diag_cols_off + (i * 2))
+        )
+        i = i + 1

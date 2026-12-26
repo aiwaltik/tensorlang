@@ -1,0 +1,49 @@
+/* LamaOS v3.0 Desktop GUI TCSS Stylesheet */
+
+:root {
+    --taskbar-h: 22px;
+    --menu-w: 96px;
+    --pad: 4px;
+}
+
+window {
+    bg: LIGHT_GRAY;
+    padding: 2px 4px;
+}
+
+taskbar {
+    height: var(--taskbar-h);
+    bg: LIGHT_GRAY;
+    padding: 2px 4px;
+}
+
+menuitem {
+    width: var(--menu-w);
+    height: 11px;
+    padding: 2px 4px;
+}
+
+button {
+    padding: 2px 4px;
+}
+
+grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    padding: var(--pad);
+}
+
+.start-btn {
+    width: 62px;
+    height: 14px;
+    padding: 2px 4px;
+    text: "LamaOS";
+}
+
+.menu-win {
+    x: 2;
+    y: 14;
+    width: 148;
+    height: 166;
+    title: "LamaOS v3.0";
+}

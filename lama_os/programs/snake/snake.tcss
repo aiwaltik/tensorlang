@@ -1,0 +1,42 @@
+:root {
+    --win-bg: 7;
+    --accent: 2;
+    --arena-bg: 0;
+    --panel-bg: 15;
+    --pad: 4px;
+    --gap: 4px;
+}
+
+window {
+    background-color: var(--win-bg);
+    accent-color: var(--accent);
+    padding: 4px;
+    gap: 4px;
+}
+
+flexbox {
+    display: flex;
+    padding: 4px;
+    gap: 4px;
+}
+
+grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    padding: 4px;
+    gap: 4px;
+}
+
+panel {
+    background-color: var(--panel-bg);
+    padding: 4px;
+}
+
+button {
+    background-color: 7;
+    padding: 2px 6px;
+}
+
+progressbar {
+    accent-color: 2;
+}

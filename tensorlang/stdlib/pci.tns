@@ -1,0 +1,145 @@
+# ==============================================================================
+# TensorLang Standard Library: PCI Bus Configuration Driver (pci.tns)
+# Provides Type 1 I/O access to PCI Configuration Space via 0xCF8 and 0xCFC.
+# ==============================================================================
+
+import cpu
+
+# PCI Configuration Mechanism #1 I/O ports
+PCI_CONFIG_ADDR = 0xCF8
+PCI_CONFIG_DATA = 0xCFC
+
+# Читает младшие 16 бит 32-битного регистра конфигурационного пространства PCI (порты 0xCF8/0xCFC).
+# Параметры:
+#   - bus: int: Номер шины PCI (0..255).
+#   - slot: int: Номер устройства/слота на шине (0..31).
+#   - func: int: Номер функции устройства (0..7).
+#   - offset: int: Смещение регистра в конфигурационном пространстве (выровненное по 4 байтам).
+# Возвращает: int — младшее 16-битное слово регистра PCI.
+# Пример:
+#   lo = pci.config_read_lo(0, 0, 0, 0x00)
+def config_read_lo(bus, slot, func, offset):
+    hi16 = 0x8000 | (bus & 0xFF)
+    lo16 = cpu.shl(slot & 0x1F, 11) | cpu.shl(func & 0x07, 8) | (offset & 0xFC)
+    cpu.out32(0xCF8, lo16, hi16)
+    return cpu.in32_lo(0xCFC)
+
+# Читает старшие 16 бит 32-битного регистра конфигурационного пространства PCI (порты 0xCF8/0xCFC).
+# Параметры:
+#   - bus: int: Номер шины PCI (0..255).
+#   - slot: int: Номер слота (0..31).
+#   - func: int: Номер функции (0..7).
+#   - offset: int: Смещение регистра (кратно 4).
+# Возвращает: int — старшее 16-битное слово регистра PCI.
+# Пример:
+#   hi = pci.config_read_hi(0, 0, 0, 0x00)
+def config_read_hi(bus, slot, func, offset):
+    config_read_lo(bus, slot, func, offset)
+    return cpu.in32_hi()
+
+# Считывает 16-битный идентификатор производителя (Vendor ID, смещение 0x00) PCI-устройства.
+# Параметры:
+#   - bus: int: Номер шины PCI.
+#   - slot: int: Номер слота (0..31).
+#   - func: int = 0: Номер функции (0..7).
+# Возвращает: int — Vendor ID (например, 0x8086 для Intel, 0x1234 для QEMU VGA, 0xFFFF если слот пуст).
+# Пример:
+#   vid = pci.vendor_id(0, 2)
+def vendor_id(bus, slot, func=0):
+    return config_read_lo(bus, slot, func, 0x00)
+
+# Считывает 16-битный идентификатор модели устройства (Device ID, смещение 0x02) на шине PCI.
+# Параметры:
+#   - bus: int: Номер шины PCI.
+#   - slot: int: Номер слота (0..31).
+#   - func: int = 0: Номер функции (0..7).
+# Возвращает: int — 16-битный Device ID.
+# Пример:
+#   did = pci.device_id(0, 2)
+def device_id(bus, slot, func=0):
+    return config_read_hi(bus, slot, func, 0x00)
+
+# Считывает 16-битный регистр команд PCI (Command Register, смещение 0x04).
+# Параметры:
+#   - bus: int: Номер шины PCI.
+#   - slot: int: Номер слота.
+#   - func: int = 0: Номер функции.
+# Возвращает: int — значение регистра команд PCI.
+# Пример:
+#   cmd = pci.command_reg(0, 2)
+def command_reg(bus, slot, func=0):
+    return config_read_lo(bus, slot, func, 0x04)
+
+# Считывает 16-битный регистр статуса PCI (Status Register, смещение 0x06).
+# Параметры:
+#   - bus: int: Номер шины PCI.
+#   - slot: int: Номер слота.
+#   - func: int = 0: Номер функции.
+# Возвращает: int — значение регистра статуса PCI.
+# Пример:
+#   st = pci.status_reg(0, 2)
+def status_reg(bus, slot, func=0):
+    return config_read_hi(bus, slot, func, 0x04)
+
+# Считывает 16-битный код класса и подкласса PCI-устройства (Class Code + Subclass, смещение 0x0A).
+# Параметры:
+#   - bus: int: Номер шины PCI.
+#   - slot: int: Номер слота.
+#   - func: int = 0: Номер функции.
+# Возвращает: int — старший байт Class Code, младший байт Subclass (например, 0x0300 — VGA-контроллер).
+# Пример:
+#   cls = pci.class_id(0, 2)
+def class_id(bus, slot, func=0):
+    return config_read_hi(bus, slot, func, 0x08)
+
+# Считывает 8-битный тип заголовка PCI-устройства (Header Type, смещение 0x0E).
+# Параметры:
+#   - bus: int: Номер шины PCI.
+#   - slot: int: Номер слота.
+#   - func: int = 0: Номер функции.
+# Возвращает: int — байт Header Type (бит 7 указывает на многофункциональное устройство).
+# Пример:
+#   ht = pci.header_type(0, 0)
+def header_type(bus, slot, func=0):
+    return cpu.lo(config_read_hi(bus, slot, func, 0x0C))
+
+# Считывает младшие 16 бит базового адресного регистра BAR0 (смещение 0x10) PCI-устройства.
+# Параметры:
+#   - bus: int: Номер шины PCI.
+#   - slot: int: Номер слота.
+#   - func: int = 0: Номер функции.
+# Возвращает: int — младшее слово BAR0.
+# Пример:
+#   b0_lo = pci.bar0_lo(0, 2)
+def bar0_lo(bus, slot, func=0):
+    return config_read_lo(bus, slot, func, 0x10)
+
+# Считывает старшие 16 бит базового адресного регистра BAR0 (смещение 0x12) PCI-устройства.
+# Параметры:
+#   - bus: int: Номер шины PCI.
+#   - slot: int: Номер слота.
+#   - func: int = 0: Номер функции.
+# Возвращает: int — старшее слово BAR0.
+# Пример:
+#   b0_hi = pci.bar0_hi(0, 2)
+def bar0_hi(bus, slot, func=0):
+    return config_read_hi(bus, slot, func, 0x10)
+
+# Проверяет наличие подключённого PCI-устройства в заданном слоте (bus, slot, func).
+# Параметры:
+#   - bus: int: Номер шины PCI (0..255).
+#   - slot: int: Номер слота (0..31).
+#   - func: int = 0: Номер функции (0..7).
+# Возвращает: int — 1, если устройство присутствует (Vendor ID != 0xFFFF и != 0), иначе 0.
+# Пример:
+#   if pci.device_exists(0, 2) != 0:
+#       vid = pci.vendor_id(0, 2)
+def device_exists(bus, slot, func=0):
+    vid = vendor_id(bus, slot, func)
+    if vid == -1:
+        return 0
+    if vid == 0xFFFF:
+        return 0
+    if vid == 0:
+        return 0
+    return 1

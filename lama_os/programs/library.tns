@@ -1,0 +1,168 @@
+# ==============================================================================
+# LamaOS v5.0 - Legacy Programs Graphics & UI Helper Re-Export Module (library.tns)
+# Re-exports all 2D primitives from `api.gfx_primitives` so existing programs
+# doing `from library import ...` remain 100% compatible without upward cycles.
+# ==============================================================================
+
+# @func rect(x: int, y: int, w: int, h: int, c: int = 15) -> None
+# rect(x: int, y: int, w: int, h: int, c: int = 15) -> None
+# Описание: Отрисовывает незакрашенный контур прямоугольника толщиной 1 пиксель указанным цветом.
+# Параметры:
+#   - x: Начальная координата X верхнего левого угла.
+#   - y: Начальная координата Y верхнего левого угла.
+#   - w: Ширина прямоугольника в пикселях.
+#   - h: Высота прямоугольника в пикселях.
+#   - c: Индекс цвета контура (0..255, по умолчанию 15).
+# Возвращает: None
+# Пример:
+#   rect(10, 10, 100, 50, WHITE)
+
+# @func fill_rect(x: int, y: int, w: int, h: int, c: int) -> None
+# fill_rect(x: int, y: int, w: int, h: int, c: int) -> None
+# Описание: Заливает прямоугольную область сплошным цветом (обёртка над аппаратным vga.fill_rect).
+# Параметры:
+#   - x: Начальная координата X.
+#   - y: Начальная координата Y.
+#   - w: Ширина области в пикселях.
+#   - h: Высота области в пикселях.
+#   - c: Цвет заливки (0..255).
+# Возвращает: None
+# Пример:
+#   fill_rect(20, 20, 80, 40, BLUE)
+
+# @func circle(xc: int, yc: int, r: int, c: int = 15) -> None
+# circle(xc: int, yc: int, r: int, c: int = 15) -> None
+# Описание: Отрисовывает контур окружности заданного радиуса алгоритмом Брезенхэма (методом средней точки).
+# Параметры:
+#   - xc: Координата X центра окружности.
+#   - yc: Координата Y центра окружности.
+#   - r: Радиус окружности в пикселях.
+#   - c: Индекс цвета линии (0..255, по умолчанию 15).
+# Возвращает: None
+# Пример:
+#   circle(160, 100, 30, YELLOW)
+
+# @func grid(x: int, y: int, cols: int, rows: int, cell_size: int, c: int = 8) -> None
+# grid(x: int, y: int, cols: int, rows: int, cell_size: int, c: int = 8) -> None
+# Описание: Отрисовывает регулярную координатную сетку (таблицу) с заданным числом столбцов, строк и размером ячейки.
+# Параметры:
+#   - x: Начальная координата X левого верхнего угла сетки.
+#   - y: Начальная координата Y левого верхнего угла сетки.
+#   - cols: Количество столбцов.
+#   - rows: Количество строк.
+#   - cell_size: Размер стороны одной квадратной ячейки в пикселях.
+#   - c: Индекс цвета линий сетки (по умолчанию 8).
+# Возвращает: None
+# Пример:
+#   grid(10, 10, 8, 8, 12, DARK_GRAY)
+
+# @func button_frame(x: int, y: int, w: int, h: int, light_c: int = 15, dark_c: int = 8) -> None
+# button_frame(x: int, y: int, w: int, h: int, light_c: int = 15, dark_c: int = 8) -> None
+# Описание: Отрисовывает рельефную 3D-рамку кнопки со светлыми (верх/лево) и тёмными (низ/право) гранями.
+# Параметры:
+#   - x: Координата X кнопки.
+#   - y: Координата Y кнопки.
+#   - w: Ширина кнопки в пикселях.
+#   - h: Высота кнопки в пикселях.
+#   - light_c: Цвет светлой грани (например, WHITE).
+#   - dark_c: Цвет теневой грани (например, DARK_GRAY).
+# Возвращает: None
+# Пример:
+#   button_frame(50, 50, 60, 20, WHITE, DARK_GRAY)
+
+# @func update_mouse(old_x: int = 0, old_y: int = 0, new_x: int = 0, new_y: int = 0) -> None
+# update_mouse(old_x: int = 0, old_y: int = 0, new_x: int = 0, new_y: int = 0) -> None
+# Описание: Обновляет состояние аппаратного драйвера мыши PS/2 (обёртка над mouse.update).
+# Параметры:
+#   - old_x: Предыдущая координата X.
+#   - old_y: Предыдущая координата Y.
+#   - new_x: Новая координата X.
+#   - new_y: Новая координата Y.
+# Возвращает: None
+# Пример:
+#   update_mouse(ox, oy, nx, ny)
+
+# @func clear_screen_color(bg_col: int = 3) -> None
+# clear_screen_color(bg_col: int = 3) -> None
+# Описание: Заливает весь графический экран 320x200 заданным цветом фона.
+# Параметры:
+#   - bg_col: Цвет заливки экрана (по умолчанию CYAN = 3).
+# Возвращает: None
+# Пример:
+#   clear_screen_color(color.CYAN)
+
+# @func draw_Shadow_Box(x: int, y: int, w: int, h: int, bg_col: int, border_col: int = 0) -> None
+# draw_Shadow_Box(x: int, y: int, w: int, h: int, bg_col: int, border_col: int = 0) -> None
+# Описание: Отрисовывает прямоугольный блок с отбрасываемой тенью (+2 пикселя) и рамкой.
+# Параметры:
+#   - x: Координата X левого верхнего угла.
+#   - y: Координата Y левого верхнего угла.
+#   - w: Ширина блока в пикселях.
+#   - h: Высота блока в пикселях.
+#   - bg_col: Основной цвет заливки блока.
+#   - border_col: Цвет тени и контурной рамки (по умолчанию BLACK = 0).
+# Возвращает: None
+# Пример:
+#   draw_Shadow_Box(20, 20, 280, 160, color.LIGHT_GRAY)
+
+# @func draw_Beveled_Box(x: int, y: int, w: int, h: int, bg_col: int, inverted: int = 0) -> None
+# draw_Beveled_Box(x: int, y: int, w: int, h: int, bg_col: int, inverted: int = 0) -> None
+# Описание: Отрисовывает панель с объёмной 3D-рамкой (выпуклой или вдавленной).
+# Параметры:
+#   - x: Координата X панели.
+#   - y: Координата Y панели.
+#   - w: Ширина панели в пикселях.
+#   - h: Высота панели в пикселях.
+#   - bg_col: Цвет внутренней заливки панели.
+#   - inverted: Режим рельефа (0 — выпуклый, 1 — вдавленный).
+# Возвращает: None
+# Пример:
+#   draw_Beveled_Box(10, 10, 120, 40, color.LIGHT_GRAY, 0)
+
+# @func draw_Header_Bar(x: int, y: int, w: int, h: int, bg_col: int, text_str: str, text_col: int = 15) -> None
+# draw_Header_Bar(x: int, y: int, w: int, h: int, bg_col: int, text_str: str, text_col: int = 15) -> None
+# Описание: Отрисовывает полосу заголовка окна с текстом.
+# Параметры:
+#   - x: Координата X полосы заголовка.
+#   - y: Координата Y полосы заголовка.
+#   - w: Ширина полосы заголовка.
+#   - h: Высота полосы заголовка.
+#   - bg_col: Цвет фона заголовка.
+#   - text_str: Строка текста заголовка.
+#   - text_col: Цвет текста заголовка (по умолчанию WHITE = 15).
+# Возвращает: None
+# Пример:
+#   draw_Header_Bar(12, 12, 296, 12, color.BLUE, "Window Title")
+
+# @func draw_Button(x: int, y: int, w: int, h: int, face_col: int, text_str: str, pressed: int = 0) -> None
+# draw_Button(x: int, y: int, w: int, h: int, face_col: int, text_str: str, pressed: int = 0) -> None
+# Описание: Отрисовывает 3D-кнопку с центрированной текстовой надписью и поддержкой состояния нажатия.
+# Параметры:
+#   - x: Координата X кнопки.
+#   - y: Координата Y кнопки.
+#   - w: Ширина кнопки в пикселях.
+#   - h: Высота кнопки в пикселях.
+#   - face_col: Цвет лицевой поверхности кнопки.
+#   - text_str: Текст на кнопке.
+#   - pressed: Состояние нажатия (0 — отжата, 1 — нажата).
+# Возвращает: None
+# Пример:
+#   draw_Button(40, 40, 64, 18, color.LIGHT_GRAY, "OK", 0)
+
+# @func draw_Window(x: int, y: int, w: int, h: int, win_col: int, acc_col: int, title_str: str, close_btn: int = 1) -> None
+# draw_Window(x: int, y: int, w: int, h: int, win_col: int, acc_col: int, title_str: str, close_btn: int = 1) -> None
+# Описание: Отрисовывает стандартное окно LamaOS с тенью, рельефной рамкой, заголовком и опциональной кнопкой закрытия "X".
+# Параметры:
+#   - x: Координата X окна.
+#   - y: Координата Y окна.
+#   - w: Ширина окна в пикселях.
+#   - h: Высота окна в пикселях.
+#   - win_col: Основной цвет фона окна.
+#   - acc_col: Акцентный цвет заголовка окна.
+#   - title_str: Заголовок окна.
+#   - close_btn: Отрисовывать ли красную кнопку закрытия "X" (1 — да, 0 — нет).
+# Возвращает: None
+# Пример:
+#   draw_Window(10, 10, 300, 180, color.LIGHT_GRAY, color.BLUE, "App", 1)
+
+from api.gfx_primitives import *

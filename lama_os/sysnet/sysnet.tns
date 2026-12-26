@@ -1,0 +1,1642 @@
+# ==============================================================================
+# LamaOS v5.0 - Resident Network Stack Server (SYSNET.BIN @ 0x2800:0x0000)
+# Software Interrupt Vector: INT 0x82 (fits comfortably inside 32 KB @ 0x2800)
+# Layers: NE2000 (0x300) | ARP (8-slot) | IPv4 (RFC 1071) | ICMP | UDP | DNS
+#         TCP Client (4-slot 3-way handshake + RX reassembly) | HTTP/1.0 + VFS
+#         Dual-Path Loopback (127.0.0.1:80 A:\DOC\ Responder) + Live Wire SLIRP
+# ==============================================================================
+
+import cpu
+import mem
+import irq
+from drivers.drv_net import net_drv_init, net_drv_status, ne2k_get_mac, ne2k_send_frame, ne2k_poll_frame
+
+KDATA_SEG = 0x0800
+KCB_TICKS_LO = 0x0004
+KCB_NIC_STATUS = 0x0016
+KCB_SYSNET_READY = 0x0020
+
+# INT 0x80 Kernel / VFS Syscall Numbers
+SYS_FS_EXISTS = 10
+SYS_FS_READ = 12
+SYS_FS_WRITE = 13
+SYS_FS_DELETE = 14
+SYS_VFS_OPEN = 35
+SYS_VFS_READ = 36
+SYS_VFS_WRITE = 37
+SYS_VFS_SEEK = 38
+SYS_VFS_CLOSE = 39
+
+# net_cfg (64-byte state block) offsets
+CFG_LOCAL_IP = 0
+CFG_NETMASK = 4
+CFG_GW_IP = 8
+CFG_DNS_IP = 12
+CFG_LOCAL_MAC = 16
+ST_TX_PKTS = 24
+ST_RX_PKTS = 26
+ST_TX_BYTES = 28
+ST_RX_BYTES = 30
+ST_ICMP_SENT = 32
+ST_ICMP_RECV = 34
+ST_IP_ID = 36
+ST_EPHEM_PORT = 38
+ST_DNS_ID = 40
+ST_ICMP_OK = 42
+ST_ICMP_SEQ = 44
+ST_DNS_OK = 46
+ST_DNS_PORT = 48
+ST_DNS_ANS_IP = 50
+ST_WAITING_DNS = 54
+
+ARP_SLOTS = 8
+ARP_ENTRY_SIZE = 16
+
+TCP_SLOTS = 4
+TCP_ENTRY_SIZE = 48
+TCP_RX_CAP = 640
+
+TCP_FIN = 0x01
+TCP_SYN = 0x02
+TCP_RST = 0x04
+TCP_PSH = 0x08
+TCP_ACK = 0x10
+
+# Compact Resident Buffers in SYSNET_SEG (0x2800, ~5.2 KB total BSS)
+net_cfg = mem.buffer(64)
+arp_table = mem.buffer(128)
+tcp_table = mem.buffer(192)
+tcp_rx_bufs = mem.buffer(2560)
+tx_frame = mem.buffer(576)
+rx_frame = mem.buffer(608)
+work_buf = mem.buffer(384)
+io_chunk = mem.buffer(264)
+url_buf = mem.buffer(144)
+host_buf = mem.buffer(72)
+path_buf = mem.buffer(72)
+fs_path_buf = mem.buffer(72)
+out_path_buf = mem.buffer(72)
+status_line_buf = mem.buffer(24)
+ip4_tmp = mem.buffer(8)
+mac6_tmp = mem.buffer(8)
+
+# ==============================================================================
+# Near-DS Scalar/Block/String Helpers (Zero 4 KB str_buffer Overhead)
+# ==============================================================================
+
+def _r8(off):
+    return mem.read8(cpu.ds(), off)
+
+def _w8(off, val):
+    mem.write8(cpu.ds(), off, val)
+
+def _r16(off):
+    return mem.read16(cpu.ds(), off)
+
+def _w16(off, val):
+    mem.write16(cpu.ds(), off, val)
+
+def _copy_ds(dst_off, src_off, count):
+    mem.copy(cpu.ds(), dst_off, cpu.ds(), src_off, count)
+
+def _fill_ds(dst_off, val, count):
+    mem.fill(cpu.ds(), dst_off, val, count)
+
+def _copy_str_ds(dst_off, src_off, max_len):
+    i = 0
+    while i < max_len:
+        ch = _r8(src_off + i)
+        if ch == 0:
+            break
+        _w8(dst_off + i, ch)
+        i = i + 1
+    _w8(dst_off + i, 0)
+    return i
+
+def _arp_base(idx):
+    return arp_table + cpu.shl(idx, 4)
+
+def _tcp_base(sock):
+    return tcp_table + cpu.shl(sock, 5) + cpu.shl(sock, 4)
+
+def _tcp_rbuf(sock):
+    return tcp_rx_bufs + cpu.shl(sock, 9) + cpu.shl(sock, 7)
+
+def _get_ticks():
+    t = mem.read16(KDATA_SEG, KCB_TICKS_LO)
+    if t == 0:
+        t = mem.read16(0x0000, 0x046C)
+    return t
+
+def _pit_latch_count():
+    fl = cpu.irq_save()
+    cpu.outb(0x43, 0x00)
+    lo = cpu.inb(0x40)
+    hi = cpu.inb(0x40)
+    cpu.irq_restore(fl)
+    return lo + cpu.shl(hi, 8)
+
+def _write_be16(off, val):
+    _w8(off, cpu.shr(val, 8) & 0xFF)
+    _w8(off + 1, val & 0xFF)
+
+def _read_be16(off):
+    return cpu.shl(_r8(off), 8) + _r8(off + 1)
+
+def _write_be32(off, hi, lo):
+    _write_be16(off, hi)
+    _write_be16(off + 2, lo)
+
+def _u32_add16_lo(lo, delta):
+    return (lo + delta) & 0xFFFF
+
+def _u32_add16_hi(hi, lo, delta):
+    nlo = (lo + delta) & 0xFFFF
+    if cpu.ult(nlo, lo):
+        return (hi + 1) & 0xFFFF
+    return hi
+
+def _ones_add16(acc, word16):
+    w = word16 & 0xFFFF
+    nxt = (acc + w) & 0xFFFF
+    if cpu.ult(nxt, acc):
+        nxt = (nxt + 1) & 0xFFFF
+    return nxt
+
+def _ones_sum_bytes(acc, off, length):
+    s = acc
+    i = 0
+    while i + 1 < length:
+        w = cpu.shl(_r8(off + i), 8) + _r8(off + i + 1)
+        s = _ones_add16(s, w)
+        i = i + 2
+    if i < length:
+        s = _ones_add16(s, cpu.shl(_r8(off + i), 8))
+    return s
+
+def _inet_checksum(off, length):
+    return (_ones_sum_bytes(0, off, length) ^ 0xFFFF) & 0xFFFF
+
+def _inet_l4_checksum(src_ip_off, dst_ip_off, proto, l4_off, l4_len):
+    s = 0
+    s = _ones_add16(s, _read_be16(src_ip_off))
+    s = _ones_add16(s, _read_be16(src_ip_off + 2))
+    s = _ones_add16(s, _read_be16(dst_ip_off))
+    s = _ones_add16(s, _read_be16(dst_ip_off + 2))
+    s = _ones_add16(s, proto & 0xFF)
+    s = _ones_add16(s, l4_len & 0xFFFF)
+    s = _ones_sum_bytes(s, l4_off, l4_len)
+    return (s ^ 0xFFFF) & 0xFFFF
+
+def _to_lower(ch):
+    if ch >= 65 and ch <= 90:
+        return ch + 32
+    return ch
+
+def _to_upper(ch):
+    if ch >= 97 and ch <= 122:
+        return ch - 32
+    return ch
+
+def _str_ieq_ds(off_a, off_b):
+    i = 0
+    while i < 68:
+        ca = _to_lower(_r8(off_a + i))
+        cb = _to_lower(_r8(off_b + i))
+        if ca != cb:
+            return 0
+        if ca == 0:
+            return 1
+        i = i + 1
+    return 1
+
+def _trim_copy_far(dst_off, src_seg, src_off, max_len):
+    i = 0
+    while i < max_len:
+        ch = mem.read8(src_seg, src_off + i)
+        if ch != 32 and ch != 9:
+            break
+        i = i + 1
+    out_i = 0
+    while out_i < max_len:
+        ch = mem.read8(src_seg, src_off + i)
+        if ch == 0 or ch == 13 or ch == 10 or ch == 32 or ch == 9:
+            break
+        _w8(dst_off + out_i, ch)
+        out_i = out_i + 1
+        i = i + 1
+    _w8(dst_off + out_i, 0)
+    return out_i
+
+def _ip4_eq(off_a, off_b):
+    if _r16(off_a) != _r16(off_b):
+        return 0
+    if _r16(off_a + 2) != _r16(off_b + 2):
+        return 0
+    return 1
+
+def _is_loopback_ip(ip_off):
+    if _r8(ip_off) == 127:
+        return 1
+    return _ip4_eq(ip_off, net_cfg + CFG_LOCAL_IP)
+
+def _parse_ip_ds(str_off, out_ip_off):
+    octet = 0
+    digits = 0
+    dots = 0
+    i = 0
+    while i < 32:
+        ch = _r8(str_off + i)
+        if ch == 0 or ch == 32 or ch == 9 or ch == 13 or ch == 10 or ch == 47 or ch == 58:
+            break
+        if ch == 46:
+            if digits == 0 or dots >= 3 or octet > 255:
+                return 0
+            _w8(out_ip_off + dots, octet)
+            dots = dots + 1
+            octet = 0
+            digits = 0
+        elif ch >= 48 and ch <= 57:
+            octet = octet * 10 + (ch - 48)
+            digits = digits + 1
+            if octet > 255 or digits > 3:
+                return 0
+        else:
+            return 0
+        i = i + 1
+    if dots != 3 or digits == 0 or octet > 255:
+        return 0
+    _w8(out_ip_off + 3, octet)
+    return 1
+
+def _write_u8_dec(dst_seg, dst_off, val):
+    v = val & 0xFF
+    if v >= 100:
+        d2 = cpu.udiv(v, 100)
+        rem = cpu.umod(v, 100)
+        mem.write8(dst_seg, dst_off, 48 + d2)
+        mem.write8(dst_seg, dst_off + 1, 48 + cpu.udiv(rem, 10))
+        mem.write8(dst_seg, dst_off + 2, 48 + cpu.umod(rem, 10))
+        return 3
+    if v >= 10:
+        mem.write8(dst_seg, dst_off, 48 + cpu.udiv(v, 10))
+        mem.write8(dst_seg, dst_off + 1, 48 + cpu.umod(v, 10))
+        return 2
+    mem.write8(dst_seg, dst_off, 48 + v)
+    return 1
+
+def _format_ip_far(ip_off, dst_seg, dst_off):
+    pos = 0
+    idx = 0
+    while idx < 4:
+        pos = pos + _write_u8_dec(dst_seg, dst_off + pos, _r8(ip_off + idx))
+        if idx < 3:
+            mem.write8(dst_seg, dst_off + pos, 46)
+            pos = pos + 1
+        idx = idx + 1
+    mem.write8(dst_seg, dst_off + pos, 0)
+    return pos
+
+def _hex_nib(n):
+    v = n & 0x0F
+    if v < 10:
+        return 48 + v
+    return 55 + v
+
+def _format_mac_far(mac_off, dst_seg, dst_off):
+    pos = 0
+    idx = 0
+    while idx < 6:
+        b = _r8(mac_off + idx)
+        mem.write8(dst_seg, dst_off + pos, _hex_nib(cpu.shr(b, 4)))
+        mem.write8(dst_seg, dst_off + pos + 1, _hex_nib(b))
+        pos = pos + 2
+        if idx < 5:
+            mem.write8(dst_seg, dst_off + pos, 58)
+            pos = pos + 1
+        idx = idx + 1
+    mem.write8(dst_seg, dst_off + pos, 0)
+    return pos
+
+def _inc_stat(stat_off, delta):
+    _w16(net_cfg + stat_off, (_r16(net_cfg + stat_off) + delta) & 0xFFFF)
+
+def _next_ip_id():
+    nxt = (_r16(net_cfg + ST_IP_ID) + 1) & 0xFFFF
+    _w16(net_cfg + ST_IP_ID, nxt)
+    return nxt
+
+def _next_ephem_port():
+    p = _r16(net_cfg + ST_EPHEM_PORT) + 1
+    if cpu.ult(p, 49152) or cpu.ugt(p, 65000):
+        p = 49152
+    _w16(net_cfg + ST_EPHEM_PORT, p)
+    return p
+
+# ==============================================================================
+# Ethernet TX & IPv4 Header Builders
+# ==============================================================================
+
+def _send_tx_frame(frame_len):
+    sent = ne2k_send_frame(cpu.ds(), tx_frame, frame_len)
+    if sent > 0:
+        _inc_stat(ST_TX_PKTS, 1)
+        _inc_stat(ST_TX_BYTES, frame_len)
+    return sent
+
+def _build_eth_ipv4_hdr(dst_mac_off, dst_ip_off, proto, payload_len):
+    _copy_ds(tx_frame, dst_mac_off, 6)
+    _copy_ds(tx_frame + 6, net_cfg + CFG_LOCAL_MAC, 6)
+    _write_be16(tx_frame + 12, 0x0800)
+
+    ip_off = tx_frame + 14
+    _w8(ip_off, 0x45)
+    _w8(ip_off + 1, 0x00)
+    _write_be16(ip_off + 2, 20 + payload_len)
+    _write_be16(ip_off + 4, _next_ip_id())
+    _write_be16(ip_off + 6, 0x4000)
+    _w8(ip_off + 8, 64)
+    _w8(ip_off + 9, proto & 0xFF)
+    _write_be16(ip_off + 10, 0x0000)
+    _copy_ds(ip_off + 12, net_cfg + CFG_LOCAL_IP, 4)
+    _copy_ds(ip_off + 16, dst_ip_off, 4)
+    _write_be16(ip_off + 10, _inet_checksum(ip_off, 20))
+    return 34
+
+# ==============================================================================
+# ARP Cache (8 Entries) & Request / Reply Engine
+# ==============================================================================
+
+def _arp_count_valid():
+    cnt = 0
+    i = 0
+    while i < ARP_SLOTS:
+        if _r16(_arp_base(i)) != 0:
+            cnt = cnt + 1
+        i = i + 1
+    return cnt
+
+def _arp_lookup(ip_off, out_mac_off):
+    i = 0
+    while i < ARP_SLOTS:
+        base = _arp_base(i)
+        if _r16(base) != 0 and _ip4_eq(base + 2, ip_off) == 1:
+            if out_mac_off != 0:
+                _copy_ds(out_mac_off, base + 6, 6)
+            return 1
+        i = i + 1
+    return 0
+
+def _arp_write_slot(slot, ip_off, mac_off, flags):
+    base = _arp_base(slot)
+    _w16(base, 1)
+    _copy_ds(base + 2, ip_off, 4)
+    _copy_ds(base + 6, mac_off, 6)
+    _w16(base + 12, _get_ticks())
+    _w16(base + 14, flags)
+    return slot
+
+def _arp_upsert(ip_off, mac_off, flags):
+    i = 0
+    while i < ARP_SLOTS:
+        base = _arp_base(i)
+        if _r16(base) != 0 and _ip4_eq(base + 2, ip_off) == 1:
+            return _arp_write_slot(i, ip_off, mac_off, flags)
+        i = i + 1
+    i = 0
+    while i < ARP_SLOTS:
+        if _r16(_arp_base(i)) == 0:
+            return _arp_write_slot(i, ip_off, mac_off, flags)
+        i = i + 1
+    return _arp_write_slot(7, ip_off, mac_off, flags)
+
+def _arp_send_packet(oper, dst_eth_mac_off, target_mac_off, target_ip_off):
+    if dst_eth_mac_off == 0:
+        _fill_ds(tx_frame, 0xFF, 6)
+    else:
+        _copy_ds(tx_frame, dst_eth_mac_off, 6)
+    _copy_ds(tx_frame + 6, net_cfg + CFG_LOCAL_MAC, 6)
+    _write_be16(tx_frame + 12, 0x0806)
+    _write_be16(tx_frame + 14, 0x0001)
+    _write_be16(tx_frame + 16, 0x0800)
+    _w8(tx_frame + 18, 6)
+    _w8(tx_frame + 19, 4)
+    _write_be16(tx_frame + 20, oper)
+    _copy_ds(tx_frame + 22, net_cfg + CFG_LOCAL_MAC, 6)
+    _copy_ds(tx_frame + 28, net_cfg + CFG_LOCAL_IP, 4)
+    if target_mac_off == 0:
+        _fill_ds(tx_frame + 32, 0x00, 6)
+    else:
+        _copy_ds(tx_frame + 32, target_mac_off, 6)
+    _copy_ds(tx_frame + 38, target_ip_off, 4)
+    return _send_tx_frame(42)
+
+def _same_subnet(ip_off):
+    i = 0
+    while i < 4:
+        m = _r8(net_cfg + CFG_NETMASK + i)
+        if (_r8(net_cfg + CFG_LOCAL_IP + i) & m) != (_r8(ip_off + i) & m):
+            return 0
+        i = i + 1
+    return 1
+
+# ==============================================================================
+# TCP Client Socket Helpers & Segment TX/RX State Machine
+# ==============================================================================
+
+def _tcp_count_active():
+    cnt = 0
+    i = 0
+    while i < TCP_SLOTS:
+        if _r16(_tcp_base(i)) != 0:
+            cnt = cnt + 1
+        i = i + 1
+    return cnt
+
+def _tcp_compact_rx(sock):
+    base = _tcp_base(sock)
+    rlen = _r16(base + 28)
+    rpos = _r16(base + 30)
+    if rpos == 0:
+        return rlen
+    if rpos >= rlen:
+        _w16(base + 28, 0)
+        _w16(base + 30, 0)
+        return 0
+    rem = rlen - rpos
+    rbuf = _tcp_rbuf(sock)
+    _copy_ds(rbuf, rbuf + rpos, rem)
+    _w16(base + 28, rem)
+    _w16(base + 30, 0)
+    return rem
+
+def _tcp_send_segment(sock, flags, seq_hi, seq_lo, payload_seg, payload_off, payload_len):
+    base = _tcp_base(sock)
+    ack_hi = _r16(base + 24)
+    ack_lo = _r16(base + 26)
+    wnd = TCP_RX_CAP - _tcp_compact_rx(sock)
+
+    hdr_len = 20
+    if (flags & TCP_SYN) != 0:
+        hdr_len = 24
+        ack_hi = 0
+        ack_lo = 0
+
+    tot_tcp_len = hdr_len + payload_len
+    _build_eth_ipv4_hdr(base + 10, base + 6, 6, tot_tcp_len)
+
+    tcp_off = tx_frame + 34
+    _write_be16(tcp_off, _r16(base + 2))
+    _write_be16(tcp_off + 2, _r16(base + 4))
+    _write_be32(tcp_off + 4, seq_hi, seq_lo)
+    _write_be32(tcp_off + 8, ack_hi, ack_lo)
+    _w8(tcp_off + 12, cpu.shl(cpu.udiv(hdr_len, 4), 4))
+    _w8(tcp_off + 13, flags & 0xFF)
+    _write_be16(tcp_off + 14, wnd)
+    _write_be16(tcp_off + 16, 0x0000)
+    _write_be16(tcp_off + 18, 0x0000)
+
+    if (flags & TCP_SYN) != 0:
+        # Advertise MSS = 512 bytes (0x02, 0x04, 0x02, 0x00) -> fits cleanly in 640 B RX slot
+        _w8(tcp_off + 20, 0x02)
+        _w8(tcp_off + 21, 0x04)
+        _w8(tcp_off + 22, 0x02)
+        _w8(tcp_off + 23, 0x00)
+
+    if payload_len > 0:
+        mem.copy(cpu.ds(), tcp_off + hdr_len, payload_seg, payload_off, payload_len)
+
+    _write_be16(tcp_off + 16, _inet_l4_checksum(net_cfg + CFG_LOCAL_IP, base + 6, 6, tcp_off, tot_tcp_len))
+
+    sent = _send_tx_frame(34 + tot_tcp_len)
+    if sent > 0:
+        _w16(base + 32, (_r16(base + 32) + 1) & 0xFFFF)
+    return sent
+
+def _tcp_handle_rx(src_ip_off, tcp_off, tcp_len):
+    if tcp_len < 20:
+        return 0
+    sport = _read_be16(tcp_off)
+    dport = _read_be16(tcp_off + 2)
+    seq_hi = _read_be16(tcp_off + 4)
+    seq_lo = _read_be16(tcp_off + 6)
+    ack_hi = _read_be16(tcp_off + 8)
+    ack_lo = _read_be16(tcp_off + 10)
+    doff = cpu.shr(_r8(tcp_off + 12), 4) * 4
+    flags = _r8(tcp_off + 13)
+    if doff < 20 or doff > tcp_len:
+        return 0
+    plen = tcp_len - doff
+
+    sock = 0
+    while sock < TCP_SLOTS:
+        base = _tcp_base(sock)
+        st = _r16(base)
+        if st >= 1 and st <= 3 and _r16(base + 2) == dport and _r16(base + 4) == sport and _ip4_eq(base + 6, src_ip_off) == 1:
+            _w16(base + 34, (_r16(base + 34) + 1) & 0xFFFF)
+
+            if (flags & TCP_RST) != 0:
+                _w16(base + 38, 1)
+                if st == 1:
+                    _w16(base, 0)
+                else:
+                    _w16(base, 3)
+                return 1
+
+            snxt_hi = _r16(base + 16)
+            snxt_lo = _r16(base + 18)
+
+            if st == 1:
+                if (flags & 0x12) == 0x12 and ack_hi == snxt_hi and ack_lo == snxt_lo:
+                    _w16(base + 20, ack_hi)
+                    _w16(base + 22, ack_lo)
+                    _w16(base + 24, _u32_add16_hi(seq_hi, seq_lo, 1))
+                    _w16(base + 26, _u32_add16_lo(seq_lo, 1))
+                    _w16(base, 2)
+                    _w16(base + 36, 1)
+                    _tcp_send_segment(sock, TCP_ACK, snxt_hi, snxt_lo, cpu.ds(), 0, 0)
+                return 1
+
+            if (flags & TCP_ACK) != 0 and ack_hi == snxt_hi and ack_lo == snxt_lo:
+                _w16(base + 20, ack_hi)
+                _w16(base + 22, ack_lo)
+                _w16(base + 36, 1)
+
+            rnxt_hi = _r16(base + 24)
+            rnxt_lo = _r16(base + 26)
+
+            if seq_hi == rnxt_hi and seq_lo == rnxt_lo:
+                used = _tcp_compact_rx(sock)
+                avail = TCP_RX_CAP - used
+                full_fit = 1
+                if plen > 0:
+                    copied = plen
+                    if copied > avail:
+                        copied = avail
+                        full_fit = 0
+                    if copied > 0:
+                        _copy_ds(_tcp_rbuf(sock) + used, tcp_off + doff, copied)
+                        _w16(base + 28, used + copied)
+                        rnxt_hi = _u32_add16_hi(rnxt_hi, rnxt_lo, copied)
+                        rnxt_lo = _u32_add16_lo(rnxt_lo, copied)
+                        _w16(base + 24, rnxt_hi)
+                        _w16(base + 26, rnxt_lo)
+
+                if (flags & TCP_FIN) != 0 and full_fit == 1:
+                    _w16(base + 24, _u32_add16_hi(rnxt_hi, rnxt_lo, 1))
+                    _w16(base + 26, _u32_add16_lo(rnxt_lo, 1))
+                    _w16(base + 38, 1)
+                    _w16(base, 3)
+
+                if plen > 0 or (flags & TCP_FIN) != 0:
+                    _tcp_send_segment(sock, TCP_ACK, snxt_hi, snxt_lo, cpu.ds(), 0, 0)
+            elif plen > 0 or (flags & TCP_FIN) != 0:
+                _tcp_send_segment(sock, TCP_ACK, snxt_hi, snxt_lo, cpu.ds(), 0, 0)
+            return 1
+        sock = sock + 1
+    return 0
+
+# ==============================================================================
+# DNS Answer Parser & Unified NE2000 RX Packet Demultiplexer
+# ==============================================================================
+
+def _dns_skip_name(off, end_off):
+    cur = off
+    guard = 0
+    while cur < end_off and guard < 64:
+        b = _r8(cur)
+        if b == 0:
+            return cur + 1
+        if (b & 0xC0) == 0xC0:
+            return cur + 2
+        cur = cur + 1 + b
+        guard = guard + 1
+    return end_off + 1
+
+def _dns_handle_udp(dns_off, dns_len):
+    if dns_len < 12:
+        return 0
+    if _read_be16(dns_off) != _r16(net_cfg + ST_DNS_ID):
+        return 0
+    qdcount = _read_be16(dns_off + 4)
+    ancount = _read_be16(dns_off + 6)
+    if ancount == 0:
+        return 0
+
+    end_off = dns_off + dns_len
+    pos = dns_off + 12
+    q = 0
+    while q < qdcount and pos < end_off:
+        pos = _dns_skip_name(pos, end_off) + 4
+        q = q + 1
+
+    a = 0
+    while a < ancount and pos + 10 <= end_off:
+        pos = _dns_skip_name(pos, end_off)
+        if pos + 10 > end_off:
+            break
+        rtype = _read_be16(pos)
+        rclass = _read_be16(pos + 2)
+        rdlen = _read_be16(pos + 8)
+        pos = pos + 10
+        if pos + rdlen > end_off:
+            break
+        if rtype == 1 and rclass == 1 and rdlen == 4:
+            _copy_ds(net_cfg + ST_DNS_ANS_IP, pos, 4)
+            _w16(net_cfg + ST_DNS_OK, 1)
+            return 1
+        pos = pos + rdlen
+        a = a + 1
+    return 0
+
+def _icmp_reply_incoming(src_mac_off, src_ip_off, icmp_off, icmp_len):
+    if icmp_len < 8 or icmp_len > 512:
+        return 0
+    _build_eth_ipv4_hdr(src_mac_off, src_ip_off, 1, icmp_len)
+    _copy_ds(tx_frame + 34, icmp_off, icmp_len)
+    _w8(tx_frame + 34, 0)
+    _w8(tx_frame + 35, 0)
+    _write_be16(tx_frame + 36, 0)
+    _write_be16(tx_frame + 36, _inet_checksum(tx_frame + 34, icmp_len))
+    return _send_tx_frame(34 + icmp_len)
+
+def _net_poll_once():
+    if net_drv_status() == 0:
+        return 0
+    flen = ne2k_poll_frame(cpu.ds(), rx_frame, 600)
+    if flen < 14:
+        return 0
+
+    _inc_stat(ST_RX_PKTS, 1)
+    _inc_stat(ST_RX_BYTES, flen)
+
+    etype = _read_be16(rx_frame + 12)
+    if etype == 0x0806 and flen >= 42:
+        if _read_be16(rx_frame + 14) == 1 and _read_be16(rx_frame + 16) == 0x0800:
+            _arp_upsert(rx_frame + 28, rx_frame + 22, 1)
+            if _read_be16(rx_frame + 20) == 1 and _ip4_eq(rx_frame + 38, net_cfg + CFG_LOCAL_IP) == 1:
+                _arp_send_packet(2, rx_frame + 22, rx_frame + 22, rx_frame + 28)
+        return 1
+
+    if etype == 0x0800 and flen >= 34:
+        ver_ihl = _r8(rx_frame + 14)
+        if cpu.shr(ver_ihl, 4) != 4:
+            return 1
+        ihl = (ver_ihl & 0x0F) * 4
+        if ihl < 20 or 14 + ihl > flen:
+            return 1
+        tot_len = _read_be16(rx_frame + 16)
+        if tot_len < ihl:
+            return 1
+        if 14 + tot_len > flen:
+            tot_len = flen - 14
+
+        src_ip_off = rx_frame + 26
+        dst_ip_off = rx_frame + 30
+        if _same_subnet(src_ip_off) == 1:
+            _arp_upsert(src_ip_off, rx_frame + 6, 1)
+
+        if _ip4_eq(dst_ip_off, net_cfg + CFG_LOCAL_IP) == 0 and _r8(dst_ip_off + 3) != 255:
+            return 1
+
+        proto = _r8(rx_frame + 23)
+        l4_off = rx_frame + 14 + ihl
+        l4_len = tot_len - ihl
+
+        if proto == 1 and l4_len >= 8:
+            itype = _r8(l4_off)
+            if itype == 0:
+                _w16(net_cfg + ST_ICMP_SEQ, _read_be16(l4_off + 6))
+                _w16(net_cfg + ST_ICMP_OK, 1)
+                _inc_stat(ST_ICMP_RECV, 1)
+            elif itype == 8:
+                _icmp_reply_incoming(rx_frame + 6, src_ip_off, l4_off, l4_len)
+        elif proto == 17 and l4_len >= 8:
+            ulen = _read_be16(l4_off + 4)
+            if _r16(net_cfg + ST_WAITING_DNS) == 1 and _read_be16(l4_off + 2) == _r16(net_cfg + ST_DNS_PORT):
+                if ulen >= 12 and ulen <= l4_len:
+                    _dns_handle_udp(l4_off + 8, ulen - 8)
+        elif proto == 6 and l4_len >= 20:
+            _tcp_handle_rx(src_ip_off, l4_off, l4_len)
+    return 1
+
+def _arp_resolve_nexthop(dst_ip_off, out_mac_off, timeout_ticks):
+    if net_drv_status() == 0:
+        return 0
+    nh_off = net_cfg + CFG_GW_IP
+    if _same_subnet(dst_ip_off) == 1:
+        nh_off = dst_ip_off
+    if _r8(nh_off + 3) == 255:
+        _fill_ds(out_mac_off, 0xFF, 6)
+        return 1
+    if _arp_lookup(nh_off, out_mac_off) == 1:
+        return 1
+
+    _arp_send_packet(1, 0, 0, nh_off)
+    t0 = _get_ticks()
+    resent = 0
+    iters = 0
+    half_t = cpu.shr(timeout_ticks, 1)
+    if half_t == 0:
+        half_t = 1
+    while iters < 50000:
+        _net_poll_once()
+        if _arp_lookup(nh_off, out_mac_off) == 1:
+            return 1
+        dt = (_get_ticks() - t0) & 0xFFFF
+        if dt >= half_t and resent == 0:
+            _arp_send_packet(1, 0, 0, nh_off)
+            resent = 1
+        if dt >= timeout_ticks:
+            break
+        cpu.io_wait()
+        iters = iters + 1
+    return 0
+
+# ==============================================================================
+# HOSTS.CFG Parser + UDP DNS Resolver (10.0.2.3:53)
+# ==============================================================================
+
+def _lookup_hosts_cfg(hostname_off, out_ip_off):
+    _w8(work_buf, 0)
+    n = irq.syscall(SYS_FS_READ, mem.addr("/ETC/HOSTS.CFG"), work_buf, 376)
+    if n == 0 or n == 0xFFFF:
+        n = irq.syscall(SYS_FS_READ, mem.addr("A:\\ETC\\HOSTS.CFG"), work_buf, 376)
+    if n == 0 or n == 0xFFFF:
+        n = irq.syscall(SYS_FS_READ, mem.addr("HOSTS.CFG"), work_buf, 376)
+    if n == 0 or n == 0xFFFF:
+        return 0
+    if n > 376:
+        n = 376
+    _w8(work_buf + n, 0)
+
+    ip_tok = io_chunk
+    alias_tok = io_chunk + 32
+    idx = 0
+    while idx < n:
+        while idx < n:
+            c = _r8(work_buf + idx)
+            if c != 32 and c != 9 and c != 13 and c != 10:
+                break
+            idx = idx + 1
+        if idx >= n:
+            break
+        if _r8(work_buf + idx) == 35:
+            while idx < n and _r8(work_buf + idx) != 10:
+                idx = idx + 1
+        else:
+            ti = 0
+            while idx < n and ti < 20:
+                c = _r8(work_buf + idx)
+                if c == 32 or c == 9 or c == 13 or c == 10 or c == 0:
+                    break
+                _w8(ip_tok + ti, c)
+                ti = ti + 1
+                idx = idx + 1
+            _w8(ip_tok + ti, 0)
+            ip_valid = _parse_ip_ds(ip_tok, out_ip_off)
+
+            while idx < n:
+                c = _r8(work_buf + idx)
+                if c == 13 or c == 10 or c == 0 or c == 35:
+                    while idx < n and _r8(work_buf + idx) != 10:
+                        idx = idx + 1
+                    break
+                if c == 32 or c == 9:
+                    idx = idx + 1
+                else:
+                    ai = 0
+                    while idx < n and ai < 60:
+                        c2 = _r8(work_buf + idx)
+                        if c2 == 32 or c2 == 9 or c2 == 13 or c2 == 10 or c2 == 0 or c2 == 35:
+                            break
+                        _w8(alias_tok + ai, c2)
+                        ai = ai + 1
+                        idx = idx + 1
+                    _w8(alias_tok + ai, 0)
+                    if ip_valid == 1 and _str_ieq_ds(hostname_off, alias_tok) == 1:
+                        return 1
+    return 0
+
+def _dns_query_wire(hostname_off, out_ip_off):
+    if net_drv_status() == 0:
+        return 0
+    if _arp_resolve_nexthop(net_cfg + CFG_DNS_IP, mac6_tmp, 36) == 0:
+        return 0
+
+    dns_id = (_r16(net_cfg + ST_DNS_ID) + 1) & 0xFFFF
+    if dns_id == 0:
+        dns_id = 1
+    _w16(net_cfg + ST_DNS_ID, dns_id)
+    sport = _next_ephem_port()
+    _w16(net_cfg + ST_DNS_PORT, sport)
+    _w16(net_cfg + ST_DNS_OK, 0)
+    _w16(net_cfg + ST_WAITING_DNS, 1)
+
+    attempt = 0
+    while attempt < 2:
+        udp_off = tx_frame + 34
+        dns_off = udp_off + 8
+        _write_be16(dns_off, dns_id)
+        _write_be16(dns_off + 2, 0x0100)
+        _write_be16(dns_off + 4, 1)
+        _write_be16(dns_off + 6, 0)
+        _write_be16(dns_off + 8, 0)
+        _write_be16(dns_off + 10, 0)
+
+        qpos = dns_off + 12
+        len_pos = qpos
+        qpos = qpos + 1
+        lbl_len = 0
+        si = 0
+        while si < 64:
+            ch = _r8(hostname_off + si)
+            if ch == 0 or ch == 32 or ch == 47 or ch == 58:
+                break
+            if ch == 46:
+                _w8(len_pos, lbl_len)
+                len_pos = qpos
+                qpos = qpos + 1
+                lbl_len = 0
+            else:
+                _w8(qpos, ch)
+                qpos = qpos + 1
+                lbl_len = lbl_len + 1
+            si = si + 1
+        _w8(len_pos, lbl_len)
+        _w8(qpos, 0)
+        qpos = qpos + 1
+        _write_be16(qpos, 1)
+        _write_be16(qpos + 2, 1)
+        qpos = qpos + 4
+
+        udp_len = 8 + (qpos - dns_off)
+        _build_eth_ipv4_hdr(mac6_tmp, net_cfg + CFG_DNS_IP, 17, udp_len)
+        _write_be16(udp_off, sport)
+        _write_be16(udp_off + 2, 53)
+        _write_be16(udp_off + 4, udp_len)
+        _write_be16(udp_off + 6, 0x0000)
+        uchk = _inet_l4_checksum(net_cfg + CFG_LOCAL_IP, net_cfg + CFG_DNS_IP, 17, udp_off, udp_len)
+        if uchk == 0:
+            uchk = 0xFFFF
+        _write_be16(udp_off + 6, uchk)
+        _send_tx_frame(34 + udp_len)
+
+        t0 = _get_ticks()
+        iters = 0
+        while iters < 40000:
+            _net_poll_once()
+            if _r16(net_cfg + ST_DNS_OK) == 1:
+                _w16(net_cfg + ST_WAITING_DNS, 0)
+                _copy_ds(out_ip_off, net_cfg + ST_DNS_ANS_IP, 4)
+                return 1
+            if ((_get_ticks() - t0) & 0xFFFF) >= 27:
+                break
+            cpu.io_wait()
+            iters = iters + 1
+        attempt = attempt + 1
+
+    _w16(net_cfg + ST_WAITING_DNS, 0)
+    return 0
+
+def _resolve_host_ip4(hostname_off, out_ip_off):
+    if _r8(hostname_off) == 0:
+        return 0
+    if _parse_ip_ds(hostname_off, out_ip_off) == 1:
+        return 1
+    if _lookup_hosts_cfg(hostname_off, out_ip_off) == 1:
+        return 1
+    if _str_ieq_ds(hostname_off, mem.addr("localhost")) == 1 or _str_ieq_ds(hostname_off, mem.addr("lama.local")) == 1 or _str_ieq_ds(hostname_off, mem.addr("lamaos.local")) == 1:
+        _w8(out_ip_off, 127)
+        _w8(out_ip_off + 1, 0)
+        _w8(out_ip_off + 2, 0)
+        _w8(out_ip_off + 3, 1)
+        return 1
+    if _str_ieq_ds(hostname_off, mem.addr("gateway")) == 1 or _str_ieq_ds(hostname_off, mem.addr("host.local")) == 1 or _str_ieq_ds(hostname_off, mem.addr("repo.local")) == 1:
+        _copy_ds(out_ip_off, net_cfg + CFG_GW_IP, 4)
+        return 1
+    if _str_ieq_ds(hostname_off, mem.addr("dns.local")) == 1:
+        _copy_ds(out_ip_off, net_cfg + CFG_DNS_IP, 4)
+        return 1
+    return _dns_query_wire(hostname_off, out_ip_off)
+
+# ==============================================================================
+# ICMP Echo (Ping) — Dual Path (Loopback + Live NE2000 Wire)
+# ==============================================================================
+
+def _ping_ip4(dst_ip_off, seq):
+    _inc_stat(ST_ICMP_SENT, 1)
+
+    if _is_loopback_ip(dst_ip_off) == 1:
+        p0 = _pit_latch_count()
+        _inc_stat(ST_TX_PKTS, 1)
+        _inc_stat(ST_TX_BYTES, 42)
+        _inc_stat(ST_RX_PKTS, 1)
+        _inc_stat(ST_RX_BYTES, 42)
+        _inc_stat(ST_ICMP_RECV, 1)
+        ms = cpu.udiv((p0 - _pit_latch_count()) & 0xFFFF, 1193)
+        if ms > 1:
+            ms = 1
+        return ms
+
+    if net_drv_status() == 0:
+        return 0xFFFF
+    if _arp_resolve_nexthop(dst_ip_off, mac6_tmp, 36) == 0:
+        return 0xFFFF
+
+    icmp_off = tx_frame + 34
+    _w8(icmp_off, 8)
+    _w8(icmp_off + 1, 0)
+    _write_be16(icmp_off + 2, 0x0000)
+    _write_be16(icmp_off + 4, 0x4C4D)
+    _write_be16(icmp_off + 6, seq & 0xFFFF)
+    _copy_str_ds(icmp_off + 8, mem.addr("LamaOS v5.0 ICMP"), 16)
+    _write_be16(icmp_off + 2, _inet_checksum(icmp_off, 24))
+
+    _build_eth_ipv4_hdr(mac6_tmp, dst_ip_off, 1, 24)
+    _w16(net_cfg + ST_ICMP_OK, 0)
+
+    t0 = _get_ticks()
+    p0 = _pit_latch_count()
+    _send_tx_frame(58)
+
+    iters = 0
+    while iters < 60000:
+        _net_poll_once()
+        if _r16(net_cfg + ST_ICMP_OK) == 1 and _r16(net_cfg + ST_ICMP_SEQ) == (seq & 0xFFFF):
+            dt = (_get_ticks() - t0) & 0xFFFF
+            if dt == 0:
+                ms = cpu.udiv((p0 - _pit_latch_count()) & 0xFFFF, 1193)
+                if ms == 0 or ms > 54:
+                    ms = 1
+                return ms
+            return dt * 55
+        if ((_get_ticks() - t0) & 0xFFFF) >= 36:
+            break
+        cpu.io_wait()
+        iters = iters + 1
+    return 0xFFFF
+
+# ==============================================================================
+# Local A:\DOC\ HTTP/1.0 Responder on 127.0.0.1:80 (SYS_FS_READ=12 + VFS Tail)
+# ==============================================================================
+
+def _norm_append_path(dst_off, start_pos, src_off):
+    pos = start_pos
+    i = 0
+    while pos < 66:
+        ch = _r8(src_off + i)
+        if ch == 0 or ch == 63 or ch == 35 or ch == 32 or ch == 13 or ch == 10:
+            break
+        if ch == 47:
+            ch = 92
+        else:
+            ch = _to_upper(ch)
+        _w8(dst_off + pos, ch)
+        pos = pos + 1
+        i = i + 1
+    _w8(dst_off + pos, 0)
+    return pos
+
+def _map_doc_path(req_path_off, out_fs_off):
+    i = 0
+    while _r8(req_path_off + i) == 47 or _r8(req_path_off + i) == 92:
+        i = i + 1
+    rel_off = req_path_off + i
+    if _r8(rel_off) == 0 or _str_ieq_ds(rel_off, mem.addr("index.tml")) == 1 or _str_ieq_ds(rel_off, mem.addr("index.html")) == 1:
+        _copy_str_ds(out_fs_off, mem.addr("A:\\DOC\\WELCOME.TML"), 64)
+        if irq.syscall(SYS_FS_EXISTS, out_fs_off, 0, 0) != 0:
+            return 1
+        _copy_str_ds(out_fs_off, mem.addr("WELCOME.TML"), 64)
+        return irq.syscall(SYS_FS_EXISTS, out_fs_off, 0, 0)
+
+    if _r8(rel_off + 1) == 58:
+        _norm_append_path(out_fs_off, 0, rel_off)
+        return irq.syscall(SYS_FS_EXISTS, out_fs_off, 0, 0)
+
+    starts_doc = 0
+    if _to_upper(_r8(rel_off)) == 68 and _to_upper(_r8(rel_off + 1)) == 79 and _to_upper(_r8(rel_off + 2)) == 67:
+        sep_c = _r8(rel_off + 3)
+        if sep_c == 47 or sep_c == 92:
+            starts_doc = 1
+
+    if starts_doc == 1:
+        pos = _copy_str_ds(out_fs_off, mem.addr("A:\\"), 8)
+        _norm_append_path(out_fs_off, pos, rel_off)
+        return irq.syscall(SYS_FS_EXISTS, out_fs_off, 0, 0)
+
+    pos = _copy_str_ds(out_fs_off, mem.addr("A:\\DOC\\"), 12)
+    _norm_append_path(out_fs_off, pos, rel_off)
+    if irq.syscall(SYS_FS_EXISTS, out_fs_off, 0, 0) != 0:
+        return 1
+
+    pos = _copy_str_ds(out_fs_off, mem.addr("A:\\"), 8)
+    _norm_append_path(out_fs_off, pos, rel_off)
+    if irq.syscall(SYS_FS_EXISTS, out_fs_off, 0, 0) != 0:
+        return 1
+    return 0
+
+def _serve_local_http_to_sock(sock, req_seg, req_off, req_len):
+    base = _tcp_base(sock)
+    rbuf = _tcp_rbuf(sock)
+
+    pi = 0
+    si = 0
+    if req_len >= 4 and mem.read8(req_seg, req_off) == 71 and mem.read8(req_seg, req_off + 1) == 69 and mem.read8(req_seg, req_off + 2) == 84:
+        si = 3
+        while si < req_len and mem.read8(req_seg, req_off + si) == 32:
+            si = si + 1
+    while si < req_len and pi < 66:
+        c = mem.read8(req_seg, req_off + si)
+        if c == 0 or c == 32 or c == 13 or c == 10:
+            break
+        _w8(path_buf + pi, c)
+        pi = pi + 1
+        si = si + 1
+    _w8(path_buf + pi, 0)
+
+    pos = 0
+    eof_flag = 1
+    rfd = 0xFFFF
+    if _map_doc_path(path_buf, fs_path_buf) == 1:
+        pos = _copy_str_ds(rbuf, mem.addr("HTTP/1.0 200 OK\x0D\x0AContent-Type: text/tml\x0D\x0A\x0D\x0A"), 64)
+        max_first = TCP_RX_CAP - pos
+        n = irq.syscall(SYS_FS_READ, fs_path_buf, rbuf + pos, max_first)
+        if n != 0xFFFF:
+            pos = pos + n
+            if n == max_first:
+                rfd = irq.syscall(SYS_VFS_OPEN, fs_path_buf, 0, 0)
+                if rfd < 16:
+                    irq.syscall(SYS_VFS_SEEK, rfd, n, 0)
+                    eof_flag = 0
+    else:
+        pos = _copy_str_ds(rbuf, mem.addr("HTTP/1.0 404 Not Found\x0D\x0AContent-Type: text/tml\x0D\x0A\x0D\x0A<h1>404 Not Found</h1>"), 96)
+
+    _w16(base + 28, pos)
+    _w16(base + 30, 0)
+    _w16(base + 38, eof_flag)
+    _w16(base + 40, rfd)
+    _w16(base + 32, _r16(base + 32) + 1)
+    _w16(base + 34, _r16(base + 34) + 1)
+    _inc_stat(ST_TX_PKTS, 1)
+    _inc_stat(ST_RX_PKTS, 1)
+    _inc_stat(ST_TX_BYTES, req_len)
+    _inc_stat(ST_RX_BYTES, pos)
+    return req_len
+
+# ==============================================================================
+# Public TCP Client Operations (Sockets 0..3)
+# ==============================================================================
+
+def _tcp_alloc_slot():
+    i = 0
+    while i < TCP_SLOTS:
+        if _r16(_tcp_base(i)) == 0:
+            return i
+        i = i + 1
+    return 0xFFFF
+
+def _tcp_connect_ip4(dst_ip_off, port):
+    if port == 0:
+        return 0xFFFF
+    sock = _tcp_alloc_slot()
+    if sock == 0xFFFF:
+        return 0xFFFF
+
+    base = _tcp_base(sock)
+    _fill_ds(base, 0, TCP_ENTRY_SIZE)
+    _w16(base + 40, 0xFFFF)
+    lport = _next_ephem_port()
+    _w16(base + 2, lport)
+    _w16(base + 4, port)
+    _copy_ds(base + 6, dst_ip_off, 4)
+
+    if _is_loopback_ip(dst_ip_off) == 1:
+        if port != 80 and port != 8080:
+            return 0xFFFF
+        _w16(base, 4)
+        _inc_stat(ST_TX_PKTS, 1)
+        _inc_stat(ST_RX_PKTS, 1)
+        return sock
+
+    if net_drv_status() == 0:
+        return 0xFFFF
+    if _arp_resolve_nexthop(dst_ip_off, base + 10, 36) == 0:
+        return 0xFFFF
+
+    iss_hi = 0x0001
+    iss_lo = (_get_ticks() * 251 + lport) & 0xFFFF
+    _w16(base, 1)
+    _w16(base + 16, _u32_add16_hi(iss_hi, iss_lo, 1))
+    _w16(base + 18, _u32_add16_lo(iss_lo, 1))
+    _w16(base + 20, iss_hi)
+    _w16(base + 22, iss_lo)
+
+    attempt = 0
+    while attempt < 3:
+        _tcp_send_segment(sock, TCP_SYN, iss_hi, iss_lo, cpu.ds(), 0, 0)
+        t0 = _get_ticks()
+        iters = 0
+        while iters < 45000:
+            _net_poll_once()
+            st = _r16(base)
+            if st == 2 or st == 3:
+                return sock
+            if st == 0:
+                return 0xFFFF
+            if ((_get_ticks() - t0) & 0xFFFF) >= 27:
+                break
+            cpu.io_wait()
+            iters = iters + 1
+        attempt = attempt + 1
+
+    _w16(base, 0)
+    return 0xFFFF
+
+def _tcp_send_sock(sock, src_seg, src_off, length):
+    if sock >= TCP_SLOTS or length == 0:
+        return 0
+    base = _tcp_base(sock)
+    st = _r16(base)
+    if st == 0:
+        return 0
+    if st == 4:
+        return _serve_local_http_to_sock(sock, src_seg, src_off, length)
+
+    sent_total = 0
+    while sent_total < length:
+        st = _r16(base)
+        if st != 2 and st != 3:
+            break
+        chunk = length - sent_total
+        if chunk > 512:
+            chunk = 512
+
+        seq_hi = _r16(base + 16)
+        seq_lo = _r16(base + 18)
+        _w16(base + 16, _u32_add16_hi(seq_hi, seq_lo, chunk))
+        _w16(base + 18, _u32_add16_lo(seq_lo, chunk))
+        _w16(base + 36, 0)
+
+        attempt = 0
+        acked = 0
+        while attempt < 3 and acked == 0:
+            _tcp_send_segment(sock, TCP_PSH | TCP_ACK, seq_hi, seq_lo, src_seg, src_off + sent_total, chunk)
+            t0 = _get_ticks()
+            iters = 0
+            while iters < 40000:
+                _net_poll_once()
+                if _r16(base + 36) == 1:
+                    acked = 1
+                    break
+                if _r16(base) == 0:
+                    return sent_total
+                if ((_get_ticks() - t0) & 0xFFFF) >= 27:
+                    break
+                cpu.io_wait()
+                iters = iters + 1
+            attempt = attempt + 1
+
+        if acked == 0:
+            break
+        sent_total = sent_total + chunk
+    return sent_total
+
+def _tcp_recv_sock(sock, dst_seg, dst_off, max_len):
+    if sock >= TCP_SLOTS or max_len == 0:
+        return 0
+    base = _tcp_base(sock)
+    st = _r16(base)
+    if st == 0:
+        return 0
+    rbuf = _tcp_rbuf(sock)
+
+    if st == 4:
+        avail = _tcp_compact_rx(sock)
+        if avail == 0:
+            rfd = _r16(base + 40)
+            if rfd < 16:
+                got = irq.syscall(SYS_VFS_READ, rfd, rbuf, TCP_RX_CAP)
+                if got == 0 or got == 0xFFFF:
+                    irq.syscall(SYS_VFS_CLOSE, rfd, 0, 0)
+                    _w16(base + 40, 0xFFFF)
+                    _w16(base + 38, 1)
+                    return 0
+                _w16(base + 28, got)
+                _w16(base + 30, 0)
+                _inc_stat(ST_RX_BYTES, got)
+                avail = got
+            else:
+                return 0
+        take = avail
+        if take > max_len:
+            take = max_len
+        mem.copy(dst_seg, dst_off, cpu.ds(), rbuf, take)
+        _w16(base + 30, take)
+        _tcp_compact_rx(sock)
+        return take
+
+    t0 = _get_ticks()
+    iters = 0
+    while iters < 60000:
+        _net_poll_once()
+        avail = _tcp_compact_rx(sock)
+        if avail > 0:
+            was_low_wnd = 0
+            if (TCP_RX_CAP - avail) < 256:
+                was_low_wnd = 1
+            take = avail
+            if take > max_len:
+                take = max_len
+            mem.copy(dst_seg, dst_off, cpu.ds(), rbuf, take)
+            _w16(base + 30, take)
+            rem = _tcp_compact_rx(sock)
+            if was_low_wnd == 1 and (TCP_RX_CAP - rem) >= 256 and _r16(base + 38) == 0:
+                _tcp_send_segment(sock, TCP_ACK, _r16(base + 16), _r16(base + 18), cpu.ds(), 0, 0)
+            return take
+        if _r16(base + 38) != 0 or _r16(base) == 0:
+            return 0
+        if ((_get_ticks() - t0) & 0xFFFF) >= 54:
+            break
+        cpu.io_wait()
+        iters = iters + 1
+    return 0
+
+def _tcp_close_sock(sock):
+    if sock >= TCP_SLOTS:
+        return 0
+    base = _tcp_base(sock)
+    st = _r16(base)
+    if st == 4:
+        rfd = _r16(base + 40)
+        if rfd < 16:
+            irq.syscall(SYS_VFS_CLOSE, rfd, 0, 0)
+    elif st == 2 or st == 3:
+        seq_hi = _r16(base + 16)
+        seq_lo = _r16(base + 18)
+        _w16(base + 16, _u32_add16_hi(seq_hi, seq_lo, 1))
+        _w16(base + 18, _u32_add16_lo(seq_lo, 1))
+        _tcp_send_segment(sock, TCP_FIN | TCP_ACK, seq_hi, seq_lo, cpu.ds(), 0, 0)
+        t0 = _get_ticks()
+        iters = 0
+        while iters < 6000:
+            _net_poll_once()
+            if ((_get_ticks() - t0) & 0xFFFF) >= 4:
+                break
+            cpu.io_wait()
+            iters = iters + 1
+    _fill_ds(base, 0, TCP_ENTRY_SIZE)
+    return 0
+
+# ==============================================================================
+# HTTP/1.0 Client & VFS Streamer (SYSNET_HTTP_GET, Op 8)
+# ==============================================================================
+
+def _parse_http_status_line():
+    i = 0
+    while i < 16:
+        if _r8(status_line_buf + i) == 32:
+            i = i + 1
+            while i < 16 and _r8(status_line_buf + i) == 32:
+                i = i + 1
+            d0 = _r8(status_line_buf + i)
+            d1 = _r8(status_line_buf + i + 1)
+            d2 = _r8(status_line_buf + i + 2)
+            if d0 >= 48 and d0 <= 57 and d1 >= 48 and d1 <= 57 and d2 >= 48 and d2 <= 57:
+                return (d0 - 48) * 100 + (d1 - 48) * 10 + (d2 - 48)
+            return 200
+        i = i + 1
+    return 200
+
+def _http_get_impl(caller_seg, dst_off, max_len):
+    if max_len > 0:
+        mem.write8(caller_seg, dst_off, 0)
+
+    u0 = _to_lower(_r8(url_buf))
+    u1 = _to_lower(_r8(url_buf + 1))
+    u2 = _to_lower(_r8(url_buf + 2))
+    u3 = _to_lower(_r8(url_buf + 3))
+
+    port = 80
+    if u0 == 102 and u1 == 105 and u2 == 108 and u3 == 101 and _r8(url_buf + 4) == 58:
+        si = 5
+        if _r8(url_buf + si) == 47 and _r8(url_buf + si + 1) == 47:
+            si = si + 2
+        _copy_str_ds(host_buf, mem.addr("127.0.0.1"), 16)
+        _w8(path_buf, 47)
+        if _r8(url_buf + si) == 47:
+            _copy_str_ds(path_buf, url_buf + si, 68)
+        else:
+            _copy_str_ds(path_buf + 1, url_buf + si, 66)
+    else:
+        si = 0
+        if u0 == 104 and u1 == 116 and u2 == 116 and u3 == 112:
+            if _r8(url_buf + 4) == 58 and _r8(url_buf + 5) == 47 and _r8(url_buf + 6) == 47:
+                si = 7
+
+        if _r8(url_buf + si) == 47:
+            _copy_str_ds(host_buf, mem.addr("127.0.0.1"), 16)
+        else:
+            hi = 0
+            while hi < 66:
+                c = _r8(url_buf + si)
+                if c == 0 or c == 47 or c == 58 or c == 32:
+                    break
+                _w8(host_buf + hi, c)
+                hi = hi + 1
+                si = si + 1
+            _w8(host_buf + hi, 0)
+            if _r8(url_buf + si) == 58:
+                si = si + 1
+                p_acc = 0
+                while True:
+                    c = _r8(url_buf + si)
+                    if c < 48 or c > 57:
+                        break
+                    p_acc = p_acc * 10 + (c - 48)
+                    si = si + 1
+                if p_acc > 0:
+                    port = p_acc
+
+        if _r8(url_buf + si) == 47:
+            _copy_str_ds(path_buf, url_buf + si, 68)
+        else:
+            _w8(path_buf, 47)
+            _w8(path_buf + 1, 0)
+
+    if _resolve_host_ip4(host_buf, ip4_tmp) == 0:
+        return 0
+
+    sock = _tcp_connect_ip4(ip4_tmp, port)
+    if sock == 0xFFFF:
+        return 0
+
+    pos = _copy_str_ds(work_buf, mem.addr("GET "), 8)
+    pos = pos + _copy_str_ds(work_buf + pos, path_buf, 68)
+    pos = pos + _copy_str_ds(work_buf + pos, mem.addr(" HTTP/1.0\x0D\x0AHost: "), 24)
+    pos = pos + _copy_str_ds(work_buf + pos, host_buf, 56)
+    pos = pos + _copy_str_ds(work_buf + pos, mem.addr("\x0D\x0AConnection: close\x0D\x0A\x0D\x0A"), 32)
+
+    if _tcp_send_sock(sock, cpu.ds(), work_buf, pos) == 0:
+        _tcp_close_sock(sock)
+        return 0
+
+    in_body = 0
+    hdr_state = 0
+    st_cap = 0
+    _fill_ds(status_line_buf, 0, 24)
+    http_code = 0
+    total_rx = 0
+    body_written = 0
+    wfd = 0xFFFF
+    file_opened = 0
+
+    while True:
+        got = _tcp_recv_sock(sock, cpu.ds(), io_chunk, 256)
+        if got == 0:
+            break
+        total_rx = total_rx + got
+        body_start = 0
+
+        if in_body == 0:
+            ci = 0
+            while ci < got:
+                b = _r8(io_chunk + ci)
+                if st_cap < 20:
+                    _w8(status_line_buf + st_cap, b)
+                    st_cap = st_cap + 1
+                if hdr_state == 0:
+                    if b == 13:
+                        hdr_state = 1
+                    elif b == 10:
+                        hdr_state = 2
+                elif hdr_state == 1:
+                    if b == 10:
+                        hdr_state = 2
+                    elif b != 13:
+                        hdr_state = 0
+                elif hdr_state == 2:
+                    if b == 13:
+                        hdr_state = 3
+                    elif b == 10:
+                        in_body = 1
+                        body_start = ci + 1
+                        break
+                    else:
+                        hdr_state = 0
+                elif hdr_state == 3:
+                    if b == 10:
+                        in_body = 1
+                        body_start = ci + 1
+                        break
+                    elif b == 13:
+                        hdr_state = 1
+                    else:
+                        hdr_state = 0
+                ci = ci + 1
+
+            if in_body == 1 and http_code == 0:
+                http_code = _parse_http_status_line()
+
+        if in_body == 1:
+            blen = got - body_start
+            if blen > 0:
+                if max_len > 0:
+                    rem_cap = (max_len - 1) - body_written
+                    if rem_cap > 0:
+                        to_cp = blen
+                        if to_cp > rem_cap:
+                            to_cp = rem_cap
+                        mem.copy(caller_seg, dst_off + body_written, cpu.ds(), io_chunk + body_start, to_cp)
+                        body_written = body_written + to_cp
+                        mem.write8(caller_seg, dst_off + body_written, 0)
+                elif http_code >= 200 and http_code < 300:
+                    if file_opened == 0:
+                        file_opened = 1
+                        irq.syscall(SYS_FS_DELETE, out_path_buf, 0, 0)
+                        wfd = irq.syscall(SYS_VFS_OPEN, out_path_buf, 1, 0)
+                    if wfd < 16:
+                        irq.syscall(SYS_VFS_WRITE, wfd, io_chunk + body_start, blen)
+                    else:
+                        rem_s = 376 - body_written
+                        if rem_s > 0:
+                            cp_s = blen
+                            if cp_s > rem_s:
+                                cp_s = rem_s
+                            _copy_ds(work_buf + body_written, io_chunk + body_start, cp_s)
+                            body_written = body_written + cp_s
+
+    if max_len == 0 and file_opened == 1:
+        if wfd < 16:
+            irq.syscall(SYS_VFS_CLOSE, wfd, 0, 0)
+        else:
+            irq.syscall(SYS_FS_WRITE, out_path_buf, work_buf, body_written)
+
+    _tcp_close_sock(sock)
+    if total_rx == 0:
+        return 0
+    if http_code == 0:
+        http_code = _parse_http_status_line()
+    return http_code
+
+# ==============================================================================
+# INT 0x82 Resident Syscall Dispatcher
+# ==============================================================================
+
+@irq.handler(0x82)
+def sysnet_isr(op, arg1, arg2, arg3):
+    cseg = irq.caller_ds()
+    cpu.sti()
+
+    res = 0
+    if op == 0:
+        _net_poll_once()
+        nic_up = mem.read16(KDATA_SEG, KCB_NIC_STATUS) & 1
+        rdy = mem.read16(KDATA_SEG, KCB_SYSNET_READY) & 1
+        res = nic_up | cpu.shl(rdy, 1)
+
+    elif op == 1:
+        _net_poll_once()
+        if arg2 == 0:
+            res = _format_ip_far(net_cfg + CFG_LOCAL_IP, cseg, arg1)
+        elif arg2 == 1:
+            res = _format_mac_far(net_cfg + CFG_LOCAL_MAC, cseg, arg1)
+        elif arg2 == 2:
+            res = _format_ip_far(net_cfg + CFG_GW_IP, cseg, arg1)
+        elif arg2 == 3:
+            if arg1 != 0:
+                mem.write16(cseg, arg1, _r16(net_cfg + ST_TX_PKTS))
+                mem.write16(cseg, arg1 + 2, _r16(net_cfg + ST_RX_PKTS))
+                mem.write16(cseg, arg1 + 4, _r16(net_cfg + ST_TX_BYTES))
+                mem.write16(cseg, arg1 + 6, _r16(net_cfg + ST_RX_BYTES))
+                mem.write16(cseg, arg1 + 8, _arp_count_valid())
+                mem.write16(cseg, arg1 + 10, _tcp_count_active())
+                mem.write16(cseg, arg1 + 12, _r16(net_cfg + ST_ICMP_SENT))
+                mem.write16(cseg, arg1 + 14, _r16(net_cfg + ST_ICMP_RECV))
+            res = 16
+        elif arg2 == 4:
+            res = _format_ip_far(net_cfg + CFG_DNS_IP, cseg, arg1)
+
+    elif op == 2:
+        _trim_copy_far(host_buf, cseg, arg1, 66)
+        if _resolve_host_ip4(host_buf, ip4_tmp) == 1:
+            if arg2 != 0:
+                _format_ip_far(ip4_tmp, cseg, arg2)
+            res = 1
+        elif arg2 != 0:
+            mem.write8(cseg, arg2, 0)
+
+    elif op == 3:
+        _trim_copy_far(host_buf, cseg, arg1, 66)
+        if _resolve_host_ip4(host_buf, ip4_tmp) == 1:
+            res = _ping_ip4(ip4_tmp, arg2)
+        else:
+            res = 0xFFFF
+
+    elif op == 4:
+        _trim_copy_far(host_buf, cseg, arg1, 66)
+        if _resolve_host_ip4(host_buf, ip4_tmp) == 1:
+            res = _tcp_connect_ip4(ip4_tmp, arg2)
+        else:
+            res = 0xFFFF
+
+    elif op == 5:
+        res = _tcp_send_sock(arg1, cseg, arg2, arg3)
+
+    elif op == 6:
+        res = _tcp_recv_sock(arg1, cseg, arg2, arg3)
+
+    elif op == 7:
+        res = _tcp_close_sock(arg1)
+
+    elif op == 8:
+        _trim_copy_far(url_buf, cseg, arg1, 138)
+        if arg3 == 0:
+            _trim_copy_far(out_path_buf, cseg, arg2, 66)
+        res = _http_get_impl(cseg, arg2, arg3)
+
+    elif op == 9:
+        _net_poll_once()
+        if arg3 == 0:
+            if arg1 < ARP_SLOTS:
+                abase = _arp_base(arg1)
+                res = _r16(abase)
+                if arg2 != 0:
+                    mem.copy(cseg, arg2, cpu.ds(), abase, ARP_ENTRY_SIZE)
+        elif arg1 < TCP_SLOTS:
+            tbase = _tcp_base(arg1)
+            res = _r16(tbase)
+            if arg2 != 0:
+                mem.write16(cseg, arg2, res)
+                mem.write16(cseg, arg2 + 2, _r16(tbase + 2))
+                mem.write16(cseg, arg2 + 4, _r16(tbase + 4))
+                mem.copy(cseg, arg2 + 6, cpu.ds(), tbase + 6, 4)
+                mem.write16(cseg, arg2 + 10, _r16(tbase + 28) - _r16(tbase + 30))
+                mem.write16(cseg, arg2 + 12, _r16(tbase + 32))
+                mem.write16(cseg, arg2 + 14, _r16(tbase + 34))
+
+    elif op == 10:
+        _trim_copy_far(host_buf, cseg, arg1, 32)
+        if _parse_ip_ds(host_buf, ip4_tmp) == 1:
+            if arg2 == 0:
+                _copy_ds(net_cfg + CFG_LOCAL_IP, ip4_tmp, 4)
+            elif arg2 == 1:
+                _copy_ds(net_cfg + CFG_GW_IP, ip4_tmp, 4)
+            elif arg2 == 2:
+                _copy_ds(net_cfg + CFG_DNS_IP, ip4_tmp, 4)
+            elif arg2 == 3:
+                _copy_ds(net_cfg + CFG_NETMASK, ip4_tmp, 4)
+            res = 1
+    else:
+        res = 0xFFFF
+
+    cpu.cli()
+    irq.set_return_regs(res)
+
+# ==============================================================================
+# TSR Initialization Entrypoint (runs at 0x2800:0x0000 and returns via RETF)
+# ==============================================================================
+
+def sysnet_boot_init():
+    _fill_ds(net_cfg, 0, 64)
+    _fill_ds(arp_table, 0, 128)
+    _fill_ds(tcp_table, 0, 192)
+
+    # Local IP: 10.0.2.15 | Mask: 255.255.255.0 | GW: 10.0.2.2 | DNS: 10.0.2.3
+    _w8(net_cfg + CFG_LOCAL_IP, 10)
+    _w8(net_cfg + CFG_LOCAL_IP + 2, 2)
+    _w8(net_cfg + CFG_LOCAL_IP + 3, 15)
+
+    _fill_ds(net_cfg + CFG_NETMASK, 255, 3)
+
+    _w8(net_cfg + CFG_GW_IP, 10)
+    _w8(net_cfg + CFG_GW_IP + 2, 2)
+    _w8(net_cfg + CFG_GW_IP + 3, 2)
+
+    _w8(net_cfg + CFG_DNS_IP, 10)
+    _w8(net_cfg + CFG_DNS_IP + 2, 2)
+    _w8(net_cfg + CFG_DNS_IP + 3, 3)
+
+    _w16(net_cfg + ST_IP_ID, 0x1000)
+    _w16(net_cfg + ST_EPHEM_PORT, 49152)
+    _w16(net_cfg + ST_DNS_ID, 0x2200)
+
+    if net_drv_status() == 0:
+        net_drv_init()
+    ne2k_get_mac(cpu.ds(), net_cfg + CFG_LOCAL_MAC)
+
+    # Seed static loopback ARP entry (127.0.0.1 -> 00:00:00:00:00:01)
+    _fill_ds(ip4_tmp, 0, 4)
+    _w8(ip4_tmp, 127)
+    _w8(ip4_tmp + 3, 1)
+    _fill_ds(mac6_tmp, 0, 6)
+    _w8(mac6_tmp + 5, 1)
+    _arp_upsert(ip4_tmp, mac6_tmp, 2)
+
+    if net_drv_status() == 1:
+        _arp_resolve_nexthop(net_cfg + CFG_GW_IP, mac6_tmp, 4)
+
+    irq.install(0x82, sysnet_isr)
+    mem.write16(KDATA_SEG, KCB_SYSNET_READY, 1)
+
+sysnet_boot_init()

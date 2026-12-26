@@ -1,0 +1,536 @@
+# ==============================================================================
+# LamaOS v5.0 - LamaTetris (7-Bag SRS, Ghost Piece, Wall Kicks, 18.2 Hz PIT)
+# ==============================================================================
+import vga
+import keyb
+import cpu
+import mem
+import irq
+from api.sys_api import kticks
+
+WELL_COLS = 10
+WELL_ROWS = 20
+CELL_PX = 8
+WELL_X = 24
+WELL_Y = 26
+
+well_buf = mem.buffer(200)
+bag_buf = mem.buffer(7)
+
+bag_idx = 7
+cur_pid = 0
+cur_rot = 0
+cur_x = 3
+cur_y = 0
+next_pid = 0
+
+score = 0
+high_score = 0
+lines = 0
+level = 1
+paused = 0
+game_over = 0
+rng_seed = 0x61D3
+
+
+def beep(freq: int, dur: int):
+    irq.syscall(27, freq, dur, 0)
+
+
+def silence_speaker():
+    cpu.outb(0x61, cpu.inb(0x61) & 0xFC)
+
+
+def gtext(x: int, y: int, s: str, c: int):
+    vga.draw_text(x, y, s, c)
+
+
+def draw_bevel(x: int, y: int, w: int, h: int, bg: int, sunken: int):
+    hi = 15
+    lo = 8
+    if sunken == 1:
+        hi = 8
+        lo = 15
+    vga.fill_rect(x, y, w, h, bg)
+    vga.hline(x, y, w, hi)
+    vga.vline(x, y, h, hi)
+    vga.hline(x, y + h - 1, w, lo)
+    vga.vline(x + w - 1, y, h, lo)
+
+
+def next_rand(mod_v: int) -> int:
+    global rng_seed
+    rng_seed = (rng_seed * 25173 + 13849 + kticks()) & 0x7FFF
+    return rng_seed % mod_v
+
+
+def draw_from_bag() -> int:
+    global bag_idx
+    ds = cpu.ds()
+    if bag_idx >= 7:
+        i = 0
+        while i < 7:
+            mem.write8(ds, bag_buf + i, i)
+            i = i + 1
+        i = 6
+        while i > 0:
+            j = next_rand(i + 1)
+            tmp = mem.read8(ds, bag_buf + i)
+            mem.write8(ds, bag_buf + i, mem.read8(ds, bag_buf + j))
+            mem.write8(ds, bag_buf + j, tmp)
+            i = i - 1
+        bag_idx = 0
+    pid = mem.read8(ds, bag_buf + bag_idx)
+    bag_idx = bag_idx + 1
+    return pid
+
+
+def piece_color(pid: int) -> int:
+    # Standard Tetris colors: I=Cyan, O=Yellow, T=Magenta, S=Green, Z=Red, J=Blue, L=Orange
+    if pid == 0:
+        return 11
+    if pid == 1:
+        return 14
+    if pid == 2:
+        return 13
+    if pid == 3:
+        return 10
+    if pid == 4:
+        return 12
+    if pid == 5:
+        return 9
+    return 6
+
+
+def piece_mask(pid: int, rot: int) -> int:
+    r = rot & 3
+    if pid == 0:
+        if r == 0:
+            return 0xD951
+        if r == 1:
+            return 0xBA98
+        if r == 2:
+            return 0xEA62
+        return 0x7654
+    if pid == 1:
+        return 0x9584
+    if pid == 2:
+        if r == 0:
+            return 0x9514
+        if r == 1:
+            return 0x6954
+        if r == 2:
+            return 0x6951
+        return 0x6514
+    if pid == 3:
+        if r == 0:
+            return 0x5184
+        if r == 1:
+            return 0xA954
+        if r == 2:
+            return 0x6295
+        return 0x6510
+    if pid == 4:
+        if r == 0:
+            return 0x9540
+        if r == 1:
+            return 0x6958
+        if r == 2:
+            return 0xA651
+        return 0x2514
+    if pid == 5:
+        if r == 0:
+            return 0x9510
+        if r == 1:
+            return 0x6584
+        if r == 2:
+            return 0xA951
+        return 0x6254
+    if r == 0:
+        return 0x9518
+    if r == 1:
+        return 0xA654
+    if r == 2:
+        return 0x2951
+    return 0x6540
+
+
+def p_dx(pid: int, rot: int, i: int) -> int:
+    return (piece_mask(pid, rot) >> (i * 4 + 2)) & 3
+
+
+def p_dy(pid: int, rot: int, i: int) -> int:
+    return (piece_mask(pid, rot) >> (i * 4)) & 3
+
+
+def well_get(cx: int, cy: int) -> int:
+    return mem.read8(cpu.ds(), well_buf + cy * WELL_COLS + cx)
+
+
+def well_set(cx: int, cy: int, val: int):
+    mem.write8(cpu.ds(), well_buf + cy * WELL_COLS + cx, val)
+
+
+def can_fit(px: int, py: int, pid: int, rot: int) -> int:
+    m = piece_mask(pid, rot)
+    i = 0
+    while i < 4:
+        nib = (m >> (i * 4)) & 0x0F
+        bx = px + ((nib >> 2) & 3)
+        by = py + (nib & 3)
+        if bx < 0 or bx >= WELL_COLS or by >= WELL_ROWS:
+            return 0
+        if by >= 0 and well_get(bx, by) != 0:
+            return 0
+        i = i + 1
+    return 1
+
+
+def ghost_y() -> int:
+    gy = cur_y
+    while can_fit(cur_x, gy + 1, cur_pid, cur_rot) == 1:
+        gy = gy + 1
+    return gy
+
+
+def spawn_piece():
+    global cur_pid, cur_rot, cur_x, cur_y, next_pid, game_over
+    cur_pid = next_pid
+    next_pid = draw_from_bag()
+    cur_rot = 0
+    cur_x = 3
+    cur_y = 0
+    if can_fit(cur_x, cur_y, cur_pid, cur_rot) == 0:
+        game_over = 1
+        beep(220, 3)
+
+
+def clear_lines():
+    global lines, score, high_score, level
+    cleared = 0
+    ry = WELL_ROWS - 1
+    while ry >= 0:
+        full = 1
+        cx = 0
+        while cx < WELL_COLS:
+            if well_get(cx, ry) == 0:
+                full = 0
+            cx = cx + 1
+        if full == 1:
+            cleared = cleared + 1
+            sy = ry
+            while sy > 0:
+                sx = 0
+                while sx < WELL_COLS:
+                    well_set(sx, sy, well_get(sx, sy - 1))
+                    sx = sx + 1
+                sy = sy - 1
+            mem.fill(cpu.ds(), well_buf, 0, WELL_COLS)
+        else:
+            ry = ry - 1
+
+    if cleared > 0:
+        lines = lines + cleared
+        pts = 100
+        if cleared == 2:
+            pts = 300
+        elif cleared == 3:
+            pts = 500
+        elif cleared >= 4:
+            pts = 800
+        score = score + pts * level
+        if score > high_score:
+            high_score = score
+        level = 1 + (lines // 10)
+        if level > 15:
+            level = 15
+        if cleared >= 4:
+            beep(523, 1)
+            beep(784, 2)
+        else:
+            beep(659, 1)
+
+
+def lock_piece():
+    col = piece_color(cur_pid)
+    m = piece_mask(cur_pid, cur_rot)
+    i = 0
+    while i < 4:
+        nib = (m >> (i * 4)) & 0x0F
+        bx = cur_x + ((nib >> 2) & 3)
+        by = cur_y + (nib & 3)
+        if bx >= 0 and bx < WELL_COLS and by >= 0 and by < WELL_ROWS:
+            well_set(bx, by, col)
+        i = i + 1
+    clear_lines()
+    spawn_piece()
+
+
+def try_rotate():
+    global cur_x, cur_y, cur_rot
+    nrot = (cur_rot + 1) & 3
+    if can_fit(cur_x, cur_y, cur_pid, nrot) == 1:
+        cur_rot = nrot
+        beep(740, 1)
+    elif can_fit(cur_x - 1, cur_y, cur_pid, nrot) == 1:
+        cur_x = cur_x - 1
+        cur_rot = nrot
+        beep(740, 1)
+    elif can_fit(cur_x + 1, cur_y, cur_pid, nrot) == 1:
+        cur_x = cur_x + 1
+        cur_rot = nrot
+        beep(740, 1)
+    elif can_fit(cur_x - 2, cur_y, cur_pid, nrot) == 1:
+        cur_x = cur_x - 2
+        cur_rot = nrot
+        beep(740, 1)
+    elif can_fit(cur_x + 2, cur_y, cur_pid, nrot) == 1:
+        cur_x = cur_x + 2
+        cur_rot = nrot
+        beep(740, 1)
+    elif can_fit(cur_x, cur_y - 1, cur_pid, nrot) == 1:
+        cur_y = cur_y - 1
+        cur_rot = nrot
+        beep(740, 1)
+
+
+def do_hard_drop():
+    global cur_y, score, high_score
+    dropped = 0
+    while can_fit(cur_x, cur_y + 1, cur_pid, cur_rot) == 1:
+        cur_y = cur_y + 1
+        dropped = dropped + 1
+    score = score + dropped * 2
+    if score > high_score:
+        high_score = score
+    beep(360, 1)
+    lock_piece()
+
+
+def reset_game():
+    global bag_idx, score, lines, level, paused, game_over, next_pid
+    mem.fill(cpu.ds(), well_buf, 0, 200)
+    bag_idx = 7
+    score = 0
+    lines = 0
+    level = 1
+    paused = 0
+    game_over = 0
+    next_pid = draw_from_bag()
+    spawn_piece()
+
+
+def draw_tile(px: int, py: int, col: int):
+    vga.fill_rect(px, py, 7, 7, col)
+    vga.hline(px, py, 7, 15)
+    vga.vline(px, py, 7, 15)
+    vga.hline(px, py + 6, 7, 0)
+    vga.vline(px + 6, py, 7, 0)
+
+
+def render_frame():
+    vga.fill_rect(0, 0, 320, 200, 3)
+    draw_bevel(4, 4, 312, 192, 7, 0)
+    vga.fill_rect(6, 6, 308, 13, 1)
+    gtext(10, 9, "LamaTetris v5.0 - 7-Bag SRS & Ghost", 15)
+
+    # Well frame (80x160 inner)
+    draw_bevel(WELL_X - 2, WELL_Y - 2, WELL_COLS * CELL_PX + 4, WELL_ROWS * CELL_PX + 4, 0, 1)
+
+    ry = 0
+    while ry < WELL_ROWS:
+        cx = 0
+        while cx < WELL_COLS:
+            px = WELL_X + cx * CELL_PX
+            py = WELL_Y + ry * CELL_PX
+            cv = well_get(cx, ry)
+            if cv != 0:
+                draw_tile(px, py, cv)
+            else:
+                vga.pixel(px + 3, py + 3, 8)
+            cx = cx + 1
+        ry = ry + 1
+
+    # Ghost piece preview + Active piece
+    if game_over == 0 and paused == 0:
+        gy = ghost_y()
+        pcol = piece_color(cur_pid)
+        m = piece_mask(cur_pid, cur_rot)
+        if gy > cur_y:
+            i = 0
+            while i < 4:
+                nib = (m >> (i * 4)) & 0x0F
+                bx = cur_x + ((nib >> 2) & 3)
+                by = gy + (nib & 3)
+                if by >= 0 and by < WELL_ROWS:
+                    vga.rect(WELL_X + bx * CELL_PX, WELL_Y + by * CELL_PX, 7, 7, pcol)
+                i = i + 1
+
+        i = 0
+        while i < 4:
+            nib = (m >> (i * 4)) & 0x0F
+            bx = cur_x + ((nib >> 2) & 3)
+            by = cur_y + (nib & 3)
+            if by >= 0 and by < WELL_ROWS:
+                draw_tile(WELL_X + bx * CELL_PX, WELL_Y + by * CELL_PX, pcol)
+            i = i + 1
+
+    # Well overlays for Game Over and Pause
+    if game_over == 1:
+        draw_bevel(25, 86, 78, 36, 7, 0)
+        vga.fill_rect(27, 88, 74, 12, 4)
+        gtext(28, 90, "GAME OVER", 15)
+        gtext(28, 107, "[R] Retry", 0)
+    elif paused == 1:
+        draw_bevel(25, 90, 78, 30, 7, 0)
+        vga.fill_rect(27, 92, 74, 12, 1)
+        gtext(40, 94, "PAUSED", 15)
+        gtext(32, 108, "[P] Play", 0)
+
+    # Right sidebar (x=116..305, inner x=117..304)
+    draw_bevel(116, 24, 190, 164, 15, 1)
+
+    # Next piece preview box (centered in 56x44 at x=124..179, y=40..83)
+    gtext(136, 30, "NEXT", 1)
+    draw_bevel(124, 40, 56, 44, 0, 1)
+    ncol = piece_color(next_pid)
+    nm = piece_mask(next_pid, 0)
+    ox = 140
+    oy = 54
+    if next_pid == 0:
+        ox = 136
+        oy = 50
+    elif next_pid == 1:
+        ox = 136
+        oy = 54
+    i = 0
+    while i < 4:
+        nib = (nm >> (i * 4)) & 0x0F
+        draw_tile(ox + ((nib >> 2) & 3) * 8, oy + (nib & 3) * 8, ncol)
+        i = i + 1
+
+    # Score / Level / Lines stats (with explicit background clears)
+    gtext(192, 30, "SCORE", 8)
+    vga.fill_rect(190, 39, 110, 11, 15)
+    gtext(192, 40, str(score), 1)
+    gtext(192, 54, "BEST", 8)
+    vga.fill_rect(190, 63, 110, 11, 15)
+    gtext(192, 64, str(high_score), 4)
+    gtext(192, 78, "LINES", 8)
+    vga.fill_rect(190, 87, 110, 11, 15)
+    gtext(192, 88, str(lines), 2)
+    gtext(124, 92, "LEVEL", 8)
+    vga.fill_rect(122, 101, 62, 11, 15)
+    gtext(124, 102, str(level), 5)
+
+    vga.hline(122, 115, 178, 8)
+    gtext(124, 121, "A/D or L/R : Move", 0)
+    gtext(124, 131, "W or Up    : Rotate", 0)
+    gtext(124, 141, "S or Down  : Soft Drop", 0)
+    gtext(124, 151, "SPACE      : Hard Drop", 0)
+    gtext(124, 162, "P:Pause R:New ESC:Quit", 8)
+
+    if game_over == 1:
+        draw_bevel(124, 172, 174, 13, 4, 0)
+        gtext(131, 175, "GAME OVER! Press [R]", 15)
+    elif paused == 1:
+        draw_bevel(124, 172, 174, 13, 1, 0)
+        gtext(139, 175, "PAUSED - Press [P]", 15)
+    else:
+        draw_bevel(124, 172, 174, 13, 2, 0)
+        gtext(127, 175, "100/300/500/800 x Lvl", 15)
+
+    vga.vsync()
+    vga.flip()
+
+
+def drop_interval() -> int:
+    iv = 15 - level
+    if iv < 1:
+        iv = 1
+    return iv
+
+
+def main():
+    global cur_x, cur_y, score, high_score, paused, rng_seed
+
+    rng_seed = (kticks() ^ 0x3D5B) & 0x7FFF
+    vga.init(0x13)
+    vga.use_buffer()
+    reset_game()
+    render_frame()
+
+    last_tick = kticks()
+    drop_acc = 0
+    need_redraw = 0
+    running = 1
+
+    while running == 1:
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            sc = (k >> 8) & 0xFF
+            if ka == 27 or sc == 1:
+                running = 0
+            elif ka == 114 or ka == 82 or ka == 110 or ka == 78:
+                reset_game()
+                drop_acc = 0
+                beep(523, 1)
+                need_redraw = 1
+            elif ka == 112 or ka == 80:
+                if game_over == 0:
+                    paused = 1 - paused
+                    beep(600, 1)
+                    need_redraw = 1
+            elif game_over == 0 and paused == 0:
+                if sc == 75 or ka == 97 or ka == 65:
+                    if can_fit(cur_x - 1, cur_y, cur_pid, cur_rot) == 1:
+                        cur_x = cur_x - 1
+                        need_redraw = 1
+                elif sc == 77 or ka == 100 or ka == 68:
+                    if can_fit(cur_x + 1, cur_y, cur_pid, cur_rot) == 1:
+                        cur_x = cur_x + 1
+                        need_redraw = 1
+                elif sc == 72 or ka == 119 or ka == 87:
+                    try_rotate()
+                    need_redraw = 1
+                elif sc == 80 or ka == 115 or ka == 83:
+                    if can_fit(cur_x, cur_y + 1, cur_pid, cur_rot) == 1:
+                        cur_y = cur_y + 1
+                        score = score + 1
+                        if score > high_score:
+                            high_score = score
+                    else:
+                        lock_piece()
+                    drop_acc = 0
+                    need_redraw = 1
+                elif ka == 32:
+                    do_hard_drop()
+                    drop_acc = 0
+                    need_redraw = 1
+
+        now_tick = kticks()
+        if now_tick != last_tick:
+            last_tick = now_tick
+            if running == 1 and game_over == 0 and paused == 0:
+                drop_acc = drop_acc + 1
+                if drop_acc >= drop_interval():
+                    drop_acc = 0
+                    if can_fit(cur_x, cur_y + 1, cur_pid, cur_rot) == 1:
+                        cur_y = cur_y + 1
+                    else:
+                        lock_piece()
+                    need_redraw = 1
+
+        if running == 1:
+            if need_redraw == 1:
+                render_frame()
+                need_redraw = 0
+            else:
+                cpu.idle()
+
+    silence_speaker()
+    vga.reset()
+
+
+main()

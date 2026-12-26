@@ -1,0 +1,74 @@
+/* LamaOS v4.0 - NETSTAT.BIN (LamaNet v4.0) TCSS v4.0 Stylesheet */
+:root {
+    --bg: CYAN;
+    --win-bg: LIGHT_GRAY;
+    --panel-bg: BLACK;
+    --accent: BLUE;
+    --highlight: LIGHT_CYAN;
+    --ok: LIGHT_GREEN;
+    --warn: YELLOW;
+    --danger: LIGHT_RED;
+    --pad: 4px;
+    --gap: 4px;
+}
+
+Window {
+    x: 4px;
+    y: 4px;
+    width: calc(100vw - 8px);
+    height: calc(100vh - 8px);
+    background-color: var(--win-bg);
+    accent-color: var(--accent);
+    padding: var(--pad);
+}
+
+FlexBox {
+    display: flex;
+    flex-direction: row;
+    justify-content: space-between;
+    align-items: center;
+    padding: 4px;
+    gap: 4px;
+}
+
+Grid {
+    display: grid;
+    columns: 2;
+    rows: 2;
+    padding: 4px;
+    grid-gap: 4px;
+}
+
+Panel {
+    background-color: var(--panel-bg);
+    color: var(--highlight);
+    padding: 4px 6px;
+}
+
+ProgressBar {
+    background-color: DARK_GRAY;
+    accent-color: var(--ok);
+    height: 8px;
+}
+
+Button {
+    background-color: var(--win-bg);
+    color: BLACK;
+    padding: 4px;
+    height: 16px;
+}
+
+button:hover, Button:hover {
+    background-color: WHITE;
+    color: var(--accent);
+}
+
+button:pressed, Button:pressed {
+    background-color: DARK_GRAY;
+    color: WHITE;
+}
+
+Label {
+    color: WHITE;
+    padding: 0px;
+}

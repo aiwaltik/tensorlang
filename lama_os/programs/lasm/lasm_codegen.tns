@@ -1,0 +1,1617 @@
+# ==============================================================================
+# LamaOS v5.0 LASM - 2-Pass 16-bit x86 Assembler Engine (lasm_codegen.tns)
+# MCB Far-Segment Workspace:
+#   0x0000..0x5FFF (24 KB) : Assembled machine code output buffer
+#   0x6000..0x7FFF (8 KB)  : Symbol table (256 entries * 32B:
+#                            +0 addr:u16, +2 flags:u16, +4..31 name:28B ASCIIZ)
+# ==============================================================================
+import cpu
+import mem
+from lasm_tables import (
+    syntax_err,
+    syntax_err_tok,
+    char_to_digit,
+    is_ws,
+    is_ident_start,
+    is_ident_char,
+    trim_ws,
+    strip_asm_comment,
+    find_top_comma,
+    split_first_word,
+    get_reg8,
+    get_reg16,
+    get_sreg,
+    get_seg_prefix,
+    get_simple_op,
+    get_rep_prefix,
+    get_jcc_code,
+    get_loop_op,
+    get_alu_idx,
+    get_unary_subop,
+    get_shift_subop,
+    is_directive_kw,
+    parse_single_int,
+    check_pure_int8,
+    is_parsed_int_ok,
+)
+
+MAX_OUT_BYTES = 24576
+SYM_BASE_OFF = 0x6000
+MAX_SYMS = 256
+SYM_STRIDE = 32
+
+g_ws_seg = 0
+g_sym_count = 0
+g_pc = 0
+g_org_base = 0
+g_inst_pc = 0
+g_out_len = 0
+g_in_bss = 0
+g_pending_zeros = 0
+g_cur_global_lbl = ""
+
+g_expr_unresolved = 0
+g_expr_has_sym = 0
+
+g_mem_size = 0
+g_mem_seg = -1
+g_mem_mod = 0
+g_mem_rm = 0
+g_mem_disp_sz = 0
+g_mem_disp_val = 0
+g_mem_is_direct = 0
+
+g_val_stk = [0] * 12
+g_op_stk = [0] * 12
+
+
+def init_lasm_ws(ws_seg: int):
+    global g_ws_seg, g_sym_count, g_pc, g_org_base, g_inst_pc
+    global g_out_len, g_in_bss, g_pending_zeros, g_cur_global_lbl
+    g_ws_seg = ws_seg
+    g_sym_count = 0
+    g_pc = 0
+    g_org_base = 0
+    g_inst_pc = 0
+    g_out_len = 0
+    g_in_bss = 0
+    g_pending_zeros = 0
+    g_cur_global_lbl = ""
+
+
+def begin_pass(pass_num: int):
+    global g_sym_count, g_pc, g_org_base, g_inst_pc
+    global g_out_len, g_in_bss, g_pending_zeros, g_cur_global_lbl
+    if pass_num == 1:
+        g_sym_count = 0
+    g_pc = 0
+    g_org_base = 0
+    g_inst_pc = 0
+    g_out_len = 0
+    g_in_bss = 0
+    g_pending_zeros = 0
+    g_cur_global_lbl = ""
+
+
+def get_output_len() -> int:
+    return g_out_len
+
+
+def get_final_pc() -> int:
+    return g_pc
+
+
+def get_symbol_count() -> int:
+    return g_sym_count
+
+
+def to_signed16(v: int) -> int:
+    u = v & 65535
+    if cpu.uge(u, 32768):
+        return u - 65536
+    return u
+
+
+def emit_byte(b: int, pass_num: int, line_no: int):
+    global g_out_len, g_pc, g_pending_zeros
+    if g_in_bss == 1:
+        syntax_err(line_no, "initialized data not allowed in .bss")
+    if g_pending_zeros > 0:
+        if cpu.ugt(g_out_len + g_pending_zeros, MAX_OUT_BYTES):
+            syntax_err(line_no, "binary exceeds 24 KB limit")
+        if pass_num == 2:
+            mem.fill(g_ws_seg, g_out_len, 0, g_pending_zeros)
+        g_out_len = g_out_len + g_pending_zeros
+        g_pending_zeros = 0
+
+    if cpu.uge(g_out_len, MAX_OUT_BYTES):
+        syntax_err(line_no, "binary exceeds 24 KB limit")
+    if pass_num == 2:
+        mem.write8(g_ws_seg, g_out_len, b & 255)
+    g_out_len = g_out_len + 1
+    g_pc = (g_pc + 1) & 65535
+
+
+def emit_word(w: int, pass_num: int, line_no: int):
+    v = w & 65535
+    emit_byte(v & 255, pass_num, line_no)
+    emit_byte(cpu.shr(v, 8) & 255, pass_num, line_no)
+
+
+def reserve_space(byte_cnt: int, line_no: int):
+    global g_pc, g_pending_zeros
+    if byte_cnt < 0:
+        syntax_err(line_no, "negative reservation count")
+    g_pc = (g_pc + byte_cnt) & 65535
+    if g_in_bss == 0:
+        g_pending_zeros = g_pending_zeros + byte_cnt
+
+
+def expand_sym_name(raw_name: str) -> str:
+    s = trim_ws(raw_name)
+    if len(s) > 0 and ord(s[0]) == 46 and len(g_cur_global_lbl) > 0:
+        if len(g_cur_global_lbl) + len(s) <= 27:
+            s = g_cur_global_lbl + s
+        else:
+            s = g_cur_global_lbl[:14] + s[:13]
+    if len(s) > 27:
+        s = s[:27]
+    return s
+
+
+def sym_name_eq(slot_off: int, target: str) -> int:
+    tlen = len(target)
+    i = 0
+    while i < tlen:
+        if mem.read8(g_ws_seg, slot_off + 4 + i) != ord(target[i]):
+            return 0
+        i = i + 1
+    if mem.read8(g_ws_seg, slot_off + 4 + tlen) != 0:
+        return 0
+    return 1
+
+
+def find_sym_slot(full_name: str) -> int:
+    k = 0
+    while k < g_sym_count:
+        off = SYM_BASE_OFF + k * SYM_STRIDE
+        if sym_name_eq(off, full_name) == 1:
+            return k
+        k = k + 1
+    return -1
+
+
+def validate_ident_name(raw_name: str, line_no: int):
+    n = len(raw_name)
+    if n == 0:
+        syntax_err(line_no, "empty symbol name")
+    if get_reg8(raw_name) >= 0 or get_reg16(raw_name) >= 0 or get_sreg(raw_name) >= 0:
+        syntax_err_tok(line_no, "reserved register used as label", raw_name)
+    if is_ident_start(ord(raw_name[0])) == 0:
+        syntax_err_tok(line_no, "invalid label", raw_name)
+    i = 1
+    while i < n:
+        if is_ident_char(ord(raw_name[i])) == 0:
+            syntax_err_tok(line_no, "invalid label", raw_name)
+        i = i + 1
+
+
+def define_symbol(raw_name: str, val: int, is_equ: int, pass_num: int, line_no: int):
+    global g_sym_count, g_cur_global_lbl
+    clean_lbl = trim_ws(raw_name)
+    validate_ident_name(clean_lbl, line_no)
+    if is_equ == 0 and ord(clean_lbl[0]) != 46:
+        g_cur_global_lbl = clean_lbl
+    fname = expand_sym_name(clean_lbl)
+    idx = find_sym_slot(fname)
+    lnum_clamped = line_no
+    if lnum_clamped > 32767:
+        lnum_clamped = 32767
+    flags = (is_equ & 1) | cpu.shl(lnum_clamped, 1)
+
+    if pass_num == 1:
+        if idx >= 0:
+            old_flags = mem.read16(g_ws_seg, SYM_BASE_OFF + idx * SYM_STRIDE + 2)
+            if (old_flags & 1) == 0 or is_equ == 0:
+                syntax_err_tok(line_no, "duplicate symbol", fname)
+        else:
+            if g_sym_count >= MAX_SYMS:
+                syntax_err(line_no, "symbol table overflow (max 256)")
+            idx = g_sym_count
+            g_sym_count = g_sym_count + 1
+            off_n = SYM_BASE_OFF + idx * SYM_STRIDE + 4
+            flen = len(fname)
+            j = 0
+            while j < flen:
+                mem.write8(g_ws_seg, off_n + j, ord(fname[j]))
+                j = j + 1
+            mem.write8(g_ws_seg, off_n + flen, 0)
+        mem.write16(g_ws_seg, SYM_BASE_OFF + idx * SYM_STRIDE, val & 65535)
+        mem.write16(g_ws_seg, SYM_BASE_OFF + idx * SYM_STRIDE + 2, flags)
+    else:
+        if idx < 0:
+            syntax_err_tok(line_no, "internal missing symbol", fname)
+        off = SYM_BASE_OFF + idx * SYM_STRIDE
+        if is_equ == 0:
+            old_addr = mem.read16(g_ws_seg, off)
+            if old_addr != (val & 65535):
+                syntax_err_tok(line_no, "phase error on label", fname)
+        else:
+            mem.write16(g_ws_seg, off, val & 65535)
+
+
+def apply_bin_op(lhs: int, rhs: int, op_code: int, line_no: int) -> int:
+    if op_code == 1:
+        return (lhs + rhs) & 65535
+    if op_code == 2:
+        return (lhs - rhs) & 65535
+    if op_code == 3:
+        return (lhs * rhs) & 65535
+    if op_code == 4:
+        if rhs == 0:
+            syntax_err(line_no, "division by zero")
+        return (lhs // rhs) & 65535
+    if op_code == 5:
+        if rhs == 0:
+            syntax_err(line_no, "modulo by zero")
+        return (lhs % rhs) & 65535
+    if op_code == 6:
+        return cpu.shl(lhs & 65535, rhs & 15) & 65535
+    if op_code == 7:
+        return cpu.shr(lhs & 65535, rhs & 15) & 65535
+    if op_code == 8:
+        return (lhs & rhs) & 65535
+    if op_code == 9:
+        return (lhs | rhs) & 65535
+    if op_code == 10:
+        return (lhs ^ rhs) & 65535
+    return rhs & 65535
+
+
+def has_kw_prefix(s: str, kw4_or_5: str) -> int:
+    klen = len(kw4_or_5)
+    if len(s) <= klen:
+        return 0
+    if is_ws(ord(s[klen])) == 0:
+        return 0
+    i = 0
+    while i < klen:
+        c = ord(s[i])
+        if 65 <= c <= 90:
+            c = c + 32
+        if c != ord(kw4_or_5[i]):
+            return 0
+        i = i + 1
+    return 1
+
+
+def eval_asm_expr(expr_raw: str, pass_num: int, line_no: int) -> int:
+    global g_expr_unresolved, g_expr_has_sym
+    g_expr_unresolved = 0
+    g_expr_has_sym = 0
+    s = trim_ws(expr_raw)
+    if has_kw_prefix(s, "word") == 1 or has_kw_prefix(s, "byte") == 1:
+        s = trim_ws(s[5:])
+    n = len(s)
+    if n == 0:
+        syntax_err(line_no, "expected expression")
+
+    sp = 0
+    cur_val = 0
+    cur_op = 1
+    expect_atom = 1
+    term_sign = 1
+    term_inv = 0
+    i = 0
+
+    while i < n:
+        while i < n and is_ws(ord(s[i])) == 1:
+            i = i + 1
+        if i >= n:
+            break
+        c = ord(s[i])
+
+        if expect_atom == 1:
+            if c == 43:
+                i = i + 1
+            elif c == 45:
+                term_sign = 0 - term_sign
+                i = i + 1
+            elif c == 126:
+                term_inv = 1 - term_inv
+                i = i + 1
+            elif c == 40:
+                if sp >= 12:
+                    syntax_err(line_no, "expression nested too deeply")
+                p_op = cur_op
+                if term_sign < 0:
+                    p_op = p_op + 100
+                if term_inv == 1:
+                    p_op = p_op + 200
+                g_val_stk[sp] = cur_val
+                g_op_stk[sp] = p_op
+                sp = sp + 1
+                cur_val = 0
+                cur_op = 1
+                term_sign = 1
+                term_inv = 0
+                i = i + 1
+            else:
+                atom_val = 0
+                if c == 39 or c == 34:
+                    q_ch = c
+                    i = i + 1
+                    if i >= n:
+                        syntax_err(line_no, "unterminated char literal")
+                    if ord(s[i]) == 92:
+                        i = i + 1
+                        if i >= n:
+                            syntax_err(line_no, "bad char escape")
+                        ec = ord(s[i]) & 255
+                        if ec == 110:
+                            atom_val = 10
+                        elif ec == 114:
+                            atom_val = 13
+                        elif ec == 116:
+                            atom_val = 9
+                        elif ec == 48:
+                            atom_val = 0
+                        else:
+                            atom_val = ec
+                        i = i + 1
+                    else:
+                        atom_val = ord(s[i]) & 255
+                        i = i + 1
+                    if i >= n or ord(s[i]) != q_ch:
+                        syntax_err(line_no, "invalid char constant")
+                    i = i + 1
+                elif c == 36:
+                    if i + 1 < n and ord(s[i + 1]) == 36:
+                        atom_val = g_org_base
+                        i = i + 2
+                    elif i + 1 < n and char_to_digit(ord(s[i + 1])) >= 0:
+                        j_h = i + 1
+                        while j_h < n and is_ident_char(ord(s[j_h])) == 1:
+                            j_h = j_h + 1
+                        atom_val = parse_single_int("0x" + s[i + 1:j_h])
+                        if is_parsed_int_ok() == 0:
+                            syntax_err_tok(line_no, "invalid hex literal", s[i:j_h])
+                        i = j_h
+                    else:
+                        atom_val = g_inst_pc
+                        i = i + 1
+                elif 48 <= c <= 57:
+                    j_n = i
+                    while j_n < n and is_ident_char(ord(s[j_n])) == 1:
+                        j_n = j_n + 1
+                    tok_n = s[i:j_n]
+                    atom_val = parse_single_int(tok_n)
+                    if is_parsed_int_ok() == 0:
+                        syntax_err_tok(line_no, "invalid numeric literal", tok_n)
+                    i = j_n
+                elif is_ident_start(c) == 1:
+                    j_id = i
+                    while j_id < n and is_ident_char(ord(s[j_id])) == 1:
+                        j_id = j_id + 1
+                    tok_id = s[i:j_id]
+                    if get_reg8(tok_id) >= 0 or get_reg16(tok_id) >= 0 or get_sreg(tok_id) >= 0:
+                        syntax_err_tok(line_no, "unexpected register in immediate", tok_id)
+                    fname = expand_sym_name(tok_id)
+                    s_idx = find_sym_slot(fname)
+                    g_expr_has_sym = 1
+                    if s_idx >= 0:
+                        atom_val = mem.read16(g_ws_seg, SYM_BASE_OFF + s_idx * SYM_STRIDE)
+                    else:
+                        if pass_num == 2:
+                            syntax_err_tok(line_no, "undefined symbol", tok_id)
+                        g_expr_unresolved = 1
+                        atom_val = 0
+                    i = j_id
+                else:
+                    syntax_err_tok(line_no, "unexpected token in expression", s[i:])
+
+                if term_inv == 1:
+                    atom_val = (~atom_val) & 65535
+                    term_inv = 0
+                if term_sign < 0:
+                    atom_val = (0 - atom_val) & 65535
+                    term_sign = 1
+                cur_val = apply_bin_op(cur_val, atom_val, cur_op, line_no)
+                expect_atom = 0
+        else:
+            if c == 41:
+                if sp <= 0:
+                    syntax_err(line_no, "unmatched ')'")
+                sp = sp - 1
+                p_val = g_val_stk[sp]
+                p_op = g_op_stk[sp]
+                has_inv = 0
+                has_neg = 0
+                if p_op >= 200:
+                    has_inv = 1
+                    p_op = p_op - 200
+                if p_op >= 100:
+                    has_neg = 1
+                    p_op = p_op - 100
+                sub_v = cur_val
+                if has_inv == 1:
+                    sub_v = (~sub_v) & 65535
+                if has_neg == 1:
+                    sub_v = (0 - sub_v) & 65535
+                cur_val = apply_bin_op(p_val, sub_v, p_op, line_no)
+                i = i + 1
+            elif c == 43:
+                cur_op = 1
+                expect_atom = 1
+                i = i + 1
+            elif c == 45:
+                cur_op = 2
+                expect_atom = 1
+                i = i + 1
+            elif c == 42:
+                cur_op = 3
+                expect_atom = 1
+                i = i + 1
+            elif c == 47:
+                cur_op = 4
+                expect_atom = 1
+                i = i + 1
+                if i < n and ord(s[i]) == 47:
+                    i = i + 1
+            elif c == 37:
+                cur_op = 5
+                expect_atom = 1
+                i = i + 1
+            elif c == 60 and i + 1 < n and ord(s[i + 1]) == 60:
+                cur_op = 6
+                expect_atom = 1
+                i = i + 2
+            elif c == 62 and i + 1 < n and ord(s[i + 1]) == 62:
+                cur_op = 7
+                expect_atom = 1
+                i = i + 2
+            elif c == 38:
+                cur_op = 8
+                expect_atom = 1
+                i = i + 1
+            elif c == 124:
+                cur_op = 9
+                expect_atom = 1
+                i = i + 1
+            elif c == 94:
+                cur_op = 10
+                expect_atom = 1
+                i = i + 1
+            else:
+                syntax_err_tok(line_no, "invalid operator in expression", s[i:])
+
+    if sp != 0 or expect_atom == 1:
+        syntax_err_tok(line_no, "incomplete expression", expr_raw)
+    return cur_val & 65535
+
+
+def parse_mem_op(op_raw: str, pass_num: int, line_no: int) -> int:
+    global g_mem_size, g_mem_seg, g_mem_mod, g_mem_rm
+    global g_mem_disp_sz, g_mem_disp_val, g_mem_is_direct
+
+    s = trim_ws(op_raw)
+    g_mem_size = 0
+    g_mem_seg = -1
+    g_mem_mod = 0
+    g_mem_rm = 0
+    g_mem_disp_sz = 0
+    g_mem_disp_val = 0
+    g_mem_is_direct = 0
+
+    if has_kw_prefix(s, "byte") == 1:
+        g_mem_size = 1
+        s = trim_ws(s[5:])
+    elif has_kw_prefix(s, "word") == 1:
+        g_mem_size = 2
+        s = trim_ws(s[5:])
+
+    if has_kw_prefix(s, "ptr") == 1:
+        s = trim_ws(s[4:])
+
+    if len(s) >= 4 and ord(s[2]) == 58:
+        sr_out = get_sreg(s[:2])
+        if sr_out >= 0:
+            g_mem_seg = sr_out
+            s = trim_ws(s[3:])
+
+    n = len(s)
+    if n < 2 or ord(s[0]) != 91 or ord(s[n - 1]) != 93:
+        return 0
+
+    inner = trim_ws(s[1:n - 1])
+    if len(inner) >= 3 and ord(inner[2]) == 58:
+        sr_in = get_sreg(inner[:2])
+        if sr_in >= 0:
+            g_mem_seg = sr_in
+            inner = trim_ws(inner[3:])
+
+    if len(inner) == 0:
+        syntax_err(line_no, "empty memory operand '[]'")
+
+    has_bx = 0
+    has_bp = 0
+    has_si = 0
+    has_di = 0
+    disp_expr = ""
+
+    in_len = len(inner)
+    p = 0
+    while p < in_len:
+        while p < in_len and is_ws(ord(inner[p])) == 1:
+            p = p + 1
+        if p >= in_len:
+            break
+        sign_ch = "+"
+        if ord(inner[p]) == 43:
+            sign_ch = "+"
+            p = p + 1
+        elif ord(inner[p]) == 45:
+            sign_ch = "-"
+            p = p + 1
+
+        while p < in_len and is_ws(ord(inner[p])) == 1:
+            p = p + 1
+        t_start = p
+        p_depth = 0
+        while p < in_len:
+            ch = ord(inner[p])
+            if ch == 40:
+                p_depth = p_depth + 1
+            elif ch == 41 and p_depth > 0:
+                p_depth = p_depth - 1
+            elif p_depth == 0 and (ch == 43 or ch == 45):
+                break
+            p = p + 1
+
+        term = trim_ws(inner[t_start:p])
+        if len(term) == 0:
+            syntax_err_tok(line_no, "malformed memory operand", op_raw)
+
+        r16 = get_reg16(term)
+        if get_reg8(term) >= 0:
+            syntax_err_tok(line_no, "8-bit register in 16-bit address", term)
+        if r16 >= 0:
+            if sign_ch == "-":
+                syntax_err_tok(line_no, "cannot subtract register", term)
+            if r16 == 3 and has_bx == 0:
+                has_bx = 1
+            elif r16 == 5 and has_bp == 0:
+                has_bp = 1
+            elif r16 == 6 and has_si == 0:
+                has_si = 1
+            elif r16 == 7 and has_di == 0:
+                has_di = 1
+            else:
+                syntax_err_tok(line_no, "invalid 16-bit base/index register", term)
+        else:
+            if len(disp_expr) == 0:
+                if sign_ch == "-":
+                    disp_expr = "-" + term
+                else:
+                    disp_expr = term
+            else:
+                disp_expr = disp_expr + sign_ch + term
+
+    if (has_bx + has_bp) > 1 or (has_si + has_di) > 1:
+        syntax_err_tok(line_no, "invalid base/index register pair", op_raw)
+
+    reg_combo = (has_bx * 8) + (has_bp * 4) + (has_si * 2) + has_di
+    if reg_combo == 0:
+        g_mem_is_direct = 1
+        g_mem_mod = 0
+        g_mem_rm = 6
+        g_mem_disp_sz = 2
+        g_mem_disp_val = eval_asm_expr(disp_expr, pass_num, line_no)
+        return 1
+
+    if reg_combo == 10:
+        g_mem_rm = 0
+    elif reg_combo == 9:
+        g_mem_rm = 1
+    elif reg_combo == 6:
+        g_mem_rm = 2
+    elif reg_combo == 5:
+        g_mem_rm = 3
+    elif reg_combo == 2:
+        g_mem_rm = 4
+    elif reg_combo == 1:
+        g_mem_rm = 5
+    elif reg_combo == 4:
+        g_mem_rm = 6
+    elif reg_combo == 8:
+        g_mem_rm = 7
+    else:
+        syntax_err_tok(line_no, "invalid addressing mode", op_raw)
+
+    if len(disp_expr) == 0:
+        if g_mem_rm == 6:
+            g_mem_mod = 1
+            g_mem_disp_sz = 1
+            g_mem_disp_val = 0
+        else:
+            g_mem_mod = 0
+            g_mem_disp_sz = 0
+            g_mem_disp_val = 0
+    elif check_pure_int8(disp_expr) == 1:
+        dv = parse_single_int(disp_expr)
+        if dv == 0 and g_mem_rm != 6:
+            g_mem_mod = 0
+            g_mem_disp_sz = 0
+            g_mem_disp_val = 0
+        else:
+            g_mem_mod = 1
+            g_mem_disp_sz = 1
+            g_mem_disp_val = dv & 255
+    else:
+        g_mem_mod = 2
+        g_mem_disp_sz = 2
+        g_mem_disp_val = eval_asm_expr(disp_expr, pass_num, line_no)
+
+    return 1
+
+
+def emit_mem_modrm(opcode: int, reg_field: int, pass_num: int, line_no: int):
+    if g_mem_seg >= 0:
+        emit_byte(get_seg_prefix(g_mem_seg), pass_num, line_no)
+    emit_byte(opcode, pass_num, line_no)
+    modrm = cpu.shl(g_mem_mod & 3, 6) | cpu.shl(reg_field & 7, 3) | (g_mem_rm & 7)
+    emit_byte(modrm, pass_num, line_no)
+    if g_mem_disp_sz == 1:
+        emit_byte(g_mem_disp_val & 255, pass_num, line_no)
+    elif g_mem_disp_sz == 2:
+        emit_word(g_mem_disp_val, pass_num, line_no)
+
+
+def emit_mem_imm_op(opcode: int, subop: int, imm_val: int, imm_bytes: int,
+                    ms_seg: int, ms_mod: int, ms_rm: int, ms_dsz: int, ms_dval: int,
+                    pass_num: int, line_no: int):
+    if ms_seg >= 0:
+        emit_byte(get_seg_prefix(ms_seg), pass_num, line_no)
+    emit_byte(opcode, pass_num, line_no)
+    emit_byte(cpu.shl(ms_mod & 3, 6) | cpu.shl(subop & 7, 3) | (ms_rm & 7), pass_num, line_no)
+    if ms_dsz == 1:
+        emit_byte(ms_dval & 255, pass_num, line_no)
+    elif ms_dsz == 2:
+        emit_word(ms_dval, pass_num, line_no)
+    if imm_bytes == 1:
+        emit_byte(imm_val & 255, pass_num, line_no)
+    else:
+        emit_word(imm_val, pass_num, line_no)
+
+
+def emit_reg_modrm(opcode: int, reg_field: int, rm_reg: int, pass_num: int, line_no: int):
+    emit_byte(opcode, pass_num, line_no)
+    emit_byte(0xC0 | cpu.shl(reg_field & 7, 3) | (rm_reg & 7), pass_num, line_no)
+
+
+def emit_db_directive(args_raw: str, pass_num: int, line_no: int):
+    s = trim_ws(args_raw)
+    n = len(s)
+    if n == 0:
+        syntax_err(line_no, "'db' requires operand")
+    pos = 0
+    while pos < n:
+        c_pos = find_top_comma(s, pos)
+        if c_pos < 0:
+            item = trim_ws(s[pos:])
+            pos = n
+        else:
+            item = trim_ws(s[pos:c_pos])
+            pos = c_pos + 1
+        ilen = len(item)
+        if ilen == 0:
+            syntax_err(line_no, "empty item in 'db'")
+        q0 = ord(item[0])
+        if (q0 == 34 or q0 == 39) and ilen >= 2 and ord(item[ilen - 1]) == q0:
+            k = 1
+            while k < ilen - 1:
+                ch = ord(item[k]) & 255
+                if ch == 92 and k + 1 < ilen - 1:
+                    esc = ord(item[k + 1]) & 255
+                    if esc == 110:
+                        emit_byte(10, pass_num, line_no)
+                        k = k + 2
+                    elif esc == 114:
+                        emit_byte(13, pass_num, line_no)
+                        k = k + 2
+                    elif esc == 116:
+                        emit_byte(9, pass_num, line_no)
+                        k = k + 2
+                    elif esc == 48:
+                        emit_byte(0, pass_num, line_no)
+                        k = k + 2
+                    elif esc == 120 and k + 3 < ilen - 1:
+                        d_hi = char_to_digit(ord(item[k + 2]))
+                        d_lo = char_to_digit(ord(item[k + 3]))
+                        if d_hi < 0 or d_lo < 0:
+                            syntax_err(line_no, "invalid \\x escape")
+                        emit_byte(cpu.shl(d_hi, 4) | d_lo, pass_num, line_no)
+                        k = k + 4
+                    else:
+                        emit_byte(esc, pass_num, line_no)
+                        k = k + 2
+                else:
+                    emit_byte(ch, pass_num, line_no)
+                    k = k + 1
+        else:
+            v = eval_asm_expr(item, pass_num, line_no)
+            emit_byte(v & 255, pass_num, line_no)
+
+
+def emit_dw_directive(args_raw: str, pass_num: int, line_no: int):
+    s = trim_ws(args_raw)
+    n = len(s)
+    if n == 0:
+        syntax_err(line_no, "'dw' requires operand")
+    pos = 0
+    while pos < n:
+        c_pos = find_top_comma(s, pos)
+        if c_pos < 0:
+            item = trim_ws(s[pos:])
+            pos = n
+        else:
+            item = trim_ws(s[pos:c_pos])
+            pos = c_pos + 1
+        if len(item) == 0:
+            syntax_err(line_no, "empty item in 'dw'")
+        v = eval_asm_expr(item, pass_num, line_no)
+        emit_word(v, pass_num, line_no)
+
+
+def emit_short_rel(opcode: int, target_expr: str, pass_num: int, line_no: int):
+    target = eval_asm_expr(target_expr, pass_num, line_no)
+    next_pc = (g_pc + 2) & 65535
+    rel = to_signed16((target - next_pc) & 65535)
+    if pass_num == 2 and (rel < -128 or rel > 127):
+        syntax_err_tok(line_no, "short jump out of range", target_expr)
+    emit_byte(opcode, pass_num, line_no)
+    emit_byte(rel & 255, pass_num, line_no)
+
+
+def encode_mov(a1: str, a2: str, pass_num: int, line_no: int):
+    if len(a1) == 0 or len(a2) == 0:
+        syntax_err(line_no, "'mov' requires 2 operands")
+
+    r8_1 = get_reg8(a1)
+    r8_2 = get_reg8(a2)
+    r16_1 = get_reg16(a1)
+    r16_2 = get_reg16(a2)
+    sr_1 = get_sreg(a1)
+    sr_2 = get_sreg(a2)
+
+    if sr_1 >= 0:
+        if sr_1 == 1:
+            syntax_err(line_no, "cannot 'mov' into CS")
+        if r16_2 >= 0:
+            emit_reg_modrm(0x8E, sr_1, r16_2, pass_num, line_no)
+            return
+        if parse_mem_op(a2, pass_num, line_no) == 1:
+            emit_mem_modrm(0x8E, sr_1, pass_num, line_no)
+            return
+        syntax_err_tok(line_no, "invalid operand for segment mov", a2)
+
+    if sr_2 >= 0:
+        if r16_1 >= 0:
+            emit_reg_modrm(0x8C, sr_2, r16_1, pass_num, line_no)
+            return
+        if parse_mem_op(a1, pass_num, line_no) == 1:
+            emit_mem_modrm(0x8C, sr_2, pass_num, line_no)
+            return
+        syntax_err_tok(line_no, "invalid destination for segment mov", a1)
+
+    if r8_1 >= 0:
+        if r8_2 >= 0:
+            emit_reg_modrm(0x88, r8_2, r8_1, pass_num, line_no)
+            return
+        if r16_2 >= 0:
+            syntax_err(line_no, "register size mismatch in 'mov'")
+        if parse_mem_op(a2, pass_num, line_no) == 1:
+            if g_mem_size == 2:
+                syntax_err(line_no, "operand size mismatch in 'mov'")
+            if r8_1 == 0 and g_mem_is_direct == 1:
+                if g_mem_seg >= 0:
+                    emit_byte(get_seg_prefix(g_mem_seg), pass_num, line_no)
+                emit_byte(0xA0, pass_num, line_no)
+                emit_word(g_mem_disp_val, pass_num, line_no)
+                return
+            emit_mem_modrm(0x8A, r8_1, pass_num, line_no)
+            return
+        imm8 = eval_asm_expr(a2, pass_num, line_no)
+        emit_byte(0xB0 + r8_1, pass_num, line_no)
+        emit_byte(imm8 & 255, pass_num, line_no)
+        return
+
+    if r16_1 >= 0:
+        if r16_2 >= 0:
+            emit_reg_modrm(0x89, r16_2, r16_1, pass_num, line_no)
+            return
+        if r8_2 >= 0:
+            syntax_err(line_no, "register size mismatch in 'mov'")
+        if parse_mem_op(a2, pass_num, line_no) == 1:
+            if g_mem_size == 1:
+                syntax_err(line_no, "operand size mismatch in 'mov'")
+            if r16_1 == 0 and g_mem_is_direct == 1:
+                if g_mem_seg >= 0:
+                    emit_byte(get_seg_prefix(g_mem_seg), pass_num, line_no)
+                emit_byte(0xA1, pass_num, line_no)
+                emit_word(g_mem_disp_val, pass_num, line_no)
+                return
+            emit_mem_modrm(0x8B, r16_1, pass_num, line_no)
+            return
+        imm16 = eval_asm_expr(a2, pass_num, line_no)
+        emit_byte(0xB8 + r16_1, pass_num, line_no)
+        emit_word(imm16, pass_num, line_no)
+        return
+
+    if parse_mem_op(a1, pass_num, line_no) == 1:
+        if r8_2 >= 0:
+            if g_mem_size == 2:
+                syntax_err(line_no, "operand size mismatch in 'mov'")
+            if r8_2 == 0 and g_mem_is_direct == 1:
+                if g_mem_seg >= 0:
+                    emit_byte(get_seg_prefix(g_mem_seg), pass_num, line_no)
+                emit_byte(0xA2, pass_num, line_no)
+                emit_word(g_mem_disp_val, pass_num, line_no)
+                return
+            emit_mem_modrm(0x88, r8_2, pass_num, line_no)
+            return
+        if r16_2 >= 0:
+            if g_mem_size == 1:
+                syntax_err(line_no, "operand size mismatch in 'mov'")
+            if r16_2 == 0 and g_mem_is_direct == 1:
+                if g_mem_seg >= 0:
+                    emit_byte(get_seg_prefix(g_mem_seg), pass_num, line_no)
+                emit_byte(0xA3, pass_num, line_no)
+                emit_word(g_mem_disp_val, pass_num, line_no)
+                return
+            emit_mem_modrm(0x89, r16_2, pass_num, line_no)
+            return
+        msz = g_mem_size
+        ms_seg = g_mem_seg
+        ms_mod = g_mem_mod
+        ms_rm = g_mem_rm
+        ms_dsz = g_mem_disp_sz
+        ms_dval = g_mem_disp_val
+        if parse_mem_op(a2, pass_num, line_no) == 1:
+            syntax_err(line_no, "memory-to-memory 'mov' is invalid")
+        if msz == 0:
+            if has_kw_prefix(a2, "byte") == 1:
+                msz = 1
+            elif has_kw_prefix(a2, "word") == 1:
+                msz = 2
+        if msz == 0:
+            syntax_err_tok(line_no, "operation size ('byte'/'word') required for", a1)
+        imm_m = eval_asm_expr(a2, pass_num, line_no)
+        if msz == 1:
+            emit_mem_imm_op(0xC6, 0, imm_m, 1, ms_seg, ms_mod, ms_rm, ms_dsz, ms_dval, pass_num, line_no)
+        else:
+            emit_mem_imm_op(0xC7, 0, imm_m, 2, ms_seg, ms_mod, ms_rm, ms_dsz, ms_dval, pass_num, line_no)
+        return
+
+    syntax_err_tok(line_no, "invalid destination in 'mov'", a1)
+
+
+def encode_alu(alu_idx: int, a1: str, a2: str, pass_num: int, line_no: int):
+    if len(a1) == 0 or len(a2) == 0:
+        syntax_err(line_no, "ALU instruction requires 2 operands")
+    base = alu_idx * 8
+    r8_1 = get_reg8(a1)
+    r8_2 = get_reg8(a2)
+    r16_1 = get_reg16(a1)
+    r16_2 = get_reg16(a2)
+
+    if r8_1 >= 0:
+        if r8_2 >= 0:
+            emit_reg_modrm(base, r8_2, r8_1, pass_num, line_no)
+            return
+        if r16_2 >= 0:
+            syntax_err(line_no, "register size mismatch")
+        if parse_mem_op(a2, pass_num, line_no) == 1:
+            emit_mem_modrm(base + 2, r8_1, pass_num, line_no)
+            return
+        imm8 = eval_asm_expr(a2, pass_num, line_no)
+        if r8_1 == 0:
+            emit_byte(base + 4, pass_num, line_no)
+            emit_byte(imm8 & 255, pass_num, line_no)
+            return
+        emit_reg_modrm(0x80, alu_idx, r8_1, pass_num, line_no)
+        emit_byte(imm8 & 255, pass_num, line_no)
+        return
+
+    if r16_1 >= 0:
+        if r16_2 >= 0:
+            emit_reg_modrm(base + 1, r16_2, r16_1, pass_num, line_no)
+            return
+        if r8_2 >= 0:
+            syntax_err(line_no, "register size mismatch")
+        if parse_mem_op(a2, pass_num, line_no) == 1:
+            emit_mem_modrm(base + 3, r16_1, pass_num, line_no)
+            return
+        if check_pure_int8(a2) == 1:
+            imm_s8 = parse_single_int(a2)
+            emit_reg_modrm(0x83, alu_idx, r16_1, pass_num, line_no)
+            emit_byte(imm_s8 & 255, pass_num, line_no)
+            return
+        imm16 = eval_asm_expr(a2, pass_num, line_no)
+        if r16_1 == 0:
+            emit_byte(base + 5, pass_num, line_no)
+            emit_word(imm16, pass_num, line_no)
+            return
+        emit_reg_modrm(0x81, alu_idx, r16_1, pass_num, line_no)
+        emit_word(imm16, pass_num, line_no)
+        return
+
+    if parse_mem_op(a1, pass_num, line_no) == 1:
+        if r8_2 >= 0:
+            emit_mem_modrm(base, r8_2, pass_num, line_no)
+            return
+        if r16_2 >= 0:
+            emit_mem_modrm(base + 1, r16_2, pass_num, line_no)
+            return
+        msz = g_mem_size
+        if msz == 0:
+            syntax_err_tok(line_no, "operation size ('byte'/'word') required for", a1)
+        ms_seg = g_mem_seg
+        ms_mod = g_mem_mod
+        ms_rm = g_mem_rm
+        ms_dsz = g_mem_disp_sz
+        ms_dval = g_mem_disp_val
+        if msz == 1:
+            imm_b = eval_asm_expr(a2, pass_num, line_no)
+            emit_mem_imm_op(0x80, alu_idx, imm_b, 1, ms_seg, ms_mod, ms_rm, ms_dsz, ms_dval, pass_num, line_no)
+            return
+        if check_pure_int8(a2) == 1:
+            imm_s = parse_single_int(a2)
+            emit_mem_imm_op(0x83, alu_idx, imm_s, 1, ms_seg, ms_mod, ms_rm, ms_dsz, ms_dval, pass_num, line_no)
+            return
+        imm_w = eval_asm_expr(a2, pass_num, line_no)
+        emit_mem_imm_op(0x81, alu_idx, imm_w, 2, ms_seg, ms_mod, ms_rm, ms_dsz, ms_dval, pass_num, line_no)
+        return
+
+    syntax_err_tok(line_no, "invalid destination operand", a1)
+
+
+def encode_test(a1: str, a2: str, pass_num: int, line_no: int):
+    if len(a1) == 0 or len(a2) == 0:
+        syntax_err(line_no, "'test' requires 2 operands")
+    r8_1 = get_reg8(a1)
+    r8_2 = get_reg8(a2)
+    r16_1 = get_reg16(a1)
+    r16_2 = get_reg16(a2)
+
+    if r8_1 >= 0:
+        if r8_2 >= 0:
+            emit_reg_modrm(0x84, r8_2, r8_1, pass_num, line_no)
+            return
+        if parse_mem_op(a2, pass_num, line_no) == 1:
+            emit_mem_modrm(0x84, r8_1, pass_num, line_no)
+            return
+        imm8 = eval_asm_expr(a2, pass_num, line_no)
+        if r8_1 == 0:
+            emit_byte(0xA8, pass_num, line_no)
+            emit_byte(imm8 & 255, pass_num, line_no)
+            return
+        emit_reg_modrm(0xF6, 0, r8_1, pass_num, line_no)
+        emit_byte(imm8 & 255, pass_num, line_no)
+        return
+
+    if r16_1 >= 0:
+        if r16_2 >= 0:
+            emit_reg_modrm(0x85, r16_2, r16_1, pass_num, line_no)
+            return
+        if parse_mem_op(a2, pass_num, line_no) == 1:
+            emit_mem_modrm(0x85, r16_1, pass_num, line_no)
+            return
+        imm16 = eval_asm_expr(a2, pass_num, line_no)
+        if r16_1 == 0:
+            emit_byte(0xA9, pass_num, line_no)
+            emit_word(imm16, pass_num, line_no)
+            return
+        emit_reg_modrm(0xF7, 0, r16_1, pass_num, line_no)
+        emit_word(imm16, pass_num, line_no)
+        return
+
+    if parse_mem_op(a1, pass_num, line_no) == 1:
+        if r8_2 >= 0:
+            emit_mem_modrm(0x84, r8_2, pass_num, line_no)
+            return
+        if r16_2 >= 0:
+            emit_mem_modrm(0x85, r16_2, pass_num, line_no)
+            return
+        msz = g_mem_size
+        if msz == 0:
+            syntax_err(line_no, "operation size ('byte'/'word') required for 'test'")
+        ms_seg = g_mem_seg
+        ms_mod = g_mem_mod
+        ms_rm = g_mem_rm
+        ms_dsz = g_mem_disp_sz
+        ms_dval = g_mem_disp_val
+        imm_t = eval_asm_expr(a2, pass_num, line_no)
+        if msz == 1:
+            emit_mem_imm_op(0xF6, 0, imm_t, 1, ms_seg, ms_mod, ms_rm, ms_dsz, ms_dval, pass_num, line_no)
+        else:
+            emit_mem_imm_op(0xF7, 0, imm_t, 2, ms_seg, ms_mod, ms_rm, ms_dsz, ms_dval, pass_num, line_no)
+        return
+
+    syntax_err_tok(line_no, "invalid operand for 'test'", a1)
+
+
+def encode_jcc(cc: int, raw_target: str, pass_num: int, line_no: int):
+    t = trim_ws(raw_target)
+    if len(t) == 0:
+        syntax_err(line_no, "conditional jump requires target")
+    if has_kw_prefix(t, "short") == 1:
+        emit_short_rel(0x70 + cc, trim_ws(t[6:]), pass_num, line_no)
+        return
+    if has_kw_prefix(t, "near") == 1:
+        dest_n = eval_asm_expr(trim_ws(t[5:]), pass_num, line_no)
+        rel16_n = (dest_n - ((g_pc + 4) & 65535)) & 65535
+        emit_byte(0x0F, pass_num, line_no)
+        emit_byte(0x80 + cc, pass_num, line_no)
+        emit_word(rel16_n, pass_num, line_no)
+        return
+
+    use_short = 0
+    if is_ident_start(ord(t[0])) == 1:
+        k_ch = 1
+        all_id = 1
+        while k_ch < len(t):
+            if is_ident_char(ord(t[k_ch])) == 0:
+                all_id = 0
+                break
+            k_ch = k_ch + 1
+        if all_id == 1:
+            s_idx = find_sym_slot(expand_sym_name(t))
+            if s_idx >= 0:
+                s_flags = mem.read16(g_ws_seg, SYM_BASE_OFF + s_idx * SYM_STRIDE + 2)
+                s_def_line = cpu.shr(s_flags, 1)
+                if (s_flags & 1) == 0 and s_def_line > 0 and s_def_line < line_no:
+                    s_addr = mem.read16(g_ws_seg, SYM_BASE_OFF + s_idx * SYM_STRIDE)
+                    s_rel = to_signed16((s_addr - ((g_pc + 2) & 65535)) & 65535)
+                    if -128 <= s_rel <= 127:
+                        use_short = 1
+
+    if use_short == 1:
+        emit_short_rel(0x70 + cc, t, pass_num, line_no)
+        return
+
+    dest = eval_asm_expr(t, pass_num, line_no)
+    rel16 = (dest - ((g_pc + 4) & 65535)) & 65535
+    emit_byte(0x0F, pass_num, line_no)
+    emit_byte(0x80 + cc, pass_num, line_no)
+    emit_word(rel16, pass_num, line_no)
+
+
+def process_inst_core(op: str, raw_args: str, pass_num: int, line_no: int):
+    global g_pc, g_org_base, g_in_bss
+
+    if op == "bits":
+        if eval_asm_expr(raw_args, pass_num, line_no) != 16:
+            syntax_err(line_no, "only 16-bit mode is supported")
+        return
+
+    if op == "org":
+        new_pc = eval_asm_expr(raw_args, pass_num, line_no)
+        if g_out_len == 0 and g_pending_zeros == 0:
+            g_org_base = new_pc
+        g_pc = new_pc
+        return
+
+    if op == "section" or op == "segment":
+        sec_s = trim_ws(raw_args).lower()
+        if sec_s.startswith(".bss") or sec_s == "bss":
+            g_in_bss = 1
+            if sec_s.find("align=1") < 0:
+                g_pc = (g_pc + 3) & 65532
+        else:
+            g_in_bss = 0
+        return
+
+    if op == "db":
+        emit_db_directive(raw_args, pass_num, line_no)
+        return
+
+    if op == "dw":
+        emit_dw_directive(raw_args, pass_num, line_no)
+        return
+
+    if op == "resb":
+        cnt_b = eval_asm_expr(raw_args, pass_num, line_no)
+        if g_expr_unresolved == 1:
+            syntax_err(line_no, "'resb' count cannot forward-reference")
+        reserve_space(cnt_b, line_no)
+        return
+
+    if op == "resw":
+        cnt_w = eval_asm_expr(raw_args, pass_num, line_no)
+        if g_expr_unresolved == 1:
+            syntax_err(line_no, "'resw' count cannot forward-reference")
+        reserve_space(cnt_w * 2, line_no)
+        return
+
+    rep_p = get_rep_prefix(op)
+    if rep_p >= 0:
+        emit_byte(rep_p, pass_num, line_no)
+        if len(raw_args) > 0:
+            sub_op = split_first_word(raw_args, 0).lower()
+            sub_sop = get_simple_op(sub_op)
+            if sub_sop < 0:
+                syntax_err_tok(line_no, "invalid string instruction", sub_op)
+            emit_byte(sub_sop, pass_num, line_no)
+        return
+
+    sop = get_simple_op(op)
+    if sop >= 0:
+        if len(raw_args) != 0:
+            syntax_err_tok(line_no, "instruction takes no operands", op)
+        emit_byte(sop, pass_num, line_no)
+        return
+
+    if op == "ret" or op == "retn":
+        if len(raw_args) == 0:
+            emit_byte(0xC3, pass_num, line_no)
+        else:
+            emit_byte(0xC2, pass_num, line_no)
+            emit_word(eval_asm_expr(raw_args, pass_num, line_no), pass_num, line_no)
+        return
+
+    if op == "retf":
+        if len(raw_args) == 0:
+            emit_byte(0xCB, pass_num, line_no)
+        else:
+            emit_byte(0xCA, pass_num, line_no)
+            emit_word(eval_asm_expr(raw_args, pass_num, line_no), pass_num, line_no)
+        return
+
+    c_pos = find_top_comma(raw_args, 0)
+    a1 = ""
+    a2 = ""
+    a3 = ""
+    if c_pos < 0:
+        a1 = trim_ws(raw_args)
+    else:
+        a1 = trim_ws(raw_args[:c_pos])
+        c2_pos = find_top_comma(raw_args, c_pos + 1)
+        if c2_pos < 0:
+            a2 = trim_ws(raw_args[c_pos + 1:])
+        else:
+            a2 = trim_ws(raw_args[c_pos + 1:c2_pos])
+            a3 = trim_ws(raw_args[c2_pos + 1:])
+            if op != "imul" or find_top_comma(raw_args, c2_pos + 1) >= 0:
+                syntax_err_tok(line_no, "too many operands for", op)
+
+    if op == "push":
+        if len(a1) == 0 or len(a2) != 0:
+            syntax_err(line_no, "'push' requires 1 operand")
+        r16 = get_reg16(a1)
+        if r16 >= 0:
+            emit_byte(0x50 + r16, pass_num, line_no)
+            return
+        sr = get_sreg(a1)
+        if sr >= 0:
+            emit_byte(0x06 + sr * 8, pass_num, line_no)
+            return
+        if get_reg8(a1) >= 0:
+            syntax_err_tok(line_no, "cannot push 8-bit register", a1)
+        if parse_mem_op(a1, pass_num, line_no) == 1:
+            if g_mem_size == 1:
+                syntax_err(line_no, "cannot push byte memory operand")
+            emit_mem_modrm(0xFF, 6, pass_num, line_no)
+            return
+        if has_kw_prefix(a1, "byte") == 1:
+            emit_byte(0x6A, pass_num, line_no)
+            emit_byte(eval_asm_expr(a1[5:], pass_num, line_no) & 255, pass_num, line_no)
+            return
+        emit_byte(0x68, pass_num, line_no)
+        emit_word(eval_asm_expr(a1, pass_num, line_no), pass_num, line_no)
+        return
+
+    if op == "pop":
+        if len(a1) == 0 or len(a2) != 0:
+            syntax_err(line_no, "'pop' requires 1 operand")
+        r16 = get_reg16(a1)
+        if r16 >= 0:
+            emit_byte(0x58 + r16, pass_num, line_no)
+            return
+        sr = get_sreg(a1)
+        if sr >= 0:
+            if sr == 1:
+                syntax_err(line_no, "'pop cs' is invalid")
+            emit_byte(0x07 + sr * 8, pass_num, line_no)
+            return
+        if parse_mem_op(a1, pass_num, line_no) == 1:
+            if g_mem_size == 1:
+                syntax_err(line_no, "cannot pop byte memory operand")
+            emit_mem_modrm(0x8F, 0, pass_num, line_no)
+            return
+        syntax_err_tok(line_no, "invalid operand for 'pop'", a1)
+
+    if op == "mov":
+        encode_mov(a1, a2, pass_num, line_no)
+        return
+
+    alu_idx = get_alu_idx(op)
+    if alu_idx >= 0:
+        encode_alu(alu_idx, a1, a2, pass_num, line_no)
+        return
+
+    if op == "test":
+        encode_test(a1, a2, pass_num, line_no)
+        return
+
+    if op == "inc" or op == "dec":
+        if len(a1) == 0 or len(a2) != 0:
+            syntax_err_tok(line_no, "requires 1 operand", op)
+        sub_id = 0
+        if op == "dec":
+            sub_id = 1
+        r16 = get_reg16(a1)
+        if r16 >= 0:
+            emit_byte(0x40 + sub_id * 8 + r16, pass_num, line_no)
+            return
+        r8 = get_reg8(a1)
+        if r8 >= 0:
+            emit_reg_modrm(0xFE, sub_id, r8, pass_num, line_no)
+            return
+        if parse_mem_op(a1, pass_num, line_no) == 1:
+            if g_mem_size == 0:
+                syntax_err_tok(line_no, "operation size required for", a1)
+            if g_mem_size == 1:
+                emit_mem_modrm(0xFE, sub_id, pass_num, line_no)
+            else:
+                emit_mem_modrm(0xFF, sub_id, pass_num, line_no)
+            return
+        syntax_err_tok(line_no, "invalid operand", a1)
+
+    un_sub = get_unary_subop(op)
+    if un_sub >= 0:
+        if op == "imul" and len(a2) != 0:
+            rd = get_reg16(a1)
+            if rd < 0:
+                syntax_err_tok(line_no, "invalid destination in 'imul'", a1)
+            src_op = a2
+            imm_op = a3
+            if len(a3) == 0:
+                src_op = a1
+                imm_op = a2
+            rs = get_reg16(src_op)
+            if check_pure_int8(imm_op) == 1:
+                iv8 = parse_single_int(imm_op) & 255
+                if rs >= 0:
+                    emit_reg_modrm(0x6B, rd, rs, pass_num, line_no)
+                    emit_byte(iv8, pass_num, line_no)
+                    return
+                if parse_mem_op(src_op, pass_num, line_no) == 1:
+                    emit_mem_modrm(0x6B, rd, pass_num, line_no)
+                    emit_byte(iv8, pass_num, line_no)
+                    return
+            else:
+                iv16 = eval_asm_expr(imm_op, pass_num, line_no)
+                if rs >= 0:
+                    emit_reg_modrm(0x69, rd, rs, pass_num, line_no)
+                    emit_word(iv16, pass_num, line_no)
+                    return
+                if parse_mem_op(src_op, pass_num, line_no) == 1:
+                    emit_mem_modrm(0x69, rd, pass_num, line_no)
+                    emit_word(iv16, pass_num, line_no)
+                    return
+            syntax_err(line_no, "invalid operands in 'imul'")
+
+        if len(a1) == 0 or len(a2) != 0:
+            syntax_err_tok(line_no, "requires 1 operand", op)
+        r16 = get_reg16(a1)
+        if r16 >= 0:
+            emit_reg_modrm(0xF7, un_sub, r16, pass_num, line_no)
+            return
+        r8 = get_reg8(a1)
+        if r8 >= 0:
+            emit_reg_modrm(0xF6, un_sub, r8, pass_num, line_no)
+            return
+        if parse_mem_op(a1, pass_num, line_no) == 1:
+            if g_mem_size == 0:
+                syntax_err_tok(line_no, "operation size required for", op)
+            if g_mem_size == 1:
+                emit_mem_modrm(0xF6, un_sub, pass_num, line_no)
+            else:
+                emit_mem_modrm(0xF7, un_sub, pass_num, line_no)
+            return
+        syntax_err_tok(line_no, "invalid operand", a1)
+
+    sh_sub = get_shift_subop(op)
+    if sh_sub >= 0:
+        cnt_s = a2
+        if len(cnt_s) == 0:
+            cnt_s = "1"
+        r16 = get_reg16(a1)
+        r8 = get_reg8(a1)
+        is_cl = 0
+        if get_reg8(cnt_s) == 1:
+            is_cl = 1
+        if r16 >= 0:
+            if cnt_s == "1":
+                emit_reg_modrm(0xD1, sh_sub, r16, pass_num, line_no)
+            elif is_cl == 1:
+                emit_reg_modrm(0xD3, sh_sub, r16, pass_num, line_no)
+            else:
+                sh_imm = eval_asm_expr(cnt_s, pass_num, line_no) & 255
+                emit_reg_modrm(0xC1, sh_sub, r16, pass_num, line_no)
+                emit_byte(sh_imm, pass_num, line_no)
+            return
+        if r8 >= 0:
+            if cnt_s == "1":
+                emit_reg_modrm(0xD0, sh_sub, r8, pass_num, line_no)
+            elif is_cl == 1:
+                emit_reg_modrm(0xD2, sh_sub, r8, pass_num, line_no)
+            else:
+                sh_imm8 = eval_asm_expr(cnt_s, pass_num, line_no) & 255
+                emit_reg_modrm(0xC0, sh_sub, r8, pass_num, line_no)
+                emit_byte(sh_imm8, pass_num, line_no)
+            return
+        if parse_mem_op(a1, pass_num, line_no) == 1:
+            if g_mem_size == 0:
+                syntax_err_tok(line_no, "operation size required for", op)
+            is_w = 0
+            if g_mem_size == 2:
+                is_w = 1
+            if cnt_s == "1":
+                emit_mem_modrm(0xD0 + is_w, sh_sub, pass_num, line_no)
+            elif is_cl == 1:
+                emit_mem_modrm(0xD2 + is_w, sh_sub, pass_num, line_no)
+            else:
+                ms_seg = g_mem_seg
+                ms_mod = g_mem_mod
+                ms_rm = g_mem_rm
+                ms_dsz = g_mem_disp_sz
+                ms_dval = g_mem_disp_val
+                sh_m = eval_asm_expr(cnt_s, pass_num, line_no) & 255
+                emit_mem_imm_op(0xC0 + is_w, sh_sub, sh_m, 1, ms_seg, ms_mod, ms_rm, ms_dsz, ms_dval, pass_num, line_no)
+            return
+        syntax_err_tok(line_no, "invalid target for shift", a1)
+
+    if op == "xchg":
+        r16_1 = get_reg16(a1)
+        r16_2 = get_reg16(a2)
+        if r16_1 >= 0 and r16_2 >= 0:
+            if r16_1 == 0:
+                emit_byte(0x90 + r16_2, pass_num, line_no)
+            elif r16_2 == 0:
+                emit_byte(0x90 + r16_1, pass_num, line_no)
+            else:
+                emit_reg_modrm(0x87, r16_2, r16_1, pass_num, line_no)
+            return
+        r8_1 = get_reg8(a1)
+        r8_2 = get_reg8(a2)
+        if r8_1 >= 0 and r8_2 >= 0:
+            emit_reg_modrm(0x86, r8_2, r8_1, pass_num, line_no)
+            return
+        syntax_err(line_no, "invalid operands for 'xchg'")
+
+    if op == "lea":
+        r16_1 = get_reg16(a1)
+        if r16_1 < 0 or parse_mem_op(a2, pass_num, line_no) == 0:
+            syntax_err(line_no, "'lea' requires reg16, [mem]")
+        emit_mem_modrm(0x8D, r16_1, pass_num, line_no)
+        return
+
+    if op == "in":
+        r8_in = get_reg8(a1)
+        r16_in = get_reg16(a1)
+        if get_reg16(a2) == 2:
+            if r8_in == 0:
+                emit_byte(0xEC, pass_num, line_no)
+                return
+            if r16_in == 0:
+                emit_byte(0xED, pass_num, line_no)
+                return
+        if r8_in == 0:
+            emit_byte(0xE4, pass_num, line_no)
+            emit_byte(eval_asm_expr(a2, pass_num, line_no) & 255, pass_num, line_no)
+            return
+        if r16_in == 0:
+            emit_byte(0xE5, pass_num, line_no)
+            emit_byte(eval_asm_expr(a2, pass_num, line_no) & 255, pass_num, line_no)
+            return
+        syntax_err(line_no, "invalid operands for 'in'")
+
+    if op == "out":
+        r8_out = get_reg8(a2)
+        r16_out = get_reg16(a2)
+        if get_reg16(a1) == 2:
+            if r8_out == 0:
+                emit_byte(0xEE, pass_num, line_no)
+                return
+            if r16_out == 0:
+                emit_byte(0xEF, pass_num, line_no)
+                return
+        if r8_out == 0:
+            emit_byte(0xE6, pass_num, line_no)
+            emit_byte(eval_asm_expr(a1, pass_num, line_no) & 255, pass_num, line_no)
+            return
+        if r16_out == 0:
+            emit_byte(0xE7, pass_num, line_no)
+            emit_byte(eval_asm_expr(a1, pass_num, line_no) & 255, pass_num, line_no)
+            return
+        syntax_err(line_no, "invalid operands for 'out'")
+
+    if op == "int":
+        if len(a1) == 0 or len(a2) != 0:
+            syntax_err(line_no, "'int' requires 1 operand")
+        emit_byte(0xCD, pass_num, line_no)
+        emit_byte(eval_asm_expr(a1, pass_num, line_no) & 255, pass_num, line_no)
+        return
+
+    if op == "jmp":
+        if len(a1) == 0 or len(a2) != 0:
+            syntax_err(line_no, "'jmp' requires 1 operand")
+        if has_kw_prefix(a1, "short") == 1:
+            emit_short_rel(0xEB, trim_ws(a1[6:]), pass_num, line_no)
+            return
+        if has_kw_prefix(a1, "near") == 1:
+            a1 = trim_ws(a1[5:])
+        rj = get_reg16(a1)
+        if rj >= 0:
+            emit_reg_modrm(0xFF, 4, rj, pass_num, line_no)
+            return
+        if parse_mem_op(a1, pass_num, line_no) == 1:
+            emit_mem_modrm(0xFF, 4, pass_num, line_no)
+            return
+        colon_j = a1.find(":")
+        if colon_j > 0:
+            seg_v = eval_asm_expr(a1[:colon_j], pass_num, line_no)
+            off_v = eval_asm_expr(a1[colon_j + 1:], pass_num, line_no)
+            emit_byte(0xEA, pass_num, line_no)
+            emit_word(off_v, pass_num, line_no)
+            emit_word(seg_v, pass_num, line_no)
+            return
+        dest_j = eval_asm_expr(a1, pass_num, line_no)
+        rel_j = (dest_j - ((g_pc + 3) & 65535)) & 65535
+        emit_byte(0xE9, pass_num, line_no)
+        emit_word(rel_j, pass_num, line_no)
+        return
+
+    if op == "call":
+        if len(a1) == 0 or len(a2) != 0:
+            syntax_err(line_no, "'call' requires 1 operand")
+        if has_kw_prefix(a1, "near") == 1:
+            a1 = trim_ws(a1[5:])
+        rc = get_reg16(a1)
+        if rc >= 0:
+            emit_reg_modrm(0xFF, 2, rc, pass_num, line_no)
+            return
+        if parse_mem_op(a1, pass_num, line_no) == 1:
+            emit_mem_modrm(0xFF, 2, pass_num, line_no)
+            return
+        colon_c = a1.find(":")
+        if colon_c > 0:
+            seg_c = eval_asm_expr(a1[:colon_c], pass_num, line_no)
+            off_c = eval_asm_expr(a1[colon_c + 1:], pass_num, line_no)
+            emit_byte(0x9A, pass_num, line_no)
+            emit_word(off_c, pass_num, line_no)
+            emit_word(seg_c, pass_num, line_no)
+            return
+        dest_c = eval_asm_expr(a1, pass_num, line_no)
+        rel_c = (dest_c - ((g_pc + 3) & 65535)) & 65535
+        emit_byte(0xE8, pass_num, line_no)
+        emit_word(rel_c, pass_num, line_no)
+        return
+
+    jcc_c = get_jcc_code(op)
+    if jcc_c >= 0:
+        if len(a2) != 0:
+            syntax_err_tok(line_no, "takes 1 operand", op)
+        encode_jcc(jcc_c, a1, pass_num, line_no)
+        return
+
+    loop_op = get_loop_op(op)
+    if loop_op >= 0:
+        if len(a1) == 0 or len(a2) != 0:
+            syntax_err_tok(line_no, "requires 1 target", op)
+        emit_short_rel(loop_op, a1, pass_num, line_no)
+        return
+
+    syntax_err_tok(line_no, "unknown mnemonic or directive", op)
+
+
+def find_label_colon(s: str) -> int:
+    n = len(s)
+    in_q = 0
+    in_brk = 0
+    i = 0
+    while i < n:
+        c = ord(s[i])
+        if in_q != 0:
+            if c == 92 and i + 1 < n:
+                i = i + 2
+            else:
+                if c == in_q:
+                    in_q = 0
+                i = i + 1
+        else:
+            if c == 34 or c == 39:
+                in_q = c
+            elif c == 91:
+                in_brk = in_brk + 1
+            elif c == 93 and in_brk > 0:
+                in_brk = in_brk - 1
+            elif c == 58 and in_brk == 0:
+                return i
+            elif is_ws(c) == 1 and in_brk == 0:
+                return -1
+            i = i + 1
+    return -1
+
+
+def process_asm_line(pass_num: int, line_no: int, raw_line: str):
+    global g_inst_pc
+    clean = strip_asm_comment(raw_line)
+    if len(clean) == 0:
+        return
+
+    g_inst_pc = g_pc
+
+    if ord(clean[0]) == 91 and ord(clean[len(clean) - 1]) == 93:
+        inner_d = trim_ws(clean[1:len(clean) - 1])
+        d_op = split_first_word(inner_d, 0).lower()
+        d_rest = split_first_word(inner_d, 1)
+        if d_op == "bits" or d_op == "org" or d_op == "section" or d_op == "segment":
+            process_inst_core(d_op, d_rest, pass_num, line_no)
+            return
+
+    colon_pos = find_label_colon(clean)
+    if colon_pos >= 0:
+        pending_lbl = trim_ws(clean[:colon_pos])
+        clean = trim_ws(clean[colon_pos + 1:])
+        if len(clean) == 0:
+            define_symbol(pending_lbl, g_pc, 0, pass_num, line_no)
+            return
+        w_after = split_first_word(clean, 0).lower()
+        if w_after == "equ":
+            eq_val = eval_asm_expr(split_first_word(clean, 1), pass_num, line_no)
+            define_symbol(pending_lbl, eq_val, 1, pass_num, line_no)
+            return
+        define_symbol(pending_lbl, g_pc, 0, pass_num, line_no)
+        g_inst_pc = g_pc
+
+    w0 = split_first_word(clean, 0)
+    rest0 = split_first_word(clean, 1)
+    low_w0 = w0.lower()
+
+    if len(rest0) > 0 and is_directive_kw(low_w0) == 0:
+        w1 = split_first_word(rest0, 0)
+        low_w1 = w1.lower()
+        if low_w1 == "equ":
+            eq_rhs = split_first_word(rest0, 1)
+            val_eq = eval_asm_expr(eq_rhs, pass_num, line_no)
+            define_symbol(w0, val_eq, 1, pass_num, line_no)
+            return
+        if is_directive_kw(low_w1) == 1 and get_rep_prefix(low_w0) < 0:
+            define_symbol(w0, g_pc, 0, pass_num, line_no)
+            g_inst_pc = g_pc
+            clean = rest0
+            w0 = w1
+            low_w0 = low_w1
+            rest0 = split_first_word(clean, 1)
+
+    if low_w0 == "times":
+        cnt_str = split_first_word(rest0, 0)
+        body_str = split_first_word(rest0, 1)
+        rep_cnt = eval_asm_expr(cnt_str, pass_num, line_no)
+        if g_expr_unresolved == 1:
+            syntax_err(line_no, "'times' count cannot forward-reference")
+        if rep_cnt < 0:
+            syntax_err(line_no, "negative 'times' count")
+        b_op = split_first_word(body_str, 0).lower()
+        b_args = split_first_word(body_str, 1)
+        r_i = 0
+        while r_i < rep_cnt:
+            g_inst_pc = g_pc
+            process_inst_core(b_op, b_args, pass_num, line_no)
+            r_i = r_i + 1
+        return
+
+    process_inst_core(low_w0, rest0, pass_num, line_no)

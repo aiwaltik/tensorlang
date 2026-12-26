@@ -1,0 +1,223 @@
+# ==============================================================================
+# LamaOS v5.0 - Real-Time Process, MCB Chain & Task Console Monitor (top.tns)
+# Enumerates real sys_proc_enum, sys_mcb_enum, ktask_state/runs, and syscalls.
+# ==============================================================================
+import os
+import vga
+import color
+import cpu
+import irq
+import keyb
+import mem
+from api.sys_api import kver, kticks, ksyscalls, kheap_used, kheap_free, sys_mcb_used_kb, sys_mcb_free_kb, sys_mcb_enum, sys_proc_enum, ktask_state, ktask_runs, ktask_pause, ktask_resume, ktask_step, sys_get_arg, sys_set_arg
+
+def hex4(val: int) -> str:
+    digits = "0123456789ABCDEF"
+    d3 = digits[cpu.shr(val, 12) & 0x0F]
+    d2 = digits[cpu.shr(val, 8) & 0x0F]
+    d1 = digits[cpu.shr(val, 4) & 0x0F]
+    d0 = digits[val & 0x0F]
+    return d3 + d2 + d1 + d0
+
+def pad_r(s: str, width: int) -> str:
+    out = s
+    while len(out) < width:
+        out = out + " "
+    if len(out) > width:
+        out = out[:width]
+    return out
+
+def _set_cursor(col: int, row: int):
+    irq.int86(0x10, 0x0200, 0x0000, 0, cpu.shl(row & 0xFF, 8) | (col & 0xFF))
+
+def _finish_row(tui_mode: int):
+    if tui_mode == 1:
+        irq.int86(0x10, 0x0300, 0x0000, 0, 0)
+        col = irq.dx() & 0xFF
+        if col < 80:
+            irq.int86(0x10, 0x0920, 0x000F, 80 - col, 0)
+    else:
+        print("")
+
+def _clear_row(row: int):
+    _set_cursor(0, row)
+    irq.int86(0x10, 0x0920, 0x000F, 80, 0)
+
+def render_snapshot(pbuf: int, mbuf: int, tui_mode: int):
+    ds = cpu.ds()
+    ver = kver()
+    maj = cpu.shr(ver, 8) & 0xFF
+    min_v = cpu.shr(ver, 4) & 0x0F
+    ticks = kticks()
+    up_s = cpu.udiv(cpu.shr(ticks, 1), 9)
+    scalls = ksyscalls()
+    m_used = sys_mcb_used_kb()
+    m_free = sys_mcb_free_kb()
+    m_tot = m_used + m_free
+    kh_u = kheap_used()
+    kh_f = kheap_free()
+    kh_tot = kh_u + kh_f
+
+    row = 0
+    if tui_mode == 1:
+        _set_cursor(0, row)
+    print(f"{color.LIGHT_CYAN}LamaOS v{maj}.{min_v} TOP{color.WHITE} | Up:{ustr(up_s)}s | Calls:{ustr(scalls)} | MCB:{color.YELLOW}{ustr(m_used)}/{ustr(m_tot)}K{color.WHITE} | KH:{ustr(kh_u)}/{ustr(kh_tot)}B", end="")
+    _finish_row(tui_mode)
+    row = row + 1
+
+    # Active Process Table (slots 0..7)
+    if tui_mode == 1:
+        _set_cursor(0, row)
+    print(f"{color.LIGHT_GREEN}--- PROCESSES (PID / PPID / STATE / SEG / SIZE / NAME) ---{color.WHITE}", end="")
+    _finish_row(tui_mode)
+    row = row + 1
+
+    slot = 0
+    proc_shown = 0
+    while slot < 8:
+        st = sys_proc_enum(slot, pbuf)
+        if st != 0:
+            pid = mem.read16(ds, pbuf)
+            ppid = mem.read16(ds, pbuf + 4)
+            cseg = mem.read16(ds, pbuf + 6)
+            paras = mem.read16(ds, pbuf + 8)
+            kb = cpu.shr(paras, 6)
+            nm = mem.read_str(ds, pbuf + 20, 12)
+            p_pre = f" PID {pad_r(ustr(pid), 4)} PPID {pad_r(ustr(ppid), 4)} "
+            p_suf = f" Seg=0x{hex4(cseg)} {pad_r(ustr(kb) + 'K', 6)} {pad_r(nm, 12)}"
+            if tui_mode == 1:
+                _set_cursor(0, row)
+            if st == 1:
+                print(f"{color.WHITE}{p_pre}{color.LIGHT_GREEN}RUN {color.WHITE}{p_suf}", end="")
+            elif st == 2:
+                print(f"{color.WHITE}{p_pre}{color.YELLOW}SUSP{color.WHITE}{p_suf}", end="")
+            else:
+                print(f"{color.WHITE}{p_pre}{color.LIGHT_CYAN}WAIT{color.WHITE}{p_suf}", end="")
+            _finish_row(tui_mode)
+            row = row + 1
+            proc_shown = proc_shown + 1
+        slot = slot + 1
+
+    if proc_shown == 0:
+        if tui_mode == 1:
+            _set_cursor(0, row)
+        print(f" {color.WHITE}(Kernel root context active){color.WHITE}", end="")
+        _finish_row(tui_mode)
+        row = row + 1
+
+    # MCB Chain Enumeration
+    if tui_mode == 1:
+        _set_cursor(0, row)
+    print(f"{color.LIGHT_CYAN}--- MCB MEMORY CHAIN (SEG / TAG / STATE / PID / PARAS / NAME) ---{color.WHITE}", end="")
+    _finish_row(tui_mode)
+    row = row + 1
+
+    mslot = 0
+    while mslot < 10 and row < 22:
+        pseg = sys_mcb_enum(mslot, mbuf)
+        if pseg == 0:
+            break
+        spara = mem.read16(ds, mbuf + 2)
+        opid = mem.read16(ds, mbuf + 4)
+        in_use = mem.read8(ds, mbuf + 6)
+        tag_b = mem.read8(ds, mbuf + 7)
+        mname = mem.read_str(ds, mbuf + 8, 8)
+        if len(mname) == 0:
+            mname = "-"
+        tag_c = "M"
+        if tag_b == 0x5A:
+            tag_c = "Z"
+        kb_v = cpu.shr(spara, 6)
+        m_pre = f" #{mslot} 0x{hex4(pseg)} [{tag_c}] "
+        m_suf = f" PID={pad_r(ustr(opid), 4)} {pad_r(ustr(spara) + 'p/' + ustr(kb_v) + 'K', 12)} {pad_r(mname, 8)}"
+        if tui_mode == 1:
+            _set_cursor(0, row)
+        if in_use == 1:
+            print(f"{color.WHITE}{m_pre}{color.LIGHT_RED}USED{color.WHITE}{m_suf}", end="")
+        else:
+            print(f"{color.WHITE}{m_pre}{color.LIGHT_GREEN}FREE{color.WHITE}{m_suf}", end="")
+        _finish_row(tui_mode)
+        row = row + 1
+        mslot = mslot + 1
+
+    # Kernel Cooperative Tasks
+    wline = ""
+    w = 0
+    while w < 4:
+        wst = ktask_state(w)
+        wruns = ktask_runs(w)
+        st_ch = "P"
+        if wst == 1:
+            st_ch = "R"
+        wline = wline + f"[{w}:{st_ch}/{ustr(wruns)}] "
+        w = w + 1
+
+    if tui_mode == 1:
+        _set_cursor(0, row)
+    print(f"{color.LIGHT_CYAN}Workers:{color.WHITE} {wline[:68]}", end="")
+    _finish_row(tui_mode)
+    row = row + 1
+
+    if tui_mode == 1:
+        _set_cursor(0, row)
+        print(f"{color.YELLOW}[Q/ESC]{color.WHITE} Quit  {color.YELLOW}[Space/R]{color.WHITE} Step+Refresh  {color.YELLOW}[0-3]{color.WHITE} Toggle Worker", end="")
+        _finish_row(1)
+        row = row + 1
+        while row < 25:
+            _clear_row(row)
+            row = row + 1
+        _set_cursor(0, 0)
+
+def main():
+    pbuf = mem.buffer(32)
+    mbuf = mem.buffer(16)
+    arg = sys_get_arg().strip()
+    sys_set_arg("")
+
+    if arg == "--once" or arg == "-1":
+        color.set(color.WHITE)
+        render_snapshot(pbuf, mbuf, 0)
+        color.reset()
+        return
+
+    color.set(color.WHITE)
+    os.clear()
+    irq.int86(0x10, 0x0100, 0x0000, 0x2607, 0)
+
+    render_snapshot(pbuf, mbuf, 1)
+    last_t = kticks()
+    running = 1
+    while running == 1:
+        now_t = kticks()
+        if cpu.ugt(now_t - last_t, 18):
+            render_snapshot(pbuf, mbuf, 1)
+            last_t = now_t
+
+        k = check_key()
+        if k != 0:
+            ka = k & 0xFF
+            sc = cpu.shr(k, 8) & 0xFF
+            if k == keyb.ESC or sc == 1 or ka == 27 or ka == ord("q") or ka == ord("Q"):
+                running = 0
+            elif ka == 32 or ka == ord("r") or ka == ord("R"):
+                ktask_step(0)
+                ktask_step(1)
+                ktask_step(2)
+                ktask_step(3)
+                render_snapshot(pbuf, mbuf, 1)
+                last_t = kticks()
+            elif ka >= ord("0") and ka <= ord("3"):
+                wid = ka - ord("0")
+                if ktask_state(wid) == 1:
+                    ktask_pause(wid)
+                else:
+                    ktask_resume(wid)
+                render_snapshot(pbuf, mbuf, 1)
+                last_t = kticks()
+        cpu.idle()
+
+    irq.int86(0x10, 0x0100, 0x0000, 0x0607, 0)
+    color.reset()
+    os.clear()
+
+main()

@@ -1,0 +1,94 @@
+# ==============================================================================
+# LamaOS Kernel v5.0 - Entry Point & Hardware/Subsystem Initialization
+# ==============================================================================
+
+import cpu
+import mem
+import bios
+import pci
+import serial
+import speaker
+import kcb
+import kmcb
+import kmemory
+import ktasks
+import kproc
+import kovl
+import ksyscalls
+import kpanic
+import kmonitor
+import drivers
+import fs
+import kenv
+import kipc
+
+cpu.kernel_entry()
+mem.write8(0x0000, 0x04F0, 0x0F)
+mem.write8(0x0000, 0x04F1, 1)
+mem.write8(0x0000, 0x04F4, 0)
+mem.write8(0x0000, 0x04F5, 0)
+mem.write8(0x0000, 0x04F6, 0)
+serial.write_str("[LamaOS] Kernel v5.0 initializing...\r\n")
+
+kcb.kcb_init()
+kmcb.mcb_init()
+kmemory.kmem_init()
+kproc.kproc_init()
+kovl.kovl_init()
+kenv.kenv_init()
+kipc.kipc_init()
+drivers.klog_init()
+drivers.serial_log_far(cpu.ds(), mem.addr("[BOOT] LamaOS Kernel v5.0 (KCB@0x0800, Code@0x1000)"))
+
+ksyscalls.init_syscalls()
+kpanic.init_panic_and_timer()
+ktasks.ktasks_init()
+
+ktasks.ktask_spawn(0, cpu.func_addr(ktasks.kworker_watchdog), 0x0A00)
+ktasks.ktask_spawn(1, cpu.func_addr(ktasks.kworker_telemetry), 0x0C00)
+ktasks.ktask_spawn(2, cpu.func_addr(ktasks.kworker_netpoller), 0x0E00)
+ktasks.ktask_spawn(3, cpu.func_addr(ktasks.kworker_idlecleaner), 0x1000)
+ktasks.ktask_step_cooperative(0)
+ktasks.ktask_step_cooperative(1)
+ktasks.ktask_step_cooperative(2)
+ktasks.ktask_step_cooperative(3)
+
+drivers.serial_log_far(cpu.ds(), mem.addr("[MEM] MCB Low(320KB)+High(62KB) | KHeap FreeList @ 0x0800:0x4400"))
+
+drv_mask = drivers.init_all_drivers()
+mem.write16(kcb.KDATA_SEG, kcb.KCB_DRV_MASK, drv_mask)
+drivers.serial_log_far(cpu.ds(), mem.addr("[DRV] 7 drivers active (DMA-safe FDC + Serial + RTC + NE2K)"))
+
+fs.kfs_init()
+drivers.serial_log_far(cpu.ds(), mem.addr("[FS] FAT12 Hierarchical + 16-FD VFS mounted"))
+
+pci_cnt = 0
+for slot in range(0, 32):
+    if pci.device_exists(0, slot, 0) == 1:
+        pci_cnt = pci_cnt + 1
+mem.write16(kcb.KDATA_SEG, kcb.KCB_PCI_CNT, pci_cnt)
+
+if fs.kfs_exists(cpu.ds(), mem.addr("A:\\ETC\\SYS.CFG")) == 0 and fs.kfs_exists(cpu.ds(), mem.addr("SYS.CFG")) == 0:
+    fs.kfs_write(cpu.ds(), mem.addr("SYS.CFG"), cpu.ds(), mem.addr("3,7,1"), 5)
+
+if fs.kfs_exists(cpu.ds(), mem.addr("A:\\ETC\\AUTOEXEC.SH")) == 0 and fs.kfs_exists(cpu.ds(), mem.addr("AUTOEXEC.SH")) == 0:
+    fs.kfs_write(cpu.ds(), mem.addr("AUTOEXEC.SH"), cpu.ds(), mem.addr("echo === LamaOS v5.0 ===\nwhoami"), 31)
+
+# Load optional resident user-mode servers at 0x2000 (SYSUI) and 0x2800 (SYSNET)
+if kproc.kproc_load_tsr("A:\\SYS\\SYSUI.BIN", kcb.SYSUI_SEG, 0x7FFE) == 1:
+    drivers.serial_log_far(cpu.ds(), mem.addr("[SYS] Resident SYSUI.BIN online @ 0x2000 (INT 0x81)"))
+if kproc.kproc_load_tsr("A:\\SYS\\SYSNET.BIN", kcb.SYSNET_SEG, 0x7FFE) == 1:
+    drivers.serial_log_far(cpu.ds(), mem.addr("[SYS] Resident SYSNET.BIN online @ 0x2800 (INT 0x82)"))
+
+drivers.serial_log_far(cpu.ds(), mem.addr("[READY] LamaOS v5.0 boot complete"))
+speaker.beep(880, 250)
+
+sc = bios.poll_scancode()
+if sc != 0x42:
+    bc = mem.read16(kcb.KDATA_SEG, kcb.KCB_BOOT_CNT) + 1
+    mem.write16(kcb.KDATA_SEG, kcb.KCB_BOOT_CNT, bc)
+    mem.write8(0x0000, 0x04F0, 0x0F)
+    mem.write8(0x0000, 0x04F1, 1)
+    kproc.kproc_exec(cpu.ds(), mem.addr("SHELL.BIN"), 0, 0)
+
+kmonitor.run_kernel_monitor()

@@ -1,0 +1,685 @@
+# ==============================================================================
+# LamaCalendar v5.0 - Perpetual Calendar (1970..2099) & Event Reminders
+# Uses Zeller's Congruence + Gregorian Leap-Year Rules + Real CMOS RTC
+# Persistent per-date reminders saved to /HOME/EVENTS.DAT
+# ==============================================================================
+
+import vga
+import color
+import mouse
+import keyb
+import cpu
+import mem
+import irq
+from api.sys_api import sys_get_arg
+from api.fs_api import fs_exists, fs_open, fs_read_fd, fs_write_fd, fs_close, fs_mkdir
+
+MAX_EVENTS = 32
+EV_STRIDE = 40
+
+MONTH_NAMES = "JanFebMarAprMayJunJulAugSepOctNovDec"
+WDAY_NAMES = "MoTuWeThFrSaSu"
+
+# .bss zero-disk buffers
+ev_year = mem.buffer(64)
+ev_month = mem.buffer(32)
+ev_day = mem.buffer(32)
+ev_text = mem.buffer(1280)
+io_buf = mem.buffer(2048)
+edit_buf = mem.buffer(40)
+disp_buf = mem.buffer(24)
+
+bg_col = 3
+win_col = 7
+acc_col = 1
+
+rtc_y = 2026
+rtc_m = 1
+rtc_d = 1
+
+view_y = 2026
+view_m = 1
+sel_d = 1
+
+ev_count = 0
+edit_len = 0
+editing_ev = 0
+active_path = "/HOME/EVENTS.DAT"
+status_msg = "<>:Mon ^S:Save"
+
+
+def load_sys_theme():
+    global bg_col, win_col, acc_col
+    if mem.read16(0x0800, 0x001E) == 1:
+        packed = irq.int86(0x81, 4, 0, 0, 0)
+        if packed != 0xFFFF:
+            bg_col = packed & 0xFF
+            win_col = cpu.shr(packed, 8) & 0xFF
+            acc_col = irq.bx() & 0xFF
+
+
+def ui_box(x: int, y: int, w: int, h: int, bg: int, sunken: int):
+    vga.fill_rect(x, y, w, h, bg)
+    tl = color.WHITE
+    br = color.DARK_GRAY
+    if sunken == 1:
+        tl = color.DARK_GRAY
+        br = color.WHITE
+    vga.hline(x, y, w, tl)
+    vga.vline(x, y, h, tl)
+    vga.hline(x, y + h - 1, w, br)
+    vga.vline(x + w - 1, y, h, br)
+
+
+def ui_btn(x: int, y: int, w: int, h: int, lbl: str):
+    ui_box(x, y, w, h, win_col, 0)
+    slen = mem.str_len(cpu.ds(), mem.addr(lbl), 10)
+    tx = x + ((w - slen * 8) // 2)
+    ty = y + ((h - 8) // 2)
+    vga.draw_text(tx, ty, lbl, color.BLACK)
+
+
+def read_rtc_date():
+    global rtc_y, rtc_m, rtc_d
+    md = irq.syscall(18, 1, 0, 0)
+    yr = irq.syscall(18, 3, 0, 0)
+    m = cpu.shr(md, 8) & 0xFF
+    d = md & 0xFF
+    if yr < 1970 or yr > 2099:
+        yr = 2026
+    if m < 1 or m > 12:
+        m = 1
+    if d < 1 or d > 31:
+        d = 1
+    rtc_y = yr
+    rtc_m = m
+    rtc_d = d
+
+
+# ==============================================================================
+# Gregorian Leap Year & Zeller's Congruence (Monday = 0 .. Sunday = 6)
+# ==============================================================================
+
+def is_leap_year(year: int) -> int:
+    if year % 4 == 0 and (year % 100 != 0 or year % 400 == 0):
+        return 1
+    return 0
+
+
+def days_in_month(year: int, month: int) -> int:
+    if month == 2:
+        if is_leap_year(year) == 1:
+            return 29
+        return 28
+    if month == 4 or month == 6 or month == 9 or month == 11:
+        return 30
+    return 31
+
+
+def zeller_dow_mon0(year: int, month: int, day: int) -> int:
+    m = month
+    y = year
+    if m < 3:
+        m = m + 12
+        y = y - 1
+    k = y % 100
+    j = y // 100
+    h = (day + ((13 * (m + 1)) // 5) + k + (k // 4) + (j // 4) + (5 * j)) % 7
+    return (h + 5) % 7
+
+
+def clamp_sel_day():
+    global sel_d
+    dim = days_in_month(view_y, view_m)
+    if sel_d < 1:
+        sel_d = 1
+    if sel_d > dim:
+        sel_d = dim
+
+
+# ==============================================================================
+# Persistent Event Reminders (/HOME/EVENTS.DAT: YYYY-MM-DD|Reminder\n)
+# ==============================================================================
+
+def ev_text_off(idx: int) -> int:
+    return ev_text + idx * EV_STRIDE
+
+
+def find_event(y: int, m: int, d: int) -> int:
+    ds = cpu.ds()
+    i = 0
+    while i < ev_count:
+        if mem.read16(ds, ev_year + i * 2) == y:
+            if mem.read8(ds, ev_month + i) == m and mem.read8(ds, ev_day + i) == d:
+                return i
+        i = i + 1
+    return -1
+
+
+def sync_edit_from_selected():
+    global edit_len
+    ds = cpu.ds()
+    mem.fill(ds, edit_buf, 0, 40)
+    idx = find_event(view_y, view_m, sel_d)
+    if idx >= 0:
+        off = ev_text_off(idx)
+        edit_len = mem.str_len(ds, off, 36)
+        mem.copy(ds, edit_buf, ds, off, edit_len)
+    else:
+        edit_len = 0
+
+
+def upsert_selected_event():
+    global ev_count
+    ds = cpu.ds()
+    idx = find_event(view_y, view_m, sel_d)
+    if edit_len == 0:
+        if idx >= 0:
+            k = idx
+            while k < ev_count - 1:
+                mem.write16(ds, ev_year + k * 2, mem.read16(ds, ev_year + (k + 1) * 2))
+                mem.write8(ds, ev_month + k, mem.read8(ds, ev_month + k + 1))
+                mem.write8(ds, ev_day + k, mem.read8(ds, ev_day + k + 1))
+                mem.copy(ds, ev_text_off(k), ds, ev_text_off(k + 1), EV_STRIDE)
+                k = k + 1
+            ev_count = ev_count - 1
+        return
+
+    if idx < 0:
+        if ev_count >= MAX_EVENTS:
+            idx = MAX_EVENTS - 1
+        else:
+            idx = ev_count
+            ev_count = ev_count + 1
+        mem.write16(ds, ev_year + idx * 2, view_y)
+        mem.write8(ds, ev_month + idx, view_m)
+        mem.write8(ds, ev_day + idx, sel_d)
+
+    off = ev_text_off(idx)
+    mem.fill(ds, off, 0, EV_STRIDE)
+    mem.copy(ds, off, ds, edit_buf, edit_len)
+
+
+def parse_dec_n(off: int, digits: int) -> int:
+    ds = cpu.ds()
+    v = 0
+    i = 0
+    while i < digits:
+        b = mem.read8(ds, off + i)
+        if b < 48 or b > 57:
+            return -1
+        v = v * 10 + (b - 48)
+        i = i + 1
+    return v
+
+
+def write_dec4(off: int, val: int):
+    ds = cpu.ds()
+    mem.write8(ds, off, 48 + ((val // 1000) % 10))
+    mem.write8(ds, off + 1, 48 + ((val // 100) % 10))
+    mem.write8(ds, off + 2, 48 + ((val // 10) % 10))
+    mem.write8(ds, off + 3, 48 + (val % 10))
+
+
+def write_dec2(off: int, val: int):
+    ds = cpu.ds()
+    mem.write8(ds, off, 48 + ((val // 10) % 10))
+    mem.write8(ds, off + 1, 48 + (val % 10))
+
+
+def format_ymd_buf(y: int, m: int, d: int, off: int):
+    ds = cpu.ds()
+    mem.fill(ds, off, 0, 12)
+    write_dec4(off, y)
+    mem.write8(ds, off + 4, 45)
+    write_dec2(off + 5, m)
+    mem.write8(ds, off + 7, 45)
+    write_dec2(off + 8, d)
+
+
+def load_events_file(path: str) -> int:
+    global ev_count
+    if fs_exists(path) == 0:
+        return 0
+    fd = fs_open(path, 0)
+    if fd == 0xFFFF:
+        return 0
+    ds = cpu.ds()
+    mem.fill(ds, io_buf, 0, 2048)
+    n = fs_read_fd(fd, io_buf, 2040)
+    fs_close(fd)
+    if n == 0xFFFF:
+        return 0
+
+    ev_count = 0
+    i = 0
+    while i < n and ev_count < MAX_EVENTS:
+        while i < n and (mem.read8(ds, io_buf + i) == 10 or mem.read8(ds, io_buf + i) == 13):
+            i = i + 1
+        if i + 11 > n:
+            break
+        ls = i
+        while i < n and mem.read8(ds, io_buf + i) != 10 and mem.read8(ds, io_buf + i) != 13:
+            i = i + 1
+        le = i
+
+        # Expect YYYY-MM-DD|Text
+        if le - ls >= 11 and mem.read8(ds, io_buf + ls + 4) == 45 and mem.read8(ds, io_buf + ls + 7) == 45 and mem.read8(ds, io_buf + ls + 10) == 124:
+            yr = parse_dec_n(io_buf + ls, 4)
+            mo = parse_dec_n(io_buf + ls + 5, 2)
+            da = parse_dec_n(io_buf + ls + 8, 2)
+            if yr >= 1970 and yr <= 2099 and mo >= 1 and mo <= 12 and da >= 1 and da <= 31:
+                toff = ev_text_off(ev_count)
+                mem.fill(ds, toff, 0, EV_STRIDE)
+                tp = 0
+                tk = ls + 11
+                while tk < le and tp < 36:
+                    tb = mem.read8(ds, io_buf + tk)
+                    if (tb >= 32 and tb <= 126) or tb >= 128:
+                        mem.write8(ds, toff + tp, tb)
+                        tp = tp + 1
+                    tk = tk + 1
+                if tp > 0:
+                    mem.write16(ds, ev_year + ev_count * 2, yr)
+                    mem.write8(ds, ev_month + ev_count, mo)
+                    mem.write8(ds, ev_day + ev_count, da)
+                    ev_count = ev_count + 1
+    return 1
+
+
+def save_events_file(path: str) -> int:
+    ds = cpu.ds()
+    out_len = 0
+    i = 0
+    while i < ev_count:
+        if out_len + 52 < 2040:
+            yr = mem.read16(ds, ev_year + i * 2)
+            mo = mem.read8(ds, ev_month + i)
+            da = mem.read8(ds, ev_day + i)
+            write_dec4(io_buf + out_len, yr)
+            mem.write8(ds, io_buf + out_len + 4, 45)
+            write_dec2(io_buf + out_len + 5, mo)
+            mem.write8(ds, io_buf + out_len + 7, 45)
+            write_dec2(io_buf + out_len + 8, da)
+            mem.write8(ds, io_buf + out_len + 10, 124)
+            out_len = out_len + 11
+
+            toff = ev_text_off(i)
+            k = 0
+            while k < 36:
+                ch = mem.read8(ds, toff + k)
+                if ch == 0:
+                    break
+                mem.write8(ds, io_buf + out_len, ch)
+                out_len = out_len + 1
+                k = k + 1
+            mem.write8(ds, io_buf + out_len, 10)
+            out_len = out_len + 1
+        i = i + 1
+
+    fd = fs_open(path, 1)
+    if fd == 0xFFFF:
+        fs_mkdir("/HOME")
+        fd = fs_open(path, 1)
+        if fd == 0xFFFF:
+            return 0
+    w = fs_write_fd(fd, io_buf, out_len)
+    fs_close(fd)
+    if w == 0xFFFF:
+        return 0
+    return 1
+
+
+# ==============================================================================
+# Mode 0x13 Calendar & Reminder UI Renderer
+# ==============================================================================
+
+def render_calendar():
+    ds = cpu.ds()
+    vga.fill_rect(0, 0, 320, 200, bg_col)
+    ui_box(2, 2, 316, 196, win_col, 0)
+    vga.fill_rect(4, 4, 312, 12, acc_col)
+    vga.draw_text(8, 6, "LamaCalendar v5.0", color.WHITE)
+    format_ymd_buf(rtc_y, rtc_m, rtc_d, disp_buf)
+    vga.draw_text(182, 6, "RTC:", color.LIGHT_CYAN)
+    vga.draw_text(216, 6, mem.read_str(ds, disp_buf, 10), color.YELLOW)
+    ui_box(302, 5, 12, 10, win_col, 0)
+    vga.draw_text(304, 6, "X", color.BLACK)
+
+    # Top Navigation Bar (y=18, h=14)
+    ui_btn(6, 18, 30, 14, "<<Y")
+    ui_btn(38, 18, 26, 14, "<M")
+    ui_box(66, 18, 134, 14, color.WHITE, 1)
+    vga.fill_rect(67, 19, 132, 12, color.WHITE)
+
+    # Render "Mon YYYY" dead-centered inside x=66..199 (+ "LP" badge if leap year)
+    mem.fill(ds, disp_buf, 0, 16)
+    m_src = mem.addr(MONTH_NAMES) + (view_m - 1) * 3
+    mem.copy(ds, disp_buf, ds, m_src, 3)
+    mem.write8(ds, disp_buf + 3, 32)
+    write_dec4(disp_buf + 4, view_y)
+    vga.draw_text(101, 21, mem.read_str(ds, disp_buf, 8), color.BLACK)
+    if is_leap_year(view_y) == 1:
+        vga.draw_text(178, 21, "LP", color.BLUE)
+
+    ui_btn(202, 18, 26, 14, "M>")
+    ui_btn(230, 18, 30, 14, "Y>>")
+    ui_btn(262, 18, 52, 14, "Today")
+
+    # Weekday Header Row aligned 1:1 with the 7 day columns (col_x = 8 + col * 43, w = 43)
+    w_src = mem.addr(WDAY_NAMES)
+    hc = 0
+    while hc < 7:
+        col_x = 8 + hc * 43
+        ui_box(col_x, 34, 43, 12, color.DARK_GRAY, 0)
+        mem.fill(ds, disp_buf, 0, 4)
+        mem.copy(ds, disp_buf, ds, w_src + hc * 2, 2)
+        h_fg = color.WHITE
+        if hc == 5:
+            h_fg = color.YELLOW
+        elif hc == 6:
+            h_fg = color.LIGHT_RED
+        vga.draw_text(col_x + 13, 36, mem.read_str(ds, disp_buf, 2), h_fg)
+        hc = hc + 1
+
+    # 6x7 Month Day Grid (col_x = 8 + col * 43, y = 47 + row * 16, cell 43x16)
+    first_dow = zeller_dow_mon0(view_y, view_m, 1)
+    dim = days_in_month(view_y, view_m)
+
+    row = 0
+    while row < 6:
+        col = 0
+        while col < 7:
+            cx = 8 + col * 43
+            cy = 47 + row * 16
+            slot = row * 7 + col
+            dnum = slot - first_dow + 1
+
+            if dnum >= 1 and dnum <= dim:
+                c_bg = color.WHITE
+                c_fg = color.BLACK
+                if col >= 5:
+                    c_fg = color.RED
+                if dnum == sel_d:
+                    c_bg = acc_col
+                    c_fg = color.WHITE
+
+                ui_box(cx, cy, 43, 16, c_bg, 0)
+
+                # Highlight real RTC Today
+                if view_y == rtc_y and view_m == rtc_m and dnum == rtc_d:
+                    vga.rect(cx + 1, cy + 1, 41, 14, color.GREEN)
+
+                mem.fill(ds, disp_buf, 0, 4)
+                if dnum >= 10:
+                    write_dec2(disp_buf, dnum)
+                    vga.draw_text(cx + 13, cy + 4, mem.read_str(ds, disp_buf, 2), c_fg)
+                else:
+                    mem.write8(ds, disp_buf, 48 + dnum)
+                    vga.draw_text(cx + 17, cy + 4, mem.read_str(ds, disp_buf, 1), c_fg)
+
+                # Event dot badge if reminder exists on this date
+                if find_event(view_y, view_m, dnum) >= 0:
+                    dot_c = color.MAGENTA
+                    if dnum == sel_d:
+                        dot_c = color.YELLOW
+                    vga.fill_rect(cx + 35, cy + 3, 5, 5, dot_c)
+            else:
+                ui_box(cx, cy, 43, 16, win_col, 1)
+            col = col + 1
+        row = row + 1
+
+    # Selected Date Event Reminder Editor (x=8..311, y=146..174; max 36 chars at x=12)
+    ui_box(8, 146, 304, 29, color.WHITE, 1)
+    vga.fill_rect(9, 147, 302, 27, color.WHITE)
+    if editing_ev == 1:
+        vga.rect(8, 146, 304, 29, color.BLUE)
+    format_ymd_buf(view_y, view_m, sel_d, disp_buf)
+    vga.draw_text(12, 149, mem.read_str(ds, disp_buf, 10), color.BLUE)
+    vga.draw_text(98, 149, "Reminder (type to edit):", color.DARK_GRAY)
+
+    vga.fill_rect(10, 160, 300, 12, color.WHITE)
+    vga.draw_text(12, 161, mem.read_str(ds, edit_buf, 36), color.BLACK)
+    if editing_ev == 1:
+        ux = 12 + edit_len * 8
+        if ux <= 302:
+            vga.fill_rect(ux, 169, 7, 2, color.LIGHT_RED)
+
+    # Bottom Buttons & Status (y=178, h=15; status x=116..269 -> max 18 chars)
+    ui_btn(8, 178, 54, 15, "Save^S")
+    ui_btn(64, 178, 50, 15, "ClrEv")
+    ui_btn(272, 178, 40, 15, "Exit")
+
+    ui_box(116, 178, 154, 15, color.BLACK, 1)
+    vga.fill_rect(117, 179, 152, 13, color.BLACK)
+    mem.fill(ds, disp_buf, 0, 22)
+    mem.copy_str(ds, disp_buf, ds, mem.addr(status_msg), 18)
+    vga.draw_text(119, 182, mem.read_str(ds, disp_buf, 18), color.LIGHT_GREEN)
+
+
+def step_month(delta: int):
+    global view_y, view_m
+    upsert_selected_event()
+    m = view_m + delta
+    y = view_y
+    if m < 1:
+        if y > 1970:
+            m = 12
+            y = y - 1
+        else:
+            m = 1
+    elif m > 12:
+        if y < 2099:
+            m = 1
+            y = y + 1
+        else:
+            m = 12
+    view_y = y
+    view_m = m
+    clamp_sel_day()
+    sync_edit_from_selected()
+
+
+def step_year(delta: int):
+    global view_y
+    upsert_selected_event()
+    y = view_y + delta
+    if y < 1970:
+        y = 1970
+    if y > 2099:
+        y = 2099
+    view_y = y
+    clamp_sel_day()
+    sync_edit_from_selected()
+
+
+def jump_today():
+    global view_y, view_m, sel_d
+    upsert_selected_event()
+    read_rtc_date()
+    view_y = rtc_y
+    view_m = rtc_m
+    sel_d = rtc_d
+    clamp_sel_day()
+    sync_edit_from_selected()
+
+
+def do_save_events():
+    global status_msg
+    upsert_selected_event()
+    if save_events_file("/HOME/EVENTS.DAT") == 1:
+        if active_path != "/HOME/EVENTS.DAT":
+            save_events_file(active_path)
+        status_msg = "Saved EVENTS.DAT"
+    else:
+        status_msg = "Save failed!"
+
+
+def main():
+    global view_y, view_m, sel_d, edit_len, editing_ev, active_path, status_msg
+
+    load_sys_theme()
+    read_rtc_date()
+    view_y = rtc_y
+    view_m = rtc_m
+    sel_d = rtc_d
+    clamp_sel_day()
+
+    arg = sys_get_arg()
+    if arg != "":
+        active_path = arg
+
+    if load_events_file(active_path) == 1:
+        status_msg = "Events loaded"
+    elif active_path != "/HOME/EVENTS.DAT" and load_events_file("/HOME/EVENTS.DAT") == 1:
+        active_path = "/HOME/EVENTS.DAT"
+        status_msg = "EVENTS.DAT OK"
+
+    sync_edit_from_selected()
+
+    vga.init(0x13)
+    vga.use_buffer()
+    mouse.init()
+
+    mx = mouse.x()
+    my = mouse.y()
+    prev_btn = mouse.click()
+    ds = cpu.ds()
+
+    render_calendar()
+    mouse.draw(mx, my)
+
+    running = 1
+    while running == 1:
+        need_redraw = 0
+
+        mouse.update()
+        mx = mouse.x()
+        my = mouse.y()
+        btn = mouse.click()
+        just_clicked = 0
+        if btn == 1 and prev_btn == 0:
+            just_clicked = 1
+        prev_btn = btn
+
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            if k == keyb.ESC or ka == 27:
+                if editing_ev == 1:
+                    upsert_selected_event()
+                    editing_ev = 0
+                    need_redraw = 1
+                else:
+                    running = 0
+            elif k == keyb.CTRL_S or ka == 19 or k == keyb.F2:
+                do_save_events()
+                need_redraw = 1
+            elif k == keyb.LEFT:
+                step_month(-1)
+                need_redraw = 1
+            elif k == keyb.RIGHT:
+                step_month(1)
+                need_redraw = 1
+            elif k == keyb.PAGE_DOWN:
+                step_year(-1)
+                need_redraw = 1
+            elif k == keyb.PAGE_UP:
+                step_year(1)
+                need_redraw = 1
+            elif k == keyb.UP:
+                upsert_selected_event()
+                if sel_d > 7:
+                    sel_d = sel_d - 7
+                sync_edit_from_selected()
+                need_redraw = 1
+            elif k == keyb.DOWN:
+                upsert_selected_event()
+                dim = days_in_month(view_y, view_m)
+                if sel_d + 7 <= dim:
+                    sel_d = sel_d + 7
+                sync_edit_from_selected()
+                need_redraw = 1
+            elif k == keyb.HOME:
+                jump_today()
+                status_msg = "Jumped to RTC"
+                need_redraw = 1
+            elif k == keyb.ENTER or ka == 13:
+                do_save_events()
+                editing_ev = 0
+                need_redraw = 1
+            elif k == keyb.BACKSPACE or ka == 8:
+                editing_ev = 1
+                if edit_len > 0:
+                    edit_len = edit_len - 1
+                    mem.write8(ds, edit_buf + edit_len, 0)
+                need_redraw = 1
+            elif (ka >= 32 and ka <= 126) or ka >= 128:
+                editing_ev = 1
+                if edit_len < 36 and ka != 124:
+                    mem.write8(ds, edit_buf + edit_len, ka)
+                    edit_len = edit_len + 1
+                    mem.write8(ds, edit_buf + edit_len, 0)
+                need_redraw = 1
+
+        if just_clicked == 1:
+            if (mx >= 302 and mx < 314 and my >= 5 and my < 15) or (mx >= 272 and mx < 312 and my >= 178 and my < 193):
+                running = 0
+            elif mx >= 6 and mx < 36 and my >= 18 and my < 32:
+                step_year(-1)
+                need_redraw = 1
+            elif mx >= 38 and mx < 64 and my >= 18 and my < 32:
+                step_month(-1)
+                need_redraw = 1
+            elif mx >= 202 and mx < 228 and my >= 18 and my < 32:
+                step_month(1)
+                need_redraw = 1
+            elif mx >= 230 and mx < 260 and my >= 18 and my < 32:
+                step_year(1)
+                need_redraw = 1
+            elif mx >= 262 and mx < 314 and my >= 18 and my < 32:
+                jump_today()
+                status_msg = "Jumped to RTC"
+                need_redraw = 1
+            # Day grid click (x=8..308, y=47..142)
+            elif mx >= 8 and mx < 309 and my >= 47 and my < 143:
+                gc = (mx - 8) // 43
+                gr = (my - 47) // 16
+                fdow = zeller_dow_mon0(view_y, view_m, 1)
+                d_clicked = gr * 7 + gc - fdow + 1
+                dim = days_in_month(view_y, view_m)
+                if d_clicked >= 1 and d_clicked <= dim:
+                    upsert_selected_event()
+                    sel_d = d_clicked
+                    sync_edit_from_selected()
+                    editing_ev = 1
+                    need_redraw = 1
+            # Reminder editor box click
+            elif mx >= 8 and mx < 312 and my >= 146 and my < 175:
+                editing_ev = 1
+                need_redraw = 1
+            # [Save^S]
+            elif mx >= 8 and mx < 62 and my >= 178 and my < 193:
+                do_save_events()
+                need_redraw = 1
+            # [ClrEv]
+            elif mx >= 64 and mx < 114 and my >= 178 and my < 193:
+                edit_len = 0
+                mem.fill(ds, edit_buf, 0, 40)
+                do_save_events()
+                status_msg = "Cleared event"
+                need_redraw = 1
+
+        if running == 1 and need_redraw == 1:
+            render_calendar()
+            mouse.draw(mx, my)
+
+        cpu.idle()
+
+    while mouse.click() == 1:
+        mouse.update()
+    mouse.shutdown()
+    vga.reset()
+
+
+main()

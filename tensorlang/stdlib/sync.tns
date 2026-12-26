@@ -1,0 +1,104 @@
+# ==============================================================================
+# TensorLang Standard Library - Synchronization & Critical Section Primitives
+# Module: sync.tns
+# Pure TensorLang implementation using cpu and mem hardware intrinsics.
+# ==============================================================================
+
+import cpu
+import mem
+
+# Входит в критическую секцию: сохраняет регистр флагов FLAGS и запрещает маскируемые прерывания (CLI).
+# Возвращает: int — сохранённое значение регистра FLAGS для последующей передачи в sync.exit_critical(flags).
+# Пример:
+#   fl = sync.enter_critical()
+def enter_critical():
+    return cpu.irq_save()
+
+# Выходит из критической секции: восстанавливает сохранённое состояние регистра флагов FLAGS (включая бит IF).
+# Параметры:
+#   - flags: int: Значение FLAGS, полученное из sync.enter_critical().
+# Пример:
+#   sync.exit_critical(fl)
+def exit_critical(flags):
+    cpu.irq_restore(flags)
+
+# Инициализирует 16-битную спин-блокировку (spinlock) по адресу seg:off в разблокированное состояние (0).
+# Параметры:
+#   - seg: int: Сегмент памяти, где расположена переменная блокировки.
+#   - off: int: Смещение 16-битного слова блокировки.
+# Пример:
+#   sync.spin_init(cpu.ds(), mem.addr(lock_var))
+def spin_init(seg, off):
+    mem.write16(seg, off, 0)
+
+# Захватывает 16-битную спин-блокировку по адресу seg:off с помощью атомарного обмена XCHG и инструкции PAUSE.
+# Параметры:
+#   - seg: int: Сегмент блокировки.
+#   - off: int: Смещение блокировки.
+# Пример:
+#   sync.spin_lock(cpu.ds(), mem.addr(lock_var))
+def spin_lock(seg, off):
+    while mem.xchg16(seg, off, 1) != 0:
+        cpu.pause()
+
+# Пытается захватить 16-битную спин-блокировку по адресу seg:off без ожидания в цикле.
+# Параметры:
+#   - seg: int: Сегмент блокировки.
+#   - off: int: Смещение блокировки.
+# Возвращает: int — 1, если блокировка успешно захвачена, или 0, если она уже занята.
+# Пример:
+#   if sync.spin_trylock(cpu.ds(), mem.addr(lock_var)) != 0:
+#       sync.spin_unlock(cpu.ds(), mem.addr(lock_var))
+def spin_trylock(seg, off):
+    if mem.xchg16(seg, off, 1) == 0:
+        return 1
+    return 0
+
+# Освобождает 16-битную спин-блокировку по адресу seg:off, записывая 0.
+# Параметры:
+#   - seg: int: Сегмент блокировки.
+#   - off: int: Смещение блокировки.
+# Пример:
+#   sync.spin_unlock(cpu.ds(), mem.addr(lock_var))
+def spin_unlock(seg, off):
+    mem.write16(seg, off, 0)
+
+# Проверяет, захвачена ли в данный момент спин-блокировка по адресу seg:off.
+# Параметры:
+#   - seg: int: Сегмент блокировки.
+#   - off: int: Смещение блокировки.
+# Возвращает: int — 1, если блокировка удерживается, иначе 0.
+# Пример:
+#   locked = sync.spin_is_locked(cpu.ds(), mem.addr(lock_var))
+def spin_is_locked(seg, off):
+    if mem.read16(seg, off) != 0:
+        return 1
+    return 0
+
+# Атомарно увеличивает на 1 16-битное слово по адресу seg:off (с защитой прерываний) и возвращает новое значение.
+# Параметры:
+#   - seg: int: Сегмент счётчика.
+#   - off: int: Смещение 16-битного счётчика.
+# Возвращает: int — увеличенное значение.
+# Пример:
+#   v = sync.atomic_inc16(cpu.ds(), mem.addr(counter))
+def atomic_inc16(seg, off):
+    flags = cpu.irq_save()
+    val = mem.read16(seg, off) + 1
+    mem.write16(seg, off, val)
+    cpu.irq_restore(flags)
+    return val
+
+# Атомарно уменьшает на 1 16-битное слово по адресу seg:off (с защитой прерываний) и возвращает новое значение.
+# Параметры:
+#   - seg: int: Сегмент счётчика.
+#   - off: int: Смещение 16-битного счётчика.
+# Возвращает: int — уменьшенное значение.
+# Пример:
+#   v = sync.atomic_dec16(cpu.ds(), mem.addr(counter))
+def atomic_dec16(seg, off):
+    flags = cpu.irq_save()
+    val = mem.read16(seg, off) - 1
+    mem.write16(seg, off, val)
+    cpu.irq_restore(flags)
+    return val

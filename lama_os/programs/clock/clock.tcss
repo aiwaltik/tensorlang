@@ -1,0 +1,47 @@
+:root {
+    --bg: CYAN;
+    --win-bg: LIGHT_GRAY;
+    --accent: BLUE;
+    --dial-bg: BLACK;
+    --pad: 4px;
+}
+
+window#clock_win {
+    left: calc(10px + var(--pad));
+    top: 12px;
+    width: 292px;
+    height: 176px;
+    background-color: var(--win-bg);
+    border-color: var(--accent);
+    padding: 4px;
+}
+
+panel#right_panel {
+    display: flex;
+    flex-direction: column;
+    padding: 4px;
+    gap: 4px;
+    background-color: var(--win-bg);
+}
+
+panel#dial_box {
+    background-color: var(--dial-bg);
+    border-color: var(--accent);
+    padding: 4px;
+}
+
+button {
+    background-color: var(--win-bg);
+    color: BLACK;
+    padding: 4px;
+}
+
+button:hover {
+    background-color: WHITE;
+    color: var(--accent);
+}
+
+button:pressed {
+    background-color: DARK_GRAY;
+    color: WHITE;
+}

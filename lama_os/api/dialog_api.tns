@@ -1,0 +1,1140 @@
+# LamaOS v5.0 - Rich Modal Dialogs, Pickers, Context Menus & Toast Overlay API (dialog_api.tns)
+import cpu
+import irq
+import mem
+import vga
+import color
+import keyb
+import mouse
+from .fs_api import fs_exists, fs_count, fs_entry_name, fs_entry_size
+from .gfx_api import gfx_fill_circle, gfx_circle, gfx_line
+from .keyb_api import key_get_layout, key_poll_layout, key_toggle_layout, key_is_f12, key_translate_cp866
+from .ui_api import load_theme, ui_scrollbar
+from .gfx_primitives import draw_Shadow_Box, draw_Beveled_Box, draw_Button, draw_Window, fill_rect, rect, button_frame
+from lib.input_ctl import MouseController
+
+ICON_INFO = 0
+ICON_WARN = 1
+ICON_ERROR = 2
+ICON_SUCCESS = 3
+ICON_QUESTION = 4
+
+TOAST_INFO = 0
+TOAST_SUCCESS = 1
+TOAST_WARN = 2
+TOAST_ERROR = 3
+
+SYS_TOAST = 30
+
+# 4-slot MCB fallback save-under metadata (4 * 12 bytes = 48 bytes):
+#   +0 : used (u16)
+#   +2 : x (u16)
+#   +4 : y (u16)
+#   +6 : w (u16)
+#   +8 : h (u16)
+#   +10: seg (u16)
+_fb_meta = mem.buffer(48)
+
+
+def _sysui_active() -> int:
+    if mem.read16(0x0800, 0x0000) == 0x4C4B and mem.read16(0x0800, 0x001E) == 1:
+        return 1
+    return 0
+
+
+def _sysui_owns_mouse() -> int:
+    if _sysui_active() == 1 and mem.read16(0x0000, 0x01D2) == 0x2000:
+        return 1
+    return 0
+
+
+def _dlg_init_mouse(mc):
+    if _sysui_owns_mouse() == 1:
+        btns = irq.int86(0x81, 3, 0, 0, 0)
+        mc.x = mem.read16(0x0800, 0x0022)
+        mc.y = mem.read16(0x0800, 0x0024)
+        mc.old_x = mc.x
+        mc.old_y = mc.y
+        mc.click = btns & 1
+        mc.old_click = mc.click
+        mc.rclick = cpu.shr(btns, 1) & 1
+        mc.old_rclick = mc.rclick
+        mc.scroll_delta = 0
+    elif mem.read16(0x0000, 0x01D2) == cpu.cs():
+        mc.poll()
+        mc.old_x = mc.x
+        mc.old_y = mc.y
+        mc.old_click = mc.click
+        mc.old_rclick = mc.rclick
+    else:
+        mc.init()
+
+
+def _dlg_poll_mouse(mc):
+    if _sysui_owns_mouse() == 1:
+        mc.old_x = mc.x
+        mc.old_y = mc.y
+        mc.old_click = mc.click
+        mc.old_rclick = mc.rclick
+        btns = irq.int86(0x81, 3, 0, 0, 0)
+        mc.x = mem.read16(0x0800, 0x0022)
+        mc.y = mem.read16(0x0800, 0x0024)
+        mc.click = btns & 1
+        mc.rclick = cpu.shr(btns, 1) & 1
+    else:
+        mc.poll()
+
+
+def _dlg_wait_release(mc):
+    if _sysui_owns_mouse() == 1:
+        while (irq.int86(0x81, 3, 0, 0, 0) & 1) == 1:
+            cpu.idle()
+        mc.click = 0
+        mc.old_click = 0
+    else:
+        mc.wait_release()
+
+
+def _modal_save(x, y, w, h) -> int:
+    sx = x
+    sy = y
+    sw = w + 6
+    sh = h + 6
+    if sx < 0:
+        sx = 0
+    if sy < 0:
+        sy = 0
+    if sx >= 320 or sy >= 200 or sw <= 0 or sh <= 0:
+        return -1
+    if sx + sw > 320:
+        sw = 320 - sx
+    if sy + sh > 200:
+        sh = 200 - sy
+
+    if _sysui_active() == 1:
+        a1 = (sx & 0x1FF) | cpu.shl(sy & 0x7F, 9)
+        a2 = (sw & 0x1FF) | cpu.shl(sh & 0x7F, 9)
+        a3 = (cpu.shr(sy, 7) & 1) | cpu.shl(cpu.shr(sh, 7) & 1, 1)
+        slot = irq.int86(0x81, 1, a1, a2, a3)
+        if slot != 0xFFFF and slot >= 0 and slot < 4:
+            return slot
+
+    ds_seg = cpu.ds()
+    fb_slot = -1
+    i = 0
+    while i < 4:
+        if mem.read16(ds_seg, _fb_meta + i * 12) == 0:
+            fb_slot = i
+            break
+        i = i + 1
+    if fb_slot < 0:
+        return -1
+
+    paras = cpu.shr((sw * sh) + 31, 4) & 0x0FFF
+    if paras <= 0:
+        paras = 1
+    seg = irq.syscall(31, paras, 0, 0)
+    if seg == 0 or seg == 0xFFFF:
+        return -1
+
+    m_off = _fb_meta + fb_slot * 12
+    mem.write16(ds_seg, m_off, 1)
+    mem.write16(ds_seg, m_off + 2, sx)
+    mem.write16(ds_seg, m_off + 4, sy)
+    mem.write16(ds_seg, m_off + 6, sw)
+    mem.write16(ds_seg, m_off + 8, sh)
+    mem.write16(ds_seg, m_off + 10, seg)
+
+    src_off = sy * 320 + sx
+    dst_off = 0
+    r = 0
+    while r < sh:
+        mem.copy(seg, dst_off, 0x8000, src_off, sw)
+        src_off = src_off + 320
+        dst_off = dst_off + sw
+        r = r + 1
+
+    return 0x100 + fb_slot
+
+
+def _modal_restore(slot) -> int:
+    if slot < 0:
+        return 0
+    if slot >= 0 and slot < 4:
+        irq.int86(0x81, 2, slot, 0, 0)
+        return 1
+    if slot >= 0x100 and slot < 0x104:
+        fb_slot = slot - 0x100
+        ds_seg = cpu.ds()
+        m_off = _fb_meta + fb_slot * 12
+        if mem.read16(ds_seg, m_off) != 1:
+            return 0
+        sx = mem.read16(ds_seg, m_off + 2)
+        sy = mem.read16(ds_seg, m_off + 4)
+        sw = mem.read16(ds_seg, m_off + 6)
+        sh = mem.read16(ds_seg, m_off + 8)
+        seg = mem.read16(ds_seg, m_off + 10)
+
+        src_off = 0
+        dst_off = sy * 320 + sx
+        r = 0
+        while r < sh:
+            mem.copy(0x8000, dst_off, seg, src_off, sw)
+            src_off = src_off + sw
+            dst_off = dst_off + 320
+            r = r + 1
+
+        irq.syscall(32, seg, 0, 0)
+        mem.write16(ds_seg, m_off, 0)
+        return 1
+    return 0
+
+
+def draw_dialog_icon(x, y, icon_id):
+    xc = x + 10
+    yc = y + 10
+    if icon_id == 1:
+        gfx_fill_circle(xc, yc, 9, color.YELLOW)
+        gfx_circle(xc, yc, 9, color.BROWN)
+        vga.draw_text(x + 7, y + 6, "!", color.BLACK)
+    elif icon_id == 2:
+        gfx_fill_circle(xc, yc, 9, color.RED)
+        gfx_circle(xc, yc, 9, color.LIGHT_RED)
+        vga.draw_text(x + 7, y + 6, "X", color.WHITE)
+    elif icon_id == 3:
+        gfx_fill_circle(xc, yc, 9, color.GREEN)
+        gfx_circle(xc, yc, 9, color.LIGHT_GREEN)
+        vga.draw_text(x + 7, y + 6, "V", color.WHITE)
+    elif icon_id == 4:
+        gfx_fill_circle(xc, yc, 9, color.CYAN)
+        gfx_circle(xc, yc, 9, color.BLUE)
+        vga.draw_text(x + 7, y + 6, "?", color.WHITE)
+    else:
+        gfx_fill_circle(xc, yc, 9, color.BLUE)
+        gfx_circle(xc, yc, 9, color.LIGHT_CYAN)
+        vga.draw_text(x + 7, y + 6, "i", color.WHITE)
+
+
+def _draw_dialog_message(x, y, message, fg_col):
+    if len(message) > 22:
+        line1 = message[:22]
+        line2 = message[22:]
+        if len(line2) > 22:
+            line2 = line2[:22]
+        vga.draw_text(x, y - 4, line1, fg_col)
+        vga.draw_text(x, y + 8, line2, fg_col)
+    else:
+        vga.draw_text(x, y, message, fg_col)
+
+
+def MessageBox(title, message, icon=0):
+    irq.syscall(7, 880, 120, 0)
+    theme = load_theme()
+    vga.use_buffer()
+    mc = MouseController()
+    _dlg_init_mouse(mc)
+
+    mc.erase()
+    mslot = _modal_save(44, 54, 232, 88)
+    draw_Window(44, 54, 232, 88, theme.win_col, theme.acc_col, title, 1)
+    draw_dialog_icon(56, 78, icon)
+    _draw_dialog_message(82, 84, message, color.BLACK)
+    draw_Button(128, 116, 64, 16, theme.win_col, "OK", 0)
+    mc.draw()
+    vga.flip()
+
+    while 1 == 1:
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            if k == keyb.ENTER or ka == 13 or k == keyb.ESC or ka == 27 or ka == 32:
+                mc.erase()
+                _modal_restore(mslot)
+                vga.flip()
+                return 1
+
+        _dlg_poll_mouse(mc)
+        if mc.moved:
+            mc.erase()
+            mc.draw()
+            vga.flip()
+
+        if mc.just_clicked:
+            mx = mc.x
+            my = mc.y
+            if 128 <= mx <= 192 and 116 <= my <= 132:
+                mc.erase()
+                draw_Button(128, 116, 64, 16, theme.win_col, "OK", 1)
+                mc.draw()
+                vga.flip()
+                _dlg_wait_release(mc)
+                mc.erase()
+                _modal_restore(mslot)
+                vga.flip()
+                return 1
+            if 262 <= mx <= 272 and 57 <= my <= 67:
+                _dlg_wait_release(mc)
+                mc.erase()
+                _modal_restore(mslot)
+                vga.flip()
+                return 1
+
+        cpu.idle()
+    return 1
+
+
+def ConfirmBox(title, question, yes_lbl="Yes", no_lbl="No"):
+    irq.syscall(7, 660, 90, 0)
+    theme = load_theme()
+    vga.use_buffer()
+    mc = MouseController()
+    _dlg_init_mouse(mc)
+
+    mc.erase()
+    mslot = _modal_save(44, 54, 232, 88)
+    draw_Window(44, 54, 232, 88, theme.win_col, theme.acc_col, title, 1)
+    draw_dialog_icon(56, 78, 4)
+    _draw_dialog_message(82, 84, question, color.BLACK)
+    draw_Button(86, 116, 64, 16, theme.win_col, yes_lbl, 0)
+    draw_Button(170, 116, 64, 16, theme.win_col, no_lbl, 0)
+    mc.draw()
+    vga.flip()
+
+    while 1 == 1:
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            if k == keyb.ENTER or ka == 13 or ka == 89 or ka == 121:
+                mc.erase()
+                _modal_restore(mslot)
+                vga.flip()
+                return 1
+            if k == keyb.ESC or ka == 27 or ka == 78 or ka == 110:
+                mc.erase()
+                _modal_restore(mslot)
+                vga.flip()
+                return 0
+
+        _dlg_poll_mouse(mc)
+        if mc.moved:
+            mc.erase()
+            mc.draw()
+            vga.flip()
+
+        if mc.just_clicked:
+            mx = mc.x
+            my = mc.y
+            if 86 <= mx <= 150 and 116 <= my <= 132:
+                mc.erase()
+                draw_Button(86, 116, 64, 16, theme.win_col, yes_lbl, 1)
+                mc.draw()
+                vga.flip()
+                _dlg_wait_release(mc)
+                mc.erase()
+                _modal_restore(mslot)
+                vga.flip()
+                return 1
+            if 170 <= mx <= 234 and 116 <= my <= 132:
+                mc.erase()
+                draw_Button(170, 116, 64, 16, theme.win_col, no_lbl, 1)
+                mc.draw()
+                vga.flip()
+                _dlg_wait_release(mc)
+                mc.erase()
+                _modal_restore(mslot)
+                vga.flip()
+                return 0
+            if 262 <= mx <= 272 and 57 <= my <= 67:
+                _dlg_wait_release(mc)
+                mc.erase()
+                _modal_restore(mslot)
+                vga.flip()
+                return 0
+
+        cpu.idle()
+    return 0
+
+
+def _draw_input_box_body(title, prompt, val_str, win_col, acc_col):
+    draw_Window(44, 48, 232, 98, win_col, acc_col, title, 1)
+    p_txt = prompt
+    if len(p_txt) > 21:
+        p_txt = p_txt[:21]
+    vga.draw_text(56, 70, p_txt, color.BLACK)
+    lang = key_get_layout()
+    l_lbl = "EN"
+    if lang == 1:
+        l_lbl = "RU"
+    draw_Button(232, 67, 32, 13, win_col, l_lbl, lang)
+    draw_Beveled_Box(56, 88, 208, 16, color.BLACK, 1)
+    disp = val_str
+    if len(disp) > 22:
+        disp = disp[len(disp) - 22:]
+    vga.draw_text(60, 92, disp + "_", color.LIGHT_GREEN)
+    draw_Button(86, 118, 64, 16, win_col, "OK", 0)
+    draw_Button(170, 118, 64, 16, win_col, "Cancel", 0)
+
+
+def InputBoxDialog(title, prompt, default_val="") -> str:
+    theme = load_theme()
+    val_str = default_val
+    if len(val_str) > 22:
+        val_str = val_str[:22]
+    vga.use_buffer()
+    mc = MouseController()
+    _dlg_init_mouse(mc)
+
+    last_lang = key_get_layout()
+    mc.erase()
+    mslot = _modal_save(44, 48, 232, 98)
+    _draw_input_box_body(title, prompt, val_str, theme.win_col, theme.acc_col)
+    mc.draw()
+    vga.flip()
+
+    while 1 == 1:
+        cur_lang = key_poll_layout()
+        if cur_lang != last_lang:
+            last_lang = cur_lang
+            l_lbl = "EN"
+            if last_lang == 1:
+                l_lbl = "RU"
+            mc.erase()
+            draw_Button(232, 67, 32, 13, theme.win_col, l_lbl, last_lang)
+            mc.draw()
+            vga.flip()
+
+        k = keyb.check_key()
+        if k != 0:
+            if key_is_f12(k) == 1:
+                last_lang = key_toggle_layout()
+                l_lbl = "EN"
+                if last_lang == 1:
+                    l_lbl = "RU"
+                mc.erase()
+                draw_Button(232, 67, 32, 13, theme.win_col, l_lbl, last_lang)
+                mc.draw()
+                vga.flip()
+            else:
+                ka = key_translate_cp866(k)
+                if k == keyb.ENTER or ka == 13:
+                    mc.erase()
+                    _modal_restore(mslot)
+                    vga.flip()
+                    return val_str
+                elif k == keyb.ESC or ka == 27:
+                    mc.erase()
+                    _modal_restore(mslot)
+                    vga.flip()
+                    return ""
+                elif k == keyb.BACKSPACE or ka == 8:
+                    if len(val_str) > 0:
+                        val_str = val_str[:len(val_str) - 1]
+                        mc.erase()
+                        draw_Beveled_Box(56, 88, 208, 16, color.BLACK, 1)
+                        vga.draw_text(60, 92, val_str + "_", color.LIGHT_GREEN)
+                        mc.draw()
+                        vga.flip()
+                elif (32 <= ka <= 126) or ka >= 128:
+                    if len(val_str) < 22:
+                        val_str = val_str + chr(ka)
+                        mc.erase()
+                        draw_Beveled_Box(56, 88, 208, 16, color.BLACK, 1)
+                        vga.draw_text(60, 92, val_str + "_", color.LIGHT_GREEN)
+                        mc.draw()
+                        vga.flip()
+
+        _dlg_poll_mouse(mc)
+        if mc.moved:
+            mc.erase()
+            mc.draw()
+            vga.flip()
+
+        if mc.just_clicked:
+            mx = mc.x
+            my = mc.y
+            if 232 <= mx <= 264 and 67 <= my <= 80:
+                last_lang = key_toggle_layout()
+                l_lbl = "EN"
+                if last_lang == 1:
+                    l_lbl = "RU"
+                mc.erase()
+                draw_Button(232, 67, 32, 13, theme.win_col, l_lbl, last_lang)
+                mc.draw()
+                vga.flip()
+            elif 86 <= mx <= 150 and 118 <= my <= 134:
+                mc.erase()
+                draw_Button(86, 118, 64, 16, theme.win_col, "OK", 1)
+                mc.draw()
+                vga.flip()
+                _dlg_wait_release(mc)
+                mc.erase()
+                _modal_restore(mslot)
+                vga.flip()
+                return val_str
+            elif 170 <= mx <= 234 and 118 <= my <= 134:
+                mc.erase()
+                draw_Button(170, 118, 64, 16, theme.win_col, "Cancel", 1)
+                mc.draw()
+                vga.flip()
+                _dlg_wait_release(mc)
+                mc.erase()
+                _modal_restore(mslot)
+                vga.flip()
+                return ""
+            elif 262 <= mx <= 272 and 51 <= my <= 61:
+                _dlg_wait_release(mc)
+                mc.erase()
+                _modal_restore(mslot)
+                vga.flip()
+                return ""
+
+        cpu.idle()
+    return val_str
+
+
+def _draw_toast_banner(message, style):
+    acc = color.CYAN
+    if style == 1:
+        acc = color.LIGHT_GREEN
+    elif style == 2:
+        acc = color.YELLOW
+    elif style == 3:
+        acc = color.LIGHT_RED
+    draw_Shadow_Box(148, 156, 168, 20, color.DARK_GRAY, color.BLACK)
+    fill_rect(149, 157, 4, 18, acc)
+    txt = message
+    if len(txt) > 19:
+        txt = txt[:19]
+    vga.draw_text(156, 162, txt, color.WHITE)
+
+
+def toast_show(message, style=0):
+    irq.syscall(30, mem.addr(message), style, 0)
+    _draw_toast_banner(message, style)
+    return 1
+
+
+def Toast(message, style=0, duration_ticks=45):
+    return toast_show(message, style)
+
+
+def toast_draw_overlay():
+    tbuf = mem.buffer(56)
+    mem.write8(cpu.ds(), tbuf, 0)
+    st = irq.syscall(30, tbuf, 0, 1)
+    if st > 0:
+        style = (st >> 8) & 3
+        msg = mem.read_str(cpu.ds(), tbuf, 54)
+        _draw_toast_banner(msg, style)
+        return 1
+    return 0
+
+
+def _fp_get_cwd() -> str:
+    cbuf = mem.buffer(64)
+    mem.write8(cpu.ds(), cbuf, 0)
+    irq.syscall(43, cbuf, 62, 0)
+    if mem.read8(cpu.ds(), cbuf) == 0:
+        return "A:\\"
+    return mem.read_str(cpu.ds(), cbuf, 62)
+
+
+def _fp_is_root() -> int:
+    cwd = _fp_get_cwd()
+    if cwd == "A:\\" or cwd == "A:/" or cwd == "/" or cwd == "\\":
+        return 1
+    return 0
+
+
+def _fp_entry_is_dir(raw_idx) -> int:
+    nbuf = mem.buffer(16)
+    mem.write8(cpu.ds(), nbuf, 0)
+    attr = irq.syscall(15, raw_idx, nbuf, 1)
+    if attr == 1:
+        return 1
+    if attr != 0xFFFF and (attr & 0x10) != 0:
+        return 1
+    fn = mem.read_str(cpu.ds(), nbuf, 15)
+    if len(fn) == 0:
+        fn = fs_entry_name(raw_idx)
+    if len(fn) > 0 and fn != "." and fn != "..":
+        if irq.syscall(44, mem.addr(fn), 0, 1) == 1:
+            return 1
+    return 0
+
+
+def _match_ext_filter(fname, ext_filter):
+    if len(ext_filter) == 0:
+        return 1
+    if fname.endswith(ext_filter):
+        return 1
+    return 0
+
+
+def _fp_entry_visible(raw_idx, ext_filter) -> int:
+    fn = fs_entry_name(raw_idx)
+    if len(fn) == 0 or fn == "." or fn == "..":
+        return 0
+    if _fp_entry_is_dir(raw_idx) == 1:
+        return 1
+    return _match_ext_filter(fn, ext_filter)
+
+
+def _count_matching_files(total_raw, ext_filter):
+    cnt = 0
+    for i in range(0, total_raw):
+        if _fp_entry_visible(i, ext_filter) == 1:
+            cnt = cnt + 1
+    return cnt
+
+
+def _get_matching_file_index(total_raw, ext_filter, match_idx):
+    seen = 0
+    for i in range(0, total_raw):
+        if _fp_entry_visible(i, ext_filter) == 1:
+            if seen == match_idx:
+                return i
+            seen = seen + 1
+    return 0
+
+
+def _draw_file_picker(title, ext_filter, total_raw, has_parent, match_count, scroll_top, sel_idx, win_col, acc_col):
+    draw_Window(36, 24, 248, 144, win_col, acc_col, title, 1)
+    cwd_str = _fp_get_cwd()
+    hdr_txt = cwd_str
+    if len(ext_filter) > 0:
+        hdr_txt = cwd_str + " *" + ext_filter
+    if len(hdr_txt) > 22:
+        hdr_txt = ".." + hdr_txt[len(hdr_txt) - 20:]
+    vga.draw_text(44, 42, hdr_txt, color.BLACK)
+    draw_Button(224, 39, 54, 13, win_col, "..", 0)
+    draw_Beveled_Box(44, 54, 168, 84, color.WHITE, 1)
+    sel_fg = color.WHITE
+    if acc_col == 7 or acc_col == 10 or acc_col == 11 or acc_col == 14 or acc_col == 15:
+        sel_fg = color.BLACK
+    for vis_i in range(0, 6):
+        m_idx = scroll_top + vis_i
+        if m_idx < match_count:
+            py = 56 + vis_i * 13
+            is_dir = 0
+            row_txt = ""
+            if has_parent == 1 and m_idx == 0:
+                is_dir = 1
+                row_txt = "..            <DIR>"
+            else:
+                raw_idx = _get_matching_file_index(total_raw, ext_filter, m_idx - has_parent)
+                fname = fs_entry_name(raw_idx)
+                is_dir = _fp_entry_is_dir(raw_idx)
+                if is_dir == 1:
+                    row_txt = fname + " <DIR>"
+                else:
+                    row_txt = fname
+            if len(row_txt) > 20:
+                row_txt = row_txt[:20]
+            if m_idx == sel_idx:
+                fill_rect(46, py, 164, 12, acc_col)
+                vga.draw_text(50, py + 2, row_txt, sel_fg)
+            else:
+                fg = color.BLACK
+                if is_dir == 1:
+                    fg = color.BLUE
+                vga.draw_text(50, py + 2, row_txt, fg)
+    ui_scrollbar(214, 54, 84, scroll_top, 6, match_count, win_col, acc_col)
+    draw_Button(224, 54, 54, 18, win_col, "Up", 0)
+    draw_Button(224, 76, 54, 18, win_col, "Down", 0)
+    draw_Button(224, 100, 54, 18, win_col, "Open", 0)
+    draw_Button(224, 120, 54, 18, win_col, "Cancel", 0)
+    info_col = acc_col
+    if info_col == win_col or info_col >= 7:
+        info_col = color.BLUE
+    if match_count > 0:
+        if has_parent == 1 and sel_idx == 0:
+            vga.draw_text(44, 144, "Sel: .. (Parent)", info_col)
+        else:
+            sel_raw = _get_matching_file_index(total_raw, ext_filter, sel_idx - has_parent)
+            sel_name = fs_entry_name(sel_raw)
+            sel_txt = "Sel: " + sel_name
+            if len(sel_txt) > 29:
+                sel_txt = sel_txt[:29]
+            vga.draw_text(44, 144, sel_txt, info_col)
+
+
+def FilePickerDialog(title="Select File", ext_filter="") -> str:
+    theme = load_theme()
+    vga.use_buffer()
+    total_raw = fs_count()
+    has_parent = 1 - _fp_is_root()
+    match_count = has_parent + _count_matching_files(total_raw, ext_filter)
+    sel_idx = 0
+    scroll_top = 0
+    need_redraw = 1
+
+    mc = MouseController()
+    _dlg_init_mouse(mc)
+    mc.erase()
+    mslot = _modal_save(36, 24, 248, 144)
+
+    while 1 == 1:
+        if need_redraw == 1:
+            mc.erase()
+            _draw_file_picker(title, ext_filter, total_raw, has_parent, match_count, scroll_top, sel_idx, theme.win_col, theme.acc_col)
+            mc.draw()
+            vga.flip()
+            need_redraw = 0
+
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            if k == keyb.ESC or ka == 27:
+                mc.erase()
+                _modal_restore(mslot)
+                vga.flip()
+                return ""
+            elif k == keyb.BACKSPACE or ka == 8:
+                irq.syscall(42, mem.addr(".."), 0, 0)
+                total_raw = fs_count()
+                has_parent = 1 - _fp_is_root()
+                match_count = has_parent + _count_matching_files(total_raw, ext_filter)
+                sel_idx = 0
+                scroll_top = 0
+                need_redraw = 1
+            elif k == keyb.ENTER or ka == 13:
+                if match_count <= 0:
+                    mc.erase()
+                    _modal_restore(mslot)
+                    vga.flip()
+                    return ""
+                if has_parent == 1 and sel_idx == 0:
+                    irq.syscall(42, mem.addr(".."), 0, 0)
+                    total_raw = fs_count()
+                    has_parent = 1 - _fp_is_root()
+                    match_count = has_parent + _count_matching_files(total_raw, ext_filter)
+                    sel_idx = 0
+                    scroll_top = 0
+                    need_redraw = 1
+                else:
+                    r_idx = _get_matching_file_index(total_raw, ext_filter, sel_idx - has_parent)
+                    chosen = fs_entry_name(r_idx)
+                    if _fp_entry_is_dir(r_idx) == 1:
+                        irq.syscall(42, mem.addr(chosen), 0, 0)
+                        total_raw = fs_count()
+                        has_parent = 1 - _fp_is_root()
+                        match_count = has_parent + _count_matching_files(total_raw, ext_filter)
+                        sel_idx = 0
+                        scroll_top = 0
+                        need_redraw = 1
+                    else:
+                        mc.erase()
+                        _modal_restore(mslot)
+                        vga.flip()
+                        return chosen
+            elif k == keyb.UP:
+                if sel_idx > 0:
+                    sel_idx = sel_idx - 1
+                    if sel_idx < scroll_top:
+                        scroll_top = sel_idx
+                    need_redraw = 1
+            elif k == keyb.DOWN:
+                if sel_idx + 1 < match_count:
+                    sel_idx = sel_idx + 1
+                    if sel_idx >= scroll_top + 6:
+                        scroll_top = sel_idx - 5
+                    need_redraw = 1
+
+        _dlg_poll_mouse(mc)
+        if mc.moved:
+            mc.erase()
+            mc.draw()
+            vga.flip()
+
+        if mc.just_clicked:
+            mx = mc.x
+            my = mc.y
+            if 46 <= mx <= 210 and 56 <= my <= 133:
+                clicked_row = (my - 56) // 13
+                t_idx = scroll_top + clicked_row
+                if 0 <= clicked_row < 6 and t_idx < match_count:
+                    if t_idx == sel_idx:
+                        _dlg_wait_release(mc)
+                        if has_parent == 1 and sel_idx == 0:
+                            irq.syscall(42, mem.addr(".."), 0, 0)
+                            total_raw = fs_count()
+                            has_parent = 1 - _fp_is_root()
+                            match_count = has_parent + _count_matching_files(total_raw, ext_filter)
+                            sel_idx = 0
+                            scroll_top = 0
+                            need_redraw = 1
+                        else:
+                            r_idx = _get_matching_file_index(total_raw, ext_filter, sel_idx - has_parent)
+                            chosen = fs_entry_name(r_idx)
+                            if _fp_entry_is_dir(r_idx) == 1:
+                                irq.syscall(42, mem.addr(chosen), 0, 0)
+                                total_raw = fs_count()
+                                has_parent = 1 - _fp_is_root()
+                                match_count = has_parent + _count_matching_files(total_raw, ext_filter)
+                                sel_idx = 0
+                                scroll_top = 0
+                                need_redraw = 1
+                            else:
+                                mc.erase()
+                                _modal_restore(mslot)
+                                vga.flip()
+                                return chosen
+                    else:
+                        sel_idx = t_idx
+                        need_redraw = 1
+            elif 224 <= mx <= 278 and 39 <= my <= 52:
+                _dlg_wait_release(mc)
+                irq.syscall(42, mem.addr(".."), 0, 0)
+                total_raw = fs_count()
+                has_parent = 1 - _fp_is_root()
+                match_count = has_parent + _count_matching_files(total_raw, ext_filter)
+                sel_idx = 0
+                scroll_top = 0
+                need_redraw = 1
+            elif 224 <= mx <= 278 and 54 <= my <= 72:
+                if sel_idx > 0:
+                    sel_idx = sel_idx - 1
+                    if sel_idx < scroll_top:
+                        scroll_top = sel_idx
+                    need_redraw = 1
+            elif 224 <= mx <= 278 and 76 <= my <= 94:
+                if sel_idx + 1 < match_count:
+                    sel_idx = sel_idx + 1
+                    if sel_idx >= scroll_top + 6:
+                        scroll_top = sel_idx - 5
+                    need_redraw = 1
+            elif 224 <= mx <= 278 and 100 <= my <= 118:
+                _dlg_wait_release(mc)
+                if match_count <= 0:
+                    mc.erase()
+                    _modal_restore(mslot)
+                    vga.flip()
+                    return ""
+                if has_parent == 1 and sel_idx == 0:
+                    irq.syscall(42, mem.addr(".."), 0, 0)
+                    total_raw = fs_count()
+                    has_parent = 1 - _fp_is_root()
+                    match_count = has_parent + _count_matching_files(total_raw, ext_filter)
+                    sel_idx = 0
+                    scroll_top = 0
+                    need_redraw = 1
+                else:
+                    r_idx = _get_matching_file_index(total_raw, ext_filter, sel_idx - has_parent)
+                    chosen = fs_entry_name(r_idx)
+                    if _fp_entry_is_dir(r_idx) == 1:
+                        irq.syscall(42, mem.addr(chosen), 0, 0)
+                        total_raw = fs_count()
+                        has_parent = 1 - _fp_is_root()
+                        match_count = has_parent + _count_matching_files(total_raw, ext_filter)
+                        sel_idx = 0
+                        scroll_top = 0
+                        need_redraw = 1
+                    else:
+                        mc.erase()
+                        _modal_restore(mslot)
+                        vga.flip()
+                        return chosen
+            elif (224 <= mx <= 278 and 120 <= my <= 138) or (270 <= mx <= 280 and 27 <= my <= 37):
+                _dlg_wait_release(mc)
+                mc.erase()
+                _modal_restore(mslot)
+                vga.flip()
+                return ""
+
+        cpu.idle()
+    return ""
+
+
+def SaveFileDialog(title="Save File As", default_name="NEW.TXT") -> str:
+    fname = InputBoxDialog(title, "File name (8.3):", default_name)
+    if fname == "":
+        return ""
+    if fs_exists(fname) == 1:
+        ok = ConfirmBox("Overwrite?", "File exists. Overwrite?")
+        if ok == 0:
+            return ""
+    return fname
+
+
+def _draw_color_picker(title, sel_col, win_col, acc_col):
+    draw_Window(52, 28, 216, 136, win_col, acc_col, title, 1)
+    for idx in range(0, 16):
+        r = idx // 4
+        c = idx % 4
+        cx = 64 + c * 26
+        cy = 48 + r * 22
+        fill_rect(cx, cy, 22, 18, idx)
+        if idx == sel_col:
+            rect(cx - 1, cy - 1, 24, 20, color.WHITE)
+            rect(cx - 2, cy - 2, 26, 22, color.YELLOW)
+        else:
+            rect(cx, cy, 22, 18, color.BLACK)
+    vga.draw_text(174, 48, "Preview:", color.BLACK)
+    draw_Beveled_Box(174, 60, 82, 34, sel_col, 1)
+    vga.draw_text(174, 100, "Color: " + str(sel_col), color.BLACK)
+    draw_Button(174, 116, 82, 16, win_col, "Select", 0)
+    draw_Button(174, 136, 82, 16, win_col, "Cancel", 0)
+
+
+def ColorPickerDialog(title="Select VGA Color", current_col=1):
+    theme = load_theme()
+    vga.use_buffer()
+    sel_col = current_col & 15
+    need_redraw = 1
+
+    mc = MouseController()
+    _dlg_init_mouse(mc)
+    mc.erase()
+    mslot = _modal_save(52, 28, 216, 136)
+
+    while 1 == 1:
+        if need_redraw == 1:
+            mc.erase()
+            _draw_color_picker(title, sel_col, theme.win_col, theme.acc_col)
+            mc.draw()
+            vga.flip()
+            need_redraw = 0
+
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            if k == keyb.ESC or ka == 27:
+                mc.erase()
+                _modal_restore(mslot)
+                vga.flip()
+                return current_col
+            elif k == keyb.ENTER or ka == 13:
+                mc.erase()
+                _modal_restore(mslot)
+                vga.flip()
+                return sel_col
+            elif k == keyb.LEFT:
+                sel_col = (sel_col - 1) & 15
+                need_redraw = 1
+            elif k == keyb.RIGHT:
+                sel_col = (sel_col + 1) & 15
+                need_redraw = 1
+            elif k == keyb.UP:
+                sel_col = (sel_col - 4) & 15
+                need_redraw = 1
+            elif k == keyb.DOWN:
+                sel_col = (sel_col + 4) & 15
+                need_redraw = 1
+
+        _dlg_poll_mouse(mc)
+        if mc.moved:
+            mc.erase()
+            mc.draw()
+            vga.flip()
+
+        if mc.just_clicked:
+            mx = mc.x
+            my = mc.y
+            if 64 <= mx <= 166 and 48 <= my <= 134:
+                c = (mx - 64) // 26
+                r = (my - 48) // 22
+                if 0 <= c < 4 and 0 <= r < 4:
+                    sel_col = r * 4 + c
+                    need_redraw = 1
+            elif 174 <= mx <= 256 and 116 <= my <= 132:
+                _dlg_wait_release(mc)
+                mc.erase()
+                _modal_restore(mslot)
+                vga.flip()
+                return sel_col
+            elif (174 <= mx <= 256 and 136 <= my <= 152) or (254 <= mx <= 264 and 31 <= my <= 41):
+                _dlg_wait_release(mc)
+                mc.erase()
+                _modal_restore(mslot)
+                vga.flip()
+                return current_col
+
+        cpu.idle()
+    return current_col
+
+
+def ContextMenu(items_csv):
+    theme = load_theme()
+    items = items_csv.split(",")
+    count = len(items)
+    if count <= 0:
+        return -1
+    if count > 6:
+        count = 6
+
+    mw = 104
+    j = 0
+    while j < count:
+        need_w = len(items[j]) * 8 + 14
+        if need_w > mw:
+            mw = need_w
+        j = j + 1
+    if mw > 148:
+        mw = 148
+    max_ic = (mw - 12) // 8
+
+    vga.use_buffer()
+    mc = MouseController()
+    _dlg_init_mouse(mc)
+    px = mc.x
+    py = mc.y
+    if px + mw > 314:
+        px = 314 - mw
+    if px < 2:
+        px = 2
+    mh = count * 13 + 6
+    if py + mh > 192:
+        py = 192 - mh
+    if py < 2:
+        py = 2
+    sel = 0
+    old_sel = -1
+    sel_fg = color.WHITE
+    if theme.acc_col == 7 or theme.acc_col == 10 or theme.acc_col == 11 or theme.acc_col == 14 or theme.acc_col == 15:
+        sel_fg = color.BLACK
+
+    mc.erase()
+    mslot = _modal_save(px, py, mw, mh)
+
+    while 1 == 1:
+        if sel != old_sel:
+            mc.erase()
+            draw_Shadow_Box(px, py, mw, mh, theme.win_col, color.BLACK)
+            draw_Beveled_Box(px, py, mw, mh, theme.win_col, 0)
+            for i in range(0, count):
+                iy = py + 3 + i * 13
+                it_txt = items[i]
+                if len(it_txt) > max_ic:
+                    it_txt = it_txt[:max_ic]
+                if i == sel:
+                    fill_rect(px + 3, iy, mw - 6, 12, theme.acc_col)
+                    vga.draw_text(px + 6, iy + 2, it_txt, sel_fg)
+                else:
+                    fill_rect(px + 3, iy, mw - 6, 12, theme.win_col)
+                    vga.draw_text(px + 6, iy + 2, it_txt, color.BLACK)
+            mc.draw()
+            vga.flip()
+            old_sel = sel
+
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            if k == keyb.ESC or ka == 27:
+                mc.erase()
+                _modal_restore(mslot)
+                vga.flip()
+                return -1
+            elif k == keyb.ENTER or ka == 13:
+                mc.erase()
+                _modal_restore(mslot)
+                vga.flip()
+                return sel
+            elif k == keyb.UP:
+                if sel > 0:
+                    sel = sel - 1
+            elif k == keyb.DOWN:
+                if sel + 1 < count:
+                    sel = sel + 1
+
+        _dlg_poll_mouse(mc)
+        mx = mc.x
+        my = mc.y
+        if px + 3 <= mx <= px + mw - 3 and py + 3 <= my <= py + mh - 3:
+            hov = (my - (py + 3)) // 13
+            if 0 <= hov < count:
+                sel = hov
+
+        if mc.moved and sel == old_sel:
+            mc.erase()
+            mc.draw()
+            vga.flip()
+
+        if mc.just_clicked:
+            if px + 3 <= mx <= px + mw - 3 and py + 3 <= my <= py + mh - 3:
+                clicked_idx = (my - (py + 3)) // 13
+                if 0 <= clicked_idx < count:
+                    _dlg_wait_release(mc)
+                    mc.erase()
+                    _modal_restore(mslot)
+                    vga.flip()
+                    return clicked_idx
+            _dlg_wait_release(mc)
+            mc.erase()
+            _modal_restore(mslot)
+            vga.flip()
+            return -1
+
+        cpu.idle()
+    return -1
+
+
+def AboutDialog(app_name, version, author, desc):
+    irq.syscall(7, 880, 90, 0)
+    theme = load_theme()
+    vga.use_buffer()
+    mc = MouseController()
+    _dlg_init_mouse(mc)
+
+    mc.erase()
+    mslot = _modal_save(40, 42, 240, 108)
+    draw_Window(40, 42, 240, 108, theme.win_col, theme.acc_col, "About " + app_name, 1)
+    draw_dialog_icon(52, 62, 0)
+    hdr_col = theme.acc_col
+    if hdr_col == theme.win_col or hdr_col >= 7:
+        hdr_col = color.BLUE
+    app_line = app_name + " " + version
+    if len(app_line) > 24:
+        app_line = app_line[:24]
+    by_line = "By: " + author
+    if len(by_line) > 24:
+        by_line = by_line[:24]
+    desc_line = desc
+    if len(desc_line) > 28:
+        desc_line = desc_line[:28]
+    vga.draw_text(80, 62, app_line, hdr_col)
+    vga.draw_text(80, 74, by_line, color.BLACK)
+    vga.draw_text(52, 92, desc_line, color.BLACK)
+    vga.draw_text(52, 106, "LamaOS v5.0 (Kernel 0x4C4B)", color.BLUE)
+    draw_Button(128, 126, 64, 16, theme.win_col, "OK", 0)
+    mc.draw()
+    vga.flip()
+
+    while 1 == 1:
+        k = keyb.check_key()
+        if k != 0:
+            ka = k & 0xFF
+            if k == keyb.ENTER or ka == 13 or k == keyb.ESC or ka == 27 or ka == 32:
+                mc.erase()
+                _modal_restore(mslot)
+                vga.flip()
+                return 1
+
+        _dlg_poll_mouse(mc)
+        if mc.moved:
+            mc.erase()
+            mc.draw()
+            vga.flip()
+
+        if mc.just_clicked:
+            mx = mc.x
+            my = mc.y
+            if 128 <= mx <= 192 and 126 <= my <= 142:
+                mc.erase()
+                draw_Button(128, 126, 64, 16, theme.win_col, "OK", 1)
+                mc.draw()
+                vga.flip()
+                _dlg_wait_release(mc)
+                mc.erase()
+                _modal_restore(mslot)
+                vga.flip()
+                return 1
+            if 266 <= mx <= 276 and 45 <= my <= 55:
+                _dlg_wait_release(mc)
+                mc.erase()
+                _modal_restore(mslot)
+                vga.flip()
+                return 1
+
+        cpu.idle()
+    return 1

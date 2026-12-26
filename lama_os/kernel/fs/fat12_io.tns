@@ -1,0 +1,395 @@
+# ==============================================================================
+# LamaOS Kernel v5.0 - Transactional Hierarchical FAT12 I/O Engine (fat12_io.tns)
+# Provides copy-on-write transactional kfs_write, zero-OOB unsigned 16-bit
+# segment-normalized kfs_read, >64KB paragraph-streaming kfs_load_seg, and
+# hierarchical mkdir / rmdir / chdir / getcwd / stat / free_kb operations.
+# ==============================================================================
+
+import cpu
+import mem
+import drivers
+from .fat12_bpb import *
+from .fat12_dir import *
+from .vfs_path import *
+from .vfs_fd import *
+
+def kfs_init():
+    drivers.disk_init(0)
+    if mem.read8(KDATA_SEG, KOFF_CWD_STR) == 0:
+        mem.write16(KDATA_SEG, KCB_CWD_CLUSTER, 0)
+        vfs_rebuild_cwd_str(0)
+    vfs_init()
+    return fat12_load_fat()
+
+def kfs_exists(path_seg, path_off):
+    if vfs_resolve_entry(path_seg, path_off) == 0:
+        return 1
+    return 0
+
+def kfs_is_dir(path_seg, path_off):
+    if vfs_resolve_entry(path_seg, path_off) != 0:
+        return 0
+    if (mem.read16(KDATA_SEG, SCR_FOUND_ATTR) & 0x10) != 0:
+        return 1
+    return 0
+
+def kfs_size(path_seg, path_off):
+    if vfs_resolve_entry(path_seg, path_off) != 0:
+        return 0
+    if (mem.read16(KDATA_SEG, SCR_FOUND_ATTR) & 0x10) != 0:
+        return 0
+    if mem.read16(KDATA_SEG, SCR_FOUND_SIZE_HI) != 0:
+        return 0xFFFF
+    return mem.read16(KDATA_SEG, SCR_FOUND_SIZE_LO)
+
+# Stat buffer layout (16 bytes at dst_seg:dst_off):
+#   +0 : size_lo (u16)       +8 : is_dir (u16: 1 or 0)
+#   +2 : size_hi (u16)       +10: mtime (u16)
+#   +4 : attr (u16)          +12: mdate (u16)
+#   +6 : first_cluster (u16) +14: reserved (u16 = 0)
+def kfs_stat(path_seg, path_off, dst_seg, dst_off):
+    if vfs_resolve_entry(path_seg, path_off) != 0:
+        if dst_seg != 0 or dst_off != 0:
+            mem.fill(dst_seg, dst_off, 0, 16)
+        return 1
+    if dst_seg != 0 or dst_off != 0:
+        attr = mem.read16(KDATA_SEG, SCR_FOUND_ATTR)
+        is_d = 0
+        if (attr & 0x10) != 0:
+            is_d = 1
+        mem.write16(dst_seg, dst_off, mem.read16(KDATA_SEG, SCR_FOUND_SIZE_LO))
+        mem.write16(dst_seg, dst_off + 2, mem.read16(KDATA_SEG, SCR_FOUND_SIZE_HI))
+        mem.write16(dst_seg, dst_off + 4, attr)
+        mem.write16(dst_seg, dst_off + 6, mem.read16(KDATA_SEG, SCR_FOUND_CLUSTER))
+        mem.write16(dst_seg, dst_off + 8, is_d)
+        mem.write16(dst_seg, dst_off + 10, mem.read16(KDATA_SEG, SCR_FOUND_MTIME))
+        mem.write16(dst_seg, dst_off + 12, mem.read16(KDATA_SEG, SCR_FOUND_MDATE))
+        mem.write16(dst_seg, dst_off + 14, 0)
+    return 0
+
+def kfs_free_kb():
+    return cpu.shr(fat12_free_clusters_count(), 1)
+
+def kfs_count():
+    return dir_count_entries(mem.read16(KDATA_SEG, KCB_CWD_CLUSTER))
+
+def kfs_get_entry(idx, dst_seg, dst_off):
+    return dir_get_entry_in(mem.read16(KDATA_SEG, KCB_CWD_CLUSTER), idx, dst_seg, dst_off)
+
+def kfs_get_entry_attr(idx=0xFFFF, dst_seg=0, dst_off=0):
+    if idx != 0xFFFF:
+        cwd_cl = mem.read16(KDATA_SEG, KCB_CWD_CLUSTER)
+        if dst_seg != 0 or dst_off != 0:
+            dir_get_entry_in(cwd_cl, idx, dst_seg, dst_off)
+        else:
+            dir_get_entry_in(cwd_cl, idx, KDATA_SEG, SCR_TMP_NAME)
+    return mem.read16(KDATA_SEG, SCR_LAST_ATTR)
+
+def kfs_read(path_seg, path_off, dst_seg, dst_off, max_len):
+    if max_len == 0:
+        return 0
+    if vfs_resolve_entry(path_seg, path_off) != 0:
+        mem.write8(dst_seg, dst_off, 0)
+        return 0
+    if (mem.read16(KDATA_SEG, SCR_FOUND_ATTR) & 0x10) != 0:
+        mem.write8(dst_seg, dst_off, 0)
+        return 0
+
+    fat12_ensure_loaded()
+    cl = mem.read16(KDATA_SEG, SCR_FOUND_CLUSTER)
+    fsize_lo = mem.read16(KDATA_SEG, SCR_FOUND_SIZE_LO)
+    fsize_hi = mem.read16(KDATA_SEG, SCR_FOUND_SIZE_HI)
+
+    to_read = max_len
+    if fsize_hi == 0 and cpu.ult(fsize_lo, to_read):
+        to_read = fsize_lo
+
+    cur_seg = dst_seg
+    cur_off = dst_off
+    copied = 0
+    guard = 0
+
+    while cl >= FAT12_MIN_CL and cl <= FAT12_MAX_CL and cpu.ult(copied, to_read) and guard < 2880:
+        if cpu.uge(cur_off, 0xFE00):
+            cur_seg = cur_seg + cpu.shr(cur_off, 4)
+            cur_off = cur_off & 0x000F
+
+        lba = DATA_LBA + (cl - 2)
+        rem = to_read - copied
+        if cpu.uge(rem, 512):
+            if drivers.disk_read_lba(lba, 1, cur_seg, cur_off) != 0:
+                break
+            cur_off = cur_off + 512
+            copied = copied + 512
+        else:
+            if drivers.disk_read_lba(lba, 1, KDATA_SEG, KOFF_DMA_SEC0) != 0:
+                break
+            mem.copy(cur_seg, cur_off, KDATA_SEG, KOFF_DMA_SEC0, rem)
+            cur_off = cur_off + rem
+            copied = copied + rem
+        cl = fat12_get_next(cl)
+        guard = guard + 1
+
+    # Strictly guard against 1-byte OOB write when copied == max_len
+    if cpu.ult(copied, max_len):
+        if cpu.uge(cur_off, 0xFE00):
+            cur_seg = cur_seg + cpu.shr(cur_off, 4)
+            cur_off = cur_off & 0x000F
+        mem.write8(cur_seg, cur_off, 0)
+    return copied
+
+def kfs_write(path_seg, path_off, src_seg, src_off, length):
+    # 1. Resolve parent directory & leaf; reject if target is an existing directory
+    parent_cl = vfs_resolve_parent(path_seg, path_off, KDATA_SEG, SCR_LEAF_BUF)
+    if parent_cl == 0xFFFF:
+        return 1
+    fat12_ensure_loaded()
+
+    old_cl = 0
+    pos = dir_find_in(parent_cl, KDATA_SEG, SCR_LEAF_BUF)
+    if pos != 0xFFFF:
+        if (mem.read16(KDATA_SEG, SCR_FOUND_ATTR) & 0x10) != 0:
+            return 1
+        old_cl = mem.read16(KDATA_SEG, SCR_FOUND_CLUSTER)
+
+    # 2. Allocate & write entire new cluster chain FIRST (leaving old_cl intact on ENOSPC!)
+    first_cl = 0
+    if length != 0:
+        first_cl = fat12_alloc_cluster()
+        if first_cl == 0xFFFF:
+            return 1
+        cur_cl = first_cl
+        cur_seg = src_seg
+        cur_off = src_off
+        written = 0
+        while cpu.ult(written, length):
+            if cpu.uge(cur_off, 0xFE00):
+                cur_seg = cur_seg + cpu.shr(cur_off, 4)
+                cur_off = cur_off & 0x000F
+
+            chunk = length - written
+            if cpu.ugt(chunk, 512):
+                chunk = 512
+
+            mem.fill(KDATA_SEG, KOFF_DMA_SEC0, 0, 512)
+            mem.copy(KDATA_SEG, KOFF_DMA_SEC0, cur_seg, cur_off, chunk)
+            lba = DATA_LBA + (cur_cl - 2)
+            if drivers.disk_write_lba(lba, 1, KDATA_SEG, KOFF_DMA_SEC0) != 0:
+                fat12_free_chain(first_cl)
+                return 1
+
+            cur_off = cur_off + chunk
+            written = written + chunk
+            if cpu.ult(written, length):
+                next_cl = fat12_alloc_cluster()
+                if next_cl == 0xFFFF:
+                    fat12_free_chain(first_cl)
+                    return 1
+                fat12_set_next(cur_cl, next_cl)
+                cur_cl = next_cl
+        fat12_set_next(cur_cl, FAT12_EOF)
+
+    # 3. Commit directory entry; if dir_upsert fails, roll back new chain
+    if dir_upsert_in(parent_cl, KDATA_SEG, SCR_LEAF_BUF, first_cl, length, 0, 0x20) != 0:
+        if first_cl >= FAT12_MIN_CL:
+            fat12_free_chain(first_cl)
+        return 1
+
+    # 4. Free previous cluster chain ONLY after commit succeeds
+    if old_cl >= FAT12_MIN_CL:
+        fat12_free_chain(old_cl)
+
+    # 5. Flush FAT1 + FAT2
+    fat12_flush_fat()
+    return 0
+
+def kfs_delete(path_seg, path_off):
+    parent_cl = vfs_resolve_parent(path_seg, path_off, KDATA_SEG, SCR_LEAF_BUF)
+    if parent_cl == 0xFFFF:
+        return 1
+    fat12_ensure_loaded()
+    pos = dir_find_in(parent_cl, KDATA_SEG, SCR_LEAF_BUF)
+    if pos == 0xFFFF:
+        return 1
+    if (mem.read16(KDATA_SEG, SCR_FOUND_ATTR) & 0x10) != 0:
+        return 1
+    old_cl = mem.read16(KDATA_SEG, SCR_FOUND_CLUSTER)
+    lba = mem.read16(KDATA_SEG, SCR_FOUND_LBA)
+    e_off = mem.read16(KDATA_SEG, SCR_FOUND_EOFF)
+    vfs_invalidate_entry(lba, e_off - KOFF_DMA_DIR)
+    mem.write8(KDATA_SEG, e_off, 0xE5)
+    if drivers.disk_write_lba(lba, 1, KDATA_SEG, KOFF_DMA_DIR) != 0:
+        return 1
+    if old_cl >= FAT12_MIN_CL:
+        fat12_free_chain(old_cl)
+        fat12_flush_fat()
+    return 0
+
+def kfs_rename(old_seg, old_off, new_seg, new_off):
+    old_parent = vfs_resolve_parent(old_seg, old_off, KDATA_SEG, SCR_LEAF_BUF)
+    if old_parent == 0xFFFF:
+        return 1
+    new_parent = vfs_resolve_parent(new_seg, new_off, KDATA_SEG, SCR_LEAF2_BUF)
+    if new_parent == 0xFFFF:
+        return 1
+    fat12_ensure_loaded()
+
+    if dir_find_in(new_parent, KDATA_SEG, SCR_LEAF2_BUF) != 0xFFFF:
+        return 1
+    if dir_find_in(old_parent, KDATA_SEG, SCR_LEAF_BUF) == 0xFFFF:
+        return 1
+
+    old_cl = mem.read16(KDATA_SEG, SCR_FOUND_CLUSTER)
+    old_sz_lo = mem.read16(KDATA_SEG, SCR_FOUND_SIZE_LO)
+    old_sz_hi = mem.read16(KDATA_SEG, SCR_FOUND_SIZE_HI)
+    old_attr = mem.read16(KDATA_SEG, SCR_FOUND_ATTR)
+    old_lba = mem.read16(KDATA_SEG, SCR_FOUND_LBA)
+    old_eoff = mem.read16(KDATA_SEG, SCR_FOUND_EOFF)
+
+    if old_parent == new_parent:
+        if mem.format_83(KDATA_SEG, SCR_NAME83_B, KDATA_SEG, SCR_LEAF2_BUF) == 0:
+            return 1
+        if drivers.disk_read_lba(old_lba, 1, KDATA_SEG, KOFF_DMA_DIR) != 0:
+            return 1
+        mem.copy(KDATA_SEG, old_eoff, KDATA_SEG, SCR_NAME83_B, 11)
+        rc = drivers.disk_write_lba(old_lba, 1, KDATA_SEG, KOFF_DMA_DIR)
+        if rc == 0 and (old_attr & 0x10) != 0 and old_cl >= FAT12_MIN_CL:
+            cwd_cl = mem.read16(KDATA_SEG, KCB_CWD_CLUSTER)
+            if cwd_cl >= FAT12_MIN_CL and vfs_is_cluster_ancestor(old_cl, cwd_cl) == 1:
+                vfs_rebuild_cwd_str(cwd_cl)
+        return rc
+
+    if (old_attr & 0x10) != 0:
+        if vfs_is_cluster_ancestor(old_cl, new_parent) == 1:
+            return 1
+
+    if dir_upsert_in(new_parent, KDATA_SEG, SCR_LEAF2_BUF, old_cl, old_sz_lo, old_sz_hi, old_attr) != 0:
+        return 1
+    if drivers.disk_read_lba(old_lba, 1, KDATA_SEG, KOFF_DMA_DIR) != 0:
+        return 1
+    mem.write8(KDATA_SEG, old_eoff, 0xE5)
+    if drivers.disk_write_lba(old_lba, 1, KDATA_SEG, KOFF_DMA_DIR) != 0:
+        return 1
+
+    if (old_attr & 0x10) != 0 and old_cl >= FAT12_MIN_CL:
+        sub_lba = DATA_LBA + (old_cl - 2)
+        if drivers.disk_read_lba(sub_lba, 1, KDATA_SEG, KOFF_DMA_DIR) == 0:
+            if mem.read8(KDATA_SEG, KOFF_DMA_DIR + 32) == 46 and mem.read8(KDATA_SEG, KOFF_DMA_DIR + 33) == 46:
+                mem.write16(KDATA_SEG, KOFF_DMA_DIR + 32 + 26, new_parent)
+                drivers.disk_write_lba(sub_lba, 1, KDATA_SEG, KOFF_DMA_DIR)
+        cwd_cl = mem.read16(KDATA_SEG, KCB_CWD_CLUSTER)
+        if cwd_cl >= FAT12_MIN_CL and vfs_is_cluster_ancestor(old_cl, cwd_cl) == 1:
+            vfs_rebuild_cwd_str(cwd_cl)
+    return 0
+
+def kfs_load_seg(path_seg, path_off, dst_seg):
+    if vfs_resolve_entry(path_seg, path_off) != 0:
+        return 0
+    if (mem.read16(KDATA_SEG, SCR_FOUND_ATTR) & 0x10) != 0:
+        return 0
+    fat12_ensure_loaded()
+    cl = mem.read16(KDATA_SEG, SCR_FOUND_CLUSTER)
+    cur_seg = dst_seg
+    sectors = 0
+    while cl >= FAT12_MIN_CL and cl <= FAT12_MAX_CL and sectors < 2880:
+        lba = DATA_LBA + (cl - 2)
+        if drivers.disk_read_lba(lba, 1, cur_seg, 0x0000) != 0:
+            break
+        cur_seg = cur_seg + 32
+        sectors = sectors + 1
+        cl = fat12_get_next(cl)
+    return sectors
+
+def kfs_mkdir(path_seg, path_off):
+    parent_cl = vfs_resolve_parent(path_seg, path_off, KDATA_SEG, SCR_LEAF_BUF)
+    if parent_cl == 0xFFFF:
+        return 1
+    fat12_ensure_loaded()
+    if dir_find_in(parent_cl, KDATA_SEG, SCR_LEAF_BUF) != 0xFFFF:
+        return 1
+
+    new_cl = fat12_alloc_cluster()
+    if new_cl == 0xFFFF:
+        return 1
+
+    # Initialize canonical '.' and '..' entries in KOFF_DMA_SEC0
+    mem.fill(KDATA_SEG, KOFF_DMA_SEC0, 0, 512)
+    mem.fill(KDATA_SEG, KOFF_DMA_SEC0, 32, 11)
+    mem.write8(KDATA_SEG, KOFF_DMA_SEC0, 46)
+    mem.write8(KDATA_SEG, KOFF_DMA_SEC0 + 11, 0x10)
+    mem.write16(KDATA_SEG, KOFF_DMA_SEC0 + 16, DOS_DEFAULT_DATE)
+    mem.write16(KDATA_SEG, KOFF_DMA_SEC0 + 18, DOS_DEFAULT_DATE)
+    mem.write16(KDATA_SEG, KOFF_DMA_SEC0 + 24, DOS_DEFAULT_DATE)
+    mem.write16(KDATA_SEG, KOFF_DMA_SEC0 + 26, new_cl)
+
+    mem.fill(KDATA_SEG, KOFF_DMA_SEC0 + 32, 32, 11)
+    mem.write8(KDATA_SEG, KOFF_DMA_SEC0 + 32, 46)
+    mem.write8(KDATA_SEG, KOFF_DMA_SEC0 + 33, 46)
+    mem.write8(KDATA_SEG, KOFF_DMA_SEC0 + 32 + 11, 0x10)
+    mem.write16(KDATA_SEG, KOFF_DMA_SEC0 + 32 + 16, DOS_DEFAULT_DATE)
+    mem.write16(KDATA_SEG, KOFF_DMA_SEC0 + 32 + 18, DOS_DEFAULT_DATE)
+    mem.write16(KDATA_SEG, KOFF_DMA_SEC0 + 32 + 24, DOS_DEFAULT_DATE)
+    mem.write16(KDATA_SEG, KOFF_DMA_SEC0 + 32 + 26, parent_cl)
+
+    new_lba = DATA_LBA + (new_cl - 2)
+    if drivers.disk_write_lba(new_lba, 1, KDATA_SEG, KOFF_DMA_SEC0) != 0:
+        fat12_free_chain(new_cl)
+        return 1
+
+    if dir_upsert_in(parent_cl, KDATA_SEG, SCR_LEAF_BUF, new_cl, 0, 0, 0x10) != 0:
+        fat12_free_chain(new_cl)
+        return 1
+
+    fat12_flush_fat()
+    return 0
+
+def kfs_rmdir(path_seg, path_off):
+    parent_cl = vfs_resolve_parent(path_seg, path_off, KDATA_SEG, SCR_LEAF_BUF)
+    if parent_cl == 0xFFFF:
+        return 1
+    fat12_ensure_loaded()
+    pos = dir_find_in(parent_cl, KDATA_SEG, SCR_LEAF_BUF)
+    if pos == 0xFFFF:
+        return 1
+    if (mem.read16(KDATA_SEG, SCR_FOUND_ATTR) & 0x10) == 0:
+        return 1
+
+    target_cl = mem.read16(KDATA_SEG, SCR_FOUND_CLUSTER)
+    entry_lba = mem.read16(KDATA_SEG, SCR_FOUND_LBA)
+    entry_off = mem.read16(KDATA_SEG, SCR_FOUND_EOFF)
+
+    if target_cl < FAT12_MIN_CL or target_cl == mem.read16(KDATA_SEG, KCB_CWD_CLUSTER):
+        return 1
+    if dir_is_empty_subdir(target_cl) == 0:
+        return 1
+
+    if drivers.disk_read_lba(entry_lba, 1, KDATA_SEG, KOFF_DMA_DIR) != 0:
+        return 1
+    mem.write8(KDATA_SEG, entry_off, 0xE5)
+    if drivers.disk_write_lba(entry_lba, 1, KDATA_SEG, KOFF_DMA_DIR) != 0:
+        return 1
+
+    fat12_free_chain(target_cl)
+    fat12_flush_fat()
+    return 0
+
+def kfs_chdir(path_seg, path_off):
+    if vfs_resolve_entry(path_seg, path_off) != 0:
+        return 1
+    if (mem.read16(KDATA_SEG, SCR_FOUND_ATTR) & 0x10) == 0:
+        return 1
+    new_cl = mem.read16(KDATA_SEG, SCR_FOUND_CLUSTER)
+    mem.write16(KDATA_SEG, KCB_CWD_CLUSTER, new_cl)
+    vfs_rebuild_cwd_str(new_cl)
+    return 0
+
+def kfs_getcwd(dst_seg, dst_off, max_len=126):
+    if mem.read8(KDATA_SEG, KOFF_CWD_STR) == 0:
+        vfs_rebuild_cwd_str(mem.read16(KDATA_SEG, KCB_CWD_CLUSTER))
+    m = max_len
+    if m == 0 or cpu.ugt(m, 126):
+        m = 126
+    return mem.copy_str(dst_seg, dst_off, KDATA_SEG, KOFF_CWD_STR, m)
+
+def dir_rename(old_seg, old_off, new_seg, new_off):
+    return kfs_rename(old_seg, old_off, new_seg, new_off)
