@@ -10,11 +10,40 @@
 
 TensorLang — компилируемый язык программирования с Python-подобным синтаксисом для 16-битного x86 Real Mode. Исходные файлы (`.tns`) компилируются в ассемблер x86 и собираются в бинарники через NASM.
 
-## Требования
+## Установка
 
-- Python 3.10+ (`pip install -r requirements.txt`)
-- [NASM](https://www.nasm.us/)
-- [QEMU](https://www.qemu.org/) (`qemu-system-x86_64`)
+Нужны Python 3.10+, [NASM](https://www.nasm.us/) и [QEMU](https://www.qemu.org/).
+
+**Ubuntu / Debian:**
+```bash
+sudo apt update && sudo apt install -y python3 python3-pip nasm qemu-system-x86
+```
+
+**macOS (Homebrew):**
+```bash
+brew install python nasm qemu
+```
+
+**Windows (winget):**
+```powershell
+winget install --id Python.Python.3.12
+winget install --id NASM.NASM
+winget install --id SoftwareFreedomConservancy.QEMU
+```
+
+Клонируйте репозиторий и установите Python-зависимости:
+
+```bash
+git clone https://github.com/aiwaltik/tensorlang.git
+cd tensorlang
+python3 -m pip install -r requirements.txt   # на Windows: python -m pip install -r requirements.txt
+```
+
+Проверка (на Windows используйте `python` вместо `python3`):
+
+```bash
+python3 main.py path/to/file.tns --run
+```
 
 ## Использование
 
